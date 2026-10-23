@@ -1,0 +1,175 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "UserPublicProfile",
+      "description": "Public cinema user profile storing username, hierarchical role, moderation flags, and avatar color without exposing PII.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "username": {
+          "type": "string",
+          "description": "Customizable display username in TheatreTogether",
+          "minLength": 2,
+          "maxLength": 24
+        },
+        "role": {
+          "type": "string",
+          "description": "Hierarchical privilege level",
+          "enum": ["admin", "moderator", "user"]
+        },
+        "avatarColor": {
+          "type": "string",
+          "description": "Hex color string for avatar outfit",
+          "minLength": 4,
+          "maxLength": 16
+        },
+        "universityDomain": {
+          "type": "string",
+          "description": "Verified university domain (e.g. edu.tr)",
+          "minLength": 2,
+          "maxLength": 64
+        },
+        "isMutedChat": {
+          "type": "boolean",
+          "description": "Whether the user is muted in text chat"
+        },
+        "isMutedVoice": {
+          "type": "boolean",
+          "description": "Whether the user is muted in spatial voice chat"
+        },
+        "isBanned": {
+          "type": "boolean",
+          "description": "Whether the user is banned from the cinema server"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Account registration timestamp"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Profile last update timestamp"
+        }
+      },
+      "required": [
+        "uid",
+        "username",
+        "role",
+        "avatarColor",
+        "universityDomain",
+        "isMutedChat",
+        "isMutedVoice",
+        "isBanned",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserPrivateProfile": {
+      "title": "UserPrivateProfile",
+      "description": "Isolated private PII document storing the user's verified .edu.tr email address.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the user",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified .edu.tr university email address",
+          "minLength": 5,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Creation timestamp"
+        }
+      },
+      "required": ["uid", "email", "createdAt"]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Trusted admin lookup record for RBAC verification.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "createdAt"]
+    },
+    "AuditLogEntry": {
+      "title": "AuditLogEntry",
+      "description": "Server and moderation audit log entry for joins, leaves, role changes, and moderation actions.",
+      "type": "object",
+      "properties": {
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorUsername": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "actionType": {
+          "type": "string",
+          "enum": ["join", "leave", "mute_chat", "mute_voice", "kick_ban", "role_change", "media_control", "scheduled_break"]
+        },
+        "targetUsername": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "details": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["actorUid", "actorUsername", "actionType", "targetUsername", "details", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users_public/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public user profiles containing username, role, and moderation status."
+    },
+    "/users_private/{userId}": {
+      "schema": { "$ref": "#/entities/UserPrivateProfile" },
+      "description": "Private PII records isolated to owner and admin access only."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Trusted admin registry."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogEntry" },
+      "description": "Audit log records accessible to admins."
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "TheatreTogether - 3D Multiplayer Social Cinema",
+  "description": "TheatreTogether is an open-source 3D multiplayer social cinema. Explore the lobby and tiered auditorium, customize your 3D avatar, perform synchronized emotes, chat with spatial HRTF proximity voice, and watch synchronized YouTube videos together.",
+  "requestFramePermissions": ["microphone", "camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

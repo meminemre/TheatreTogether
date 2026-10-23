@@ -1,0 +1,1569 @@
+import express from 'express';
+import http from 'http';
+import { Server, type Socket } from 'socket.io';
+import path from 'path';
+import fs from 'fs';
+import { fileURLToPath } from 'url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const isDevCommand = process.env.npm_lifecycle_event === 'dev';
+const hasBuiltDist = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html'));
+const isProd = !isDevCommand && (process.env.NODE_ENV === 'production' || hasBuiltDist);
+const PORT = Number(process.env.PORT) || 3000;
+
+function sanitizeAvatarConfig(raw: any, fallbackColor: string) {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      archetype: 'classic_minimal',
+      outfitStyle: 'casual_hoodie',
+      skinColor: '#fcd34d',
+      outfitColor: fallbackColor,
+      hairStyle: 'short',
+      hairColor: '#1e293b',
+      headwear: 'cinema_glasses',
+      backBling: 'none',
+      expression: 'happy'
+    };
+  }
+  return {
+    archetype: String(raw.archetype || 'classic_minimal').slice(0, 24),
+    outfitStyle: String(raw.outfitStyle || 'casual_hoodie').slice(0, 24),
+    skinColor: String(raw.skinColor || '#fcd34d').slice(0, 12),
+    outfitColor: String(raw.outfitColor || fallbackColor).slice(0, 12),
+    hairStyle: String(raw.hairStyle || 'short').slice(0, 16),
+    hairColor: String(raw.hairColor || '#1e293b').slice(0, 12),
+    headwear: String(raw.headwear || 'cinema_glasses').slice(0, 24),
+    backBling: String(raw.backBling || 'none').slice(0, 24),
+    expression: String(raw.expression || 'happy').slice(0, 16)
+  };
+}
+
+type UserRole = 'admin' | 'moderator' | 'user';
+type AuthAccessMode = 'open_access' | 'strict_whitelist';
+type QueueControlMode = 'public' | 'staff_only';
+
+interface ServerSettings {
+  authMode: AuthAccessMode;
+  queueControlMode: QueueControlMode;
+  whitelistedIdentifiers: string[];
+}
+
+interface UserAccountRecord {
+  uid: string;
+  username: string;
+  email: string;
+  password: string;
+  role: UserRole;
+  color: string;
+  createdAt: number;
+}
+
+interface PlayerState {
+  id: string;
+  uid: string;
+  username: string;
+  color: string;
+  role: UserRole;
+  universityDomain: string;
+  isMutedChat: boolean;
+  isMutedVoice: boolean;
+  isBanned: boolean;
+  avatarConfig?: any;
+  position: [number, number, number];
+  rotation: number;
+  isWalking?: boolean;
+  isSitting: boolean;
+  seatId?: string;
+  activeEmote?: string | null;
+  zone: 'Lobby' | 'Corridor' | 'Theater';
+  lastActionTime: number;
+}
+
+interface ScheduledBreakState {
+  id: string;
+  mode: 'video_timestamp' | 'clock_time' | 'immediate';
+  targetVideoSeconds?: number;
+  targetClockTime?: string; // "HH:MM"
+  durationMinutes: number;
+  reason: string;
+  scheduledBy: string;
+  isActive: boolean;
+  breakStartedAt?: number;
+  breakEndsAt?: number;
+}
+
+interface CinemaState {
+  videoId: string;
+  title: string;
+  url: string;
+  duration: number;
+  playing: boolean;
+  isPaused: boolean;
+  currentTime: number;
+  pausedAtElapsed: number;
+  startedAt: number;
+  requestedBy: string;
+  requestedByColor: string;
+  scheduledBreak?: ScheduledBreakState | null;
+}
+
+interface ChatMessage {
+  id: string;
+  senderId: string;
+  username: string;
+  color: string;
+  role?: UserRole;
+  text: string;
+  timestamp: number;
+}
+
+interface QueueItem {
+  id: string;
+  videoId: string;
+  title: string;
+  url: string;
+  duration?: number;
+  addedBy: string;
+  addedByColor: string;
+}
+
+interface AuditLogItem {
+  id: string;
+  actorUid: string;
+  actorUsername: string;
+  actorRole: UserRole;
+  actionType:
+    | 'join'
+    | 'leave'
+    | 'mute_chat'
+    | 'mute_voice'
+    | 'kick_ban'
+    | 'role_change'
+    | 'media_control'
+    | 'scheduled_break'
+    | 'settings_change'
+    | 'password_change';
+  targetUsername: string;
+  details: string;
+  timestamp: number;
+}
+
+interface RegisteredUserRecord {
+  uid: string;
+  username: string;
+  emailDomain: string;
+  role: UserRole;
+  color: string;
+  isMutedChat: boolean;
+  isMutedVoice: boolean;
+  isBanned: boolean;
+  lastSeenAt: number;
+}
+
+const KNOWN_DURATIONS: Record<string, number> = {
+  'aqz-KE-bpKQ': 635,
+  'qIcTM8WXFjk': 254,
+  'cWGEvYd8y_c': 602,
+  'eRsGyueVLvQ': 888,
+  '93tK31YpZfU': 461
+};
+
+const BOOTSTRAPPED_ADMIN_EMAIL = 'mehmeteminemre19@gmail.com';
+
+async function startServer() {
+  const app = express();
+  app.use(express.json());
+  const server = http.createServer(app);
+
+  const io = new Server(server, {
+    cors: {
+      origin: '*',
+      methods: ['GET', 'POST']
+    }
+  });
+
+  const players = new Map<string, PlayerState>();
+  const registeredUsers = new Map<string, RegisteredUserRecord>();
+  const userAccounts = new Map<string, UserAccountRecord>(); // key: lowercase username
+  const auditLogs: AuditLogItem[] = [];
+
+  // Global Server Configuration (Auth Mode & Queue Control Mode)
+  let serverSettings: ServerSettings = {
+    authMode: 'open_access',
+    queueControlMode: 'public',
+    whitelistedIdentifiers: ['admin', BOOTSTRAPPED_ADMIN_EMAIL]
+  };
+
+  // ===========================================================================
+  // SEED DEFAULT ADMIN ACCOUNT ON STARTUP (Username: admin / Password: admin)
+  // ===========================================================================
+  const defaultAdminUid = 'user_admin';
+  userAccounts.set('admin', {
+    uid: defaultAdminUid,
+    username: 'admin',
+    email: 'admin@theatretogether.app',
+    password: 'admin',
+    role: 'admin',
+    color: '#ef4444',
+    createdAt: Date.now()
+  });
+
+  registeredUsers.set(defaultAdminUid, {
+    uid: defaultAdminUid,
+    username: 'admin',
+    emailDomain: 'theatretogether.app',
+    role: 'admin',
+    color: '#ef4444',
+    isMutedChat: false,
+    isMutedVoice: false,
+    isBanned: false,
+    lastSeenAt: Date.now()
+  });
+
+  function findAccountByIdentifier(identifier: string): UserAccountRecord | undefined {
+    const clean = identifier.trim().toLowerCase();
+    if (!clean) return undefined;
+    if (userAccounts.has(clean)) {
+      return userAccounts.get(clean);
+    }
+    for (const acc of userAccounts.values()) {
+      if (acc.email.toLowerCase() === clean || acc.uid.toLowerCase() === clean) {
+        return acc;
+      }
+    }
+    return undefined;
+  }
+
+  function extractDomain(emailOrIdentifier: string): string {
+    const clean = (emailOrIdentifier || '').trim().toLowerCase();
+    if (clean.includes('@')) {
+      const parts = clean.split('@');
+      return parts[1]?.slice(0, 64) || 'theatretogether.app';
+    }
+    return 'theatretogether.app';
+  }
+
+  function addAuditLog(entry: Omit<AuditLogItem, 'id' | 'timestamp'>) {
+    const item: AuditLogItem = {
+      ...entry,
+      id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      timestamp: Date.now()
+    };
+    auditLogs.unshift(item);
+    if (auditLogs.length > 250) {
+      auditLogs.pop();
+    }
+    broadcastAdminSync();
+  }
+
+  function broadcastAdminSync() {
+    const activePlayers = Array.from(players.values());
+    const allRegistered = Array.from(registeredUsers.values()).sort(
+      (a, b) => b.lastSeenAt - a.lastSeenAt
+    );
+
+    players.forEach((p, sockId) => {
+      if (p.role === 'admin') {
+        io.to(sockId).emit('admin:sync_data', {
+          registeredUsers: allRegistered,
+          auditLogs: auditLogs.slice(0, 120),
+          activePlayers,
+          serverSettings
+        });
+      } else if (p.role === 'moderator') {
+        io.to(sockId).emit('admin:sync_data', {
+          registeredUsers: allRegistered,
+          auditLogs: [],
+          activePlayers,
+          serverSettings
+        });
+      }
+    });
+  }
+
+  // ===========================================================================
+  // REST API ENDPOINTS FOR AUTHENTICATION, PASSWORD CHANGE & SERVER SETTINGS
+  // ===========================================================================
+
+  app.get('/api/server-config', (_req, res) => {
+    res.json({
+      serverSettings
+    });
+  });
+
+  app.post('/api/auth/login', (req, res) => {
+    const { identifier, password, desiredUsername, color } = req.body || {};
+    const rawId = String(identifier || desiredUsername || '').trim();
+    const rawPass = String(password ?? '');
+
+    if (rawId.length < 2) {
+      res.status(400).json({
+        error: 'Please enter a valid username or email address (at least 2 characters).'
+      });
+      return;
+    }
+
+    const cleanKey = rawId.toLowerCase();
+    const existingAcc = findAccountByIdentifier(cleanKey);
+
+    // 1. Existing Account Login (e.g. default 'admin' / 'admin' or returning user)
+    if (existingAcc) {
+      // If account has a non-empty password, verify it
+      if (existingAcc.password && existingAcc.password !== rawPass) {
+        res.status(401).json({
+          error:
+            existingAcc.username === 'admin'
+              ? 'Invalid password for admin account. (Default is admin / admin unless changed).'
+              : 'Incorrect password for this username/email.'
+        });
+        return;
+      }
+
+      const reg = registeredUsers.get(existingAcc.uid);
+      if (reg?.isBanned) {
+        res.status(403).json({
+          error: 'This account has been banned from the cinema server.'
+        });
+        return;
+      }
+
+      const displayUsername =
+        desiredUsername && String(desiredUsername).trim().length >= 2 && existingAcc.username !== 'admin'
+          ? String(desiredUsername).trim().slice(0, 24)
+          : existingAcc.username;
+
+      res.json({
+        uid: existingAcc.uid,
+        username: displayUsername,
+        email: existingAcc.email,
+        role: reg?.role || existingAcc.role,
+        universityDomain: extractDomain(existingAcc.email)
+      });
+      return;
+    }
+
+    // 2. New User Registration / Login Check against Server Auth Mode
+    if (serverSettings.authMode === 'strict_whitelist') {
+      const isWhitelisted = serverSettings.whitelistedIdentifiers.some(
+        (w) => w.trim().toLowerCase() === cleanKey
+      );
+      if (!isWhitelisted && cleanKey !== BOOTSTRAPPED_ADMIN_EMAIL) {
+        res.status(403).json({
+          error:
+            'Server is currently in Strict Admin-Only / Whitelist Login mode. Please sign in as admin or ask an administrator to whitelist your username/email.'
+        });
+        return;
+      }
+    }
+
+    // Create new account in Open Access (or Whitelisted) mode
+    const isBootstrapAdmin = cleanKey === BOOTSTRAPPED_ADMIN_EMAIL;
+    const assignedRole: UserRole = isBootstrapAdmin ? 'admin' : 'user';
+    const cleanUsername = (
+      desiredUsername && String(desiredUsername).trim().length >= 2
+        ? String(desiredUsername).trim()
+        : rawId.includes('@')
+        ? rawId.split('@')[0]
+        : rawId
+    ).slice(0, 24);
+    const emailStr = rawId.includes('@') ? rawId : `${cleanUsername.toLowerCase()}@theatretogether.app`;
+    const newUid = `user_${cleanUsername.toLowerCase().replace(/[^a-z0-9]/g, '_')}_${Math.random()
+      .toString(36)
+      .slice(2, 6)}`;
+
+    const newAcc: UserAccountRecord = {
+      uid: newUid,
+      username: cleanUsername,
+      email: emailStr,
+      password: rawPass || 'player',
+      role: assignedRole,
+      color: color || '#3b82f6',
+      createdAt: Date.now()
+    };
+
+    userAccounts.set(cleanUsername.toLowerCase(), newAcc);
+    if (rawId.includes('@')) {
+      userAccounts.set(cleanKey, newAcc);
+    }
+
+    registeredUsers.set(newUid, {
+      uid: newUid,
+      username: cleanUsername,
+      emailDomain: extractDomain(emailStr),
+      role: assignedRole,
+      color: color || '#3b82f6',
+      isMutedChat: false,
+      isMutedVoice: false,
+      isBanned: false,
+      lastSeenAt: Date.now()
+    });
+
+    res.json({
+      uid: newUid,
+      username: cleanUsername,
+      email: emailStr,
+      role: assignedRole,
+      universityDomain: extractDomain(emailStr)
+    });
+  });
+
+  app.post('/api/auth/change-password', (req, res) => {
+    const { uid, username, currentPassword, newPassword } = req.body || {};
+    const cleanNew = String(newPassword || '').trim();
+    if (cleanNew.length < 3) {
+      res.status(400).json({
+        error: 'New password must be at least 3 characters long.'
+      });
+      return;
+    }
+
+    let account =
+      (uid && findAccountByIdentifier(String(uid))) ||
+      (username && findAccountByIdentifier(String(username)));
+
+    if (!account && username) {
+      // Create an account record on the fly if the user joined via quick guest/Google session
+      const cleanName = String(username).trim().slice(0, 24);
+      account = {
+        uid: String(uid || `user_${cleanName.toLowerCase()}`),
+        username: cleanName,
+        email: `${cleanName.toLowerCase()}@theatretogether.app`,
+        password: cleanNew,
+        role: 'user',
+        color: '#3b82f6',
+        createdAt: Date.now()
+      };
+      userAccounts.set(cleanName.toLowerCase(), account);
+    } else if (account) {
+      if (
+        account.password &&
+        currentPassword !== undefined &&
+        currentPassword !== '' &&
+        account.password !== String(currentPassword)
+      ) {
+        res.status(401).json({
+          error: 'Current password does not match.'
+        });
+        return;
+      }
+      account.password = cleanNew;
+    }
+
+    if (account) {
+      addAuditLog({
+        actorUid: account.uid,
+        actorUsername: account.username,
+        actorRole: account.role,
+        actionType: 'password_change',
+        targetUsername: account.username,
+        details: `Updated account password`
+      });
+    }
+
+    res.json({
+      success: true,
+      message: 'Password updated successfully!'
+    });
+  });
+
+  // Default initial video: Big Buck Bunny (Open Movie)
+  let cinemaState: CinemaState = {
+    videoId: 'aqz-KE-bpKQ',
+    title: 'Big Buck Bunny (4K 60fps Open Movie)',
+    url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+    duration: 635,
+    playing: true,
+    isPaused: false,
+    currentTime: 0,
+    pausedAtElapsed: 0,
+    startedAt: Date.now(),
+    requestedBy: 'Cinema Projectionist',
+    requestedByColor: '#ef4444',
+    scheduledBreak: null
+  };
+
+  const videoQueue: QueueItem[] = [
+    {
+      id: 'q-default-1',
+      videoId: 'qIcTM8WXFjk',
+      title: 'Cyberpunk 2077 - Official Cinematic E3 Trailer',
+      url: 'https://www.youtube.com/watch?v=qIcTM8WXFjk',
+      duration: 254,
+      addedBy: 'Cinema Bot',
+      addedByColor: '#8b5cf6'
+    },
+    {
+      id: 'q-default-2',
+      videoId: 'eRsGyueVLvQ',
+      title: 'Sintel - Third Open Movie by Blender Foundation',
+      url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
+      duration: 888,
+      addedBy: 'Cinema Bot',
+      addedByColor: '#ec4899'
+    }
+  ];
+
+  const chatMessages: ChatMessage[] = [];
+
+  function getCalculatedCinemaTime(): number {
+    if (cinemaState.isPaused || !cinemaState.playing) {
+      return cinemaState.pausedAtElapsed;
+    }
+    return Math.max(0, (Date.now() - cinemaState.startedAt) / 1000);
+  }
+
+  function pauseCinemaVideoForBreak() {
+    const elapsed = getCalculatedCinemaTime();
+    cinemaState.playing = false;
+    cinemaState.isPaused = true;
+    cinemaState.pausedAtElapsed = elapsed;
+    cinemaState.currentTime = elapsed;
+  }
+
+  function resumeCinemaVideoAfterBreak() {
+    const elapsed = cinemaState.pausedAtElapsed || cinemaState.currentTime || 0;
+    cinemaState.playing = true;
+    cinemaState.isPaused = false;
+    cinemaState.startedAt = Date.now() - elapsed * 1000;
+  }
+
+  function advanceToNextVideo(): void {
+    if (videoQueue.length > 0) {
+      const nextVideo = videoQueue.shift()!;
+      const dur = nextVideo.duration || KNOWN_DURATIONS[nextVideo.videoId] || 0;
+      cinemaState = {
+        videoId: nextVideo.videoId,
+        title: nextVideo.title,
+        url: nextVideo.url,
+        duration: dur,
+        playing: true,
+        isPaused: false,
+        currentTime: 0,
+        pausedAtElapsed: 0,
+        startedAt: Date.now(),
+        requestedBy: nextVideo.addedBy,
+        requestedByColor: nextVideo.addedByColor,
+        scheduledBreak: cinemaState.scheduledBreak
+      };
+      io.emit('video:updated', { cinemaState });
+      io.emit('queue:updated', videoQueue);
+    } else if (cinemaState.duration > 0) {
+      cinemaState.startedAt = Date.now();
+      cinemaState.currentTime = 0;
+      cinemaState.pausedAtElapsed = 0;
+      cinemaState.isPaused = false;
+      cinemaState.playing = true;
+      io.emit('video:updated', { cinemaState });
+    }
+  }
+
+  // Server-side queue progression & Scheduled Break trigger loop
+  setInterval(() => {
+    const now = Date.now();
+    const sb = cinemaState.scheduledBreak;
+
+    if (sb) {
+      if (sb.isActive && sb.breakEndsAt && now >= sb.breakEndsAt) {
+        cinemaState.scheduledBreak = null;
+        resumeCinemaVideoAfterBreak();
+        io.emit('video:updated', { cinemaState });
+
+        const resumeMsg: ChatMessage = {
+          id: `brk-end-${now}`,
+          senderId: 'system',
+          username: 'Intermission Bell',
+          color: '#10b981',
+          text: '🎬 Scheduled intermission has ended! Resuming movie playback.',
+          timestamp: now
+        };
+        chatMessages.push(resumeMsg);
+        io.emit('chat:new_message', resumeMsg);
+      } else if (!sb.isActive) {
+        let shouldTrigger = false;
+        if (
+          sb.mode === 'video_timestamp' &&
+          typeof sb.targetVideoSeconds === 'number' &&
+          cinemaState.playing &&
+          !cinemaState.isPaused
+        ) {
+          const currentSec = getCalculatedCinemaTime();
+          if (currentSec >= sb.targetVideoSeconds) {
+            shouldTrigger = true;
+          }
+        } else if (sb.mode === 'clock_time' && sb.targetClockTime) {
+          const d = new Date(now);
+          const hh = String(d.getHours()).padStart(2, '0');
+          const mm = String(d.getMinutes()).padStart(2, '0');
+          if (`${hh}:${mm}` === sb.targetClockTime) {
+            shouldTrigger = true;
+          }
+        }
+
+        if (shouldTrigger) {
+          sb.isActive = true;
+          sb.breakStartedAt = now;
+          sb.breakEndsAt = now + sb.durationMinutes * 60 * 1000;
+          pauseCinemaVideoForBreak();
+          io.emit('video:updated', { cinemaState });
+
+          const breakMsg: ChatMessage = {
+            id: `brk-start-${now}`,
+            senderId: 'system',
+            username: 'Intermission Bell',
+            color: '#f59e0b',
+            text: `🍿 Intermission Break started (${sb.durationMinutes} min): ${sb.reason}`,
+            timestamp: now
+          };
+          chatMessages.push(breakMsg);
+          io.emit('chat:new_message', breakMsg);
+        }
+      }
+    }
+
+    if (!cinemaState.isPaused && cinemaState.playing && cinemaState.duration > 0) {
+      const targetSeconds = (Date.now() - cinemaState.startedAt) / 1000;
+      if (targetSeconds >= cinemaState.duration) {
+        advanceToNextVideo();
+      }
+    }
+  }, 1000);
+
+  function getZone(z: number): 'Lobby' | 'Corridor' | 'Theater' {
+    if (z >= 0.2) return 'Lobby';
+    if (z <= -4.0) return 'Theater';
+    return 'Corridor';
+  }
+
+  function isStaff(player?: PlayerState): boolean {
+    return !!player && (player.role === 'admin' || player.role === 'moderator');
+  }
+
+  function canControlMedia(player?: PlayerState): boolean {
+    if (serverSettings.queueControlMode === 'public') return true;
+    return isStaff(player);
+  }
+
+  io.on('connection', (socket: Socket) => {
+    // Send initial server settings on socket connect
+    socket.emit('server:settings_updated', serverSettings);
+
+    // 1. User joins or seamlessly reconnects to cinema
+    socket.on(
+      'player:join',
+      (data: {
+        uid?: string;
+        email?: string;
+        role?: UserRole;
+        universityDomain?: string;
+        username: string;
+        color: string;
+        avatarConfig?: any;
+        position?: [number, number, number];
+        rotation?: number;
+        isSitting?: boolean;
+        seatId?: string;
+        isReconnect?: boolean;
+      }) => {
+        const username = (data.username || `Player_${socket.id.slice(0, 4)}`).trim().slice(0, 24);
+        const matchedAcc = findAccountByIdentifier(username) || (data.uid ? findAccountByIdentifier(data.uid) : undefined);
+        const uid = (matchedAcc?.uid || data.uid || `guest_${socket.id}`).trim().slice(0, 128);
+        const cleanEmail = (data.email || matchedAcc?.email || '').trim().toLowerCase();
+        const color = data.color || '#3b82f6';
+        const emailDomain = (data.universityDomain || extractDomain(cleanEmail || username)).slice(0, 64);
+
+        const existingRecord = registeredUsers.get(uid);
+        if (existingRecord && existingRecord.isBanned) {
+          socket.emit('mod:kicked', {
+            reason: 'Your account has been banned from this cinema server by a moderator.'
+          });
+          socket.disconnect(true);
+          return;
+        }
+
+        // Authoritative server role resolution
+        let role: UserRole = 'user';
+        if (
+          username.toLowerCase() === 'admin' ||
+          uid === defaultAdminUid ||
+          cleanEmail === BOOTSTRAPPED_ADMIN_EMAIL ||
+          matchedAcc?.role === 'admin'
+        ) {
+          role = 'admin';
+        } else if (existingRecord) {
+          role = existingRecord.role;
+        } else if (matchedAcc) {
+          role = matchedAcc.role;
+        } else if (data.role === 'admin' || data.role === 'moderator') {
+          role = data.role;
+        }
+
+        const isMutedChat = existingRecord ? existingRecord.isMutedChat : false;
+        const isMutedVoice = existingRecord ? existingRecord.isMutedVoice : false;
+
+        const userRecord: RegisteredUserRecord = {
+          uid,
+          username,
+          emailDomain,
+          role,
+          color,
+          isMutedChat,
+          isMutedVoice,
+          isBanned: false,
+          lastSeenAt: Date.now()
+        };
+        registeredUsers.set(uid, userRecord);
+
+        const avatarConfig = sanitizeAvatarConfig(data.avatarConfig, color);
+
+        const hasValidCachedPos =
+          Array.isArray(data.position) &&
+          data.position.length === 3 &&
+          data.position.every((n) => typeof n === 'number' && Number.isFinite(n));
+
+        // Spawn on the unobstructed central red velvet runner in front of the main entrance
+        const spawnPos: [number, number, number] = hasValidCachedPos
+          ? [data.position![0], data.position![1], data.position![2]]
+          : [(Math.random() - 0.5) * 1.8, 0, 18.5 + (Math.random() - 0.5) * 1.5];
+
+        const spawnRot =
+          typeof data.rotation === 'number' && Number.isFinite(data.rotation) ? data.rotation : 0;
+        const isSitting = !!data.isSitting && !!data.seatId;
+        const seatId = isSitting ? data.seatId : undefined;
+
+        const newPlayer: PlayerState = {
+          id: socket.id,
+          uid,
+          username,
+          color,
+          role,
+          universityDomain: emailDomain,
+          isMutedChat,
+          isMutedVoice,
+          isBanned: false,
+          avatarConfig,
+          position: spawnPos,
+          rotation: spawnRot,
+          isWalking: false,
+          isSitting,
+          seatId,
+          activeEmote: null,
+          zone: getZone(spawnPos[2]),
+          lastActionTime: Date.now()
+        };
+
+        players.set(socket.id, newPlayer);
+
+        socket.emit('init', {
+          selfId: socket.id,
+          selfRole: role,
+          players: Array.from(players.values()),
+          cinemaState: {
+            ...cinemaState,
+            currentTime: getCalculatedCinemaTime()
+          },
+          queue: videoQueue,
+          chatMessages: chatMessages.slice(-50),
+          serverSettings
+        });
+
+        socket.broadcast.emit('player:joined', newPlayer);
+
+        if (!data.isReconnect) {
+          addAuditLog({
+            actorUid: uid,
+            actorUsername: username,
+            actorRole: role,
+            actionType: 'join',
+            targetUsername: username,
+            details: `Joined server as ${role.toUpperCase()}`
+          });
+        } else {
+          broadcastAdminSync();
+        }
+      }
+    );
+
+    // 1b. Real-time avatar & custom username update synchronization
+    socket.on(
+      'player:update_avatar',
+      (data: { avatarConfig: any; username?: string }) => {
+        const player = players.get(socket.id);
+        if (!player) return;
+
+        if (data.username && typeof data.username === 'string') {
+          const cleanName = data.username.trim().slice(0, 24);
+          if (cleanName.length >= 2) {
+            player.username = cleanName;
+            const reg = registeredUsers.get(player.uid);
+            if (reg) reg.username = cleanName;
+          }
+        }
+
+        if (data.avatarConfig) {
+          player.avatarConfig = sanitizeAvatarConfig(data.avatarConfig, player.color);
+          if (player.avatarConfig.outfitColor) {
+            player.color = player.avatarConfig.outfitColor;
+            const reg = registeredUsers.get(player.uid);
+            if (reg) reg.color = player.color;
+          }
+        }
+
+        io.emit('player:avatar_updated', {
+          id: socket.id,
+          username: player.username,
+          avatarConfig: player.avatarConfig,
+          color: player.color
+        });
+        broadcastAdminSync();
+      }
+    );
+
+    // 2. Real-time player movement & rotation (automatically clears activeEmote on walk/sit)
+    socket.on(
+      'player:move',
+      (data: {
+        position: [number, number, number];
+        rotation: number;
+        isWalking?: boolean;
+        isSitting: boolean;
+        seatId?: string;
+      }) => {
+        const player = players.get(socket.id);
+        if (!player) return;
+
+        player.position = data.position;
+        player.rotation = data.rotation;
+        player.isWalking = !!data.isWalking;
+        player.isSitting = data.isSitting;
+        player.seatId = data.seatId;
+        player.zone = getZone(data.position[2]);
+        player.lastActionTime = Date.now();
+
+        if ((player.isWalking || player.isSitting) && player.activeEmote) {
+          player.activeEmote = null;
+          io.emit('player-emote', { id: socket.id, emoteName: null });
+        }
+
+        socket.broadcast.emit('player:moved', {
+          id: socket.id,
+          position: player.position,
+          rotation: player.rotation,
+          isWalking: player.isWalking,
+          isSitting: player.isSitting,
+          seatId: player.seatId,
+          activeEmote: player.activeEmote,
+          zone: player.zone
+        });
+      }
+    );
+
+    // 3. Video state & playback synchronization (Enforces Queue Control Mode)
+    socket.on(
+      'video:set',
+      (data: { videoId: string; title: string; url: string; duration?: number }) => {
+        const player = players.get(socket.id);
+        if (!player) return;
+
+        if (!canControlMedia(player)) {
+          socket.emit('permission:denied', {
+            message:
+              'Queue Control Mode is currently set to Staff Only (Admins & Moderators). Regular users cannot change or play videos.'
+          });
+          return;
+        }
+
+        const username = player.username;
+        const color = player.color;
+        const dur = data.duration || KNOWN_DURATIONS[data.videoId] || 0;
+
+        cinemaState = {
+          videoId: data.videoId,
+          title: data.title || 'Custom Video',
+          url: data.url,
+          duration: dur,
+          playing: true,
+          isPaused: false,
+          currentTime: 0,
+          pausedAtElapsed: 0,
+          startedAt: Date.now(),
+          requestedBy: username,
+          requestedByColor: color,
+          scheduledBreak: cinemaState.scheduledBreak
+        };
+
+        io.emit('video:updated', { cinemaState });
+
+        if (isStaff(player)) {
+          addAuditLog({
+            actorUid: player.uid,
+            actorUsername: player.username,
+            actorRole: player.role,
+            actionType: 'media_control',
+            targetUsername: cinemaState.title,
+            details: `Loaded video "${cinemaState.title}" (${data.videoId})`
+          });
+        }
+
+        const videoMsg: ChatMessage = {
+          id: `vid-${Date.now()}`,
+          senderId: 'system',
+          username: 'Projector',
+          color: '#f59e0b',
+          text: `Now Playing: "${cinemaState.title}" requested by ${username}.`,
+          timestamp: Date.now()
+        };
+        chatMessages.push(videoMsg);
+        io.emit('chat:new_message', videoMsg);
+      }
+    );
+
+    socket.on('video:duration', (data: { videoId: string; duration: number }) => {
+      if (
+        data.videoId === cinemaState.videoId &&
+        typeof data.duration === 'number' &&
+        data.duration > 0 &&
+        cinemaState.duration === 0
+      ) {
+        cinemaState.duration = Math.ceil(data.duration);
+        KNOWN_DURATIONS[data.videoId] = cinemaState.duration;
+      }
+    });
+
+    socket.on('video:ended', (data: { videoId: string }) => {
+      if (data.videoId === cinemaState.videoId) {
+        const elapsed = getCalculatedCinemaTime();
+        if (elapsed >= 5) {
+          advanceToNextVideo();
+        }
+      }
+    });
+
+    socket.on('video:playback', (data: { playing: boolean; currentTime?: number }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+
+      if (!canControlMedia(player)) {
+        socket.emit('permission:denied', {
+          message:
+            'Queue Control Mode is set to Staff Only (Admins & Moderators). Only staff can pause or resume playback.'
+        });
+        return;
+      }
+
+      const now = Date.now();
+      const elapsed =
+        typeof data.currentTime === 'number' ? data.currentTime : getCalculatedCinemaTime();
+
+      if (data.playing) {
+        cinemaState.playing = true;
+        cinemaState.isPaused = false;
+        cinemaState.pausedAtElapsed = elapsed;
+        cinemaState.currentTime = elapsed;
+        cinemaState.startedAt = now - elapsed * 1000;
+      } else {
+        cinemaState.playing = false;
+        cinemaState.isPaused = true;
+        cinemaState.pausedAtElapsed = elapsed;
+        cinemaState.currentTime = elapsed;
+      }
+
+      io.emit('video:updated', { cinemaState });
+
+      if (isStaff(player)) {
+        addAuditLog({
+          actorUid: player.uid,
+          actorUsername: player.username,
+          actorRole: player.role,
+          actionType: 'media_control',
+          targetUsername: cinemaState.title,
+          details: `${data.playing ? 'Resumed' : 'Paused'} video at ${Math.floor(elapsed)}s`
+        });
+      }
+    });
+
+    socket.on('video:seek', (data: { currentTime: number }) => {
+      const player = players.get(socket.id);
+      if (!canControlMedia(player)) {
+        socket.emit('permission:denied', {
+          message: 'Queue Control Mode is set to Staff Only (Admins & Moderators).'
+        });
+        return;
+      }
+
+      const target = Math.max(0, data.currentTime || 0);
+      cinemaState.currentTime = target;
+      cinemaState.pausedAtElapsed = target;
+      cinemaState.startedAt = Date.now() - target * 1000;
+
+      io.emit('video:updated', { cinemaState });
+    });
+
+    socket.on(
+      'queue:add',
+      (data: { videoId: string; title: string; url: string; duration?: number }) => {
+        const player = players.get(socket.id);
+        if (!canControlMedia(player)) {
+          socket.emit('permission:denied', {
+            message:
+              'Queue Control Mode is set to Staff Only (Admins & Moderators). Regular users cannot add videos to the queue.'
+          });
+          return;
+        }
+
+        const item: QueueItem = {
+          id: `q-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+          videoId: data.videoId,
+          title: data.title || 'Queued Video',
+          url: data.url,
+          duration: data.duration || KNOWN_DURATIONS[data.videoId] || 0,
+          addedBy: player ? player.username : 'Anonymous',
+          addedByColor: player ? player.color : '#3b82f6'
+        };
+        videoQueue.push(item);
+        io.emit('queue:updated', videoQueue);
+
+        const queueMsg: ChatMessage = {
+          id: `qmsg-${Date.now()}`,
+          senderId: 'system',
+          username: 'Queue',
+          color: '#38bdf8',
+          text: `Added "${item.title}" to the video queue.`,
+          timestamp: Date.now()
+        };
+        chatMessages.push(queueMsg);
+        io.emit('chat:new_message', queueMsg);
+      }
+    );
+
+    socket.on('queue:skip', () => {
+      const player = players.get(socket.id);
+      if (!canControlMedia(player)) {
+        socket.emit('permission:denied', {
+          message:
+            'Queue Control Mode is set to Staff Only (Admins & Moderators). Regular users cannot skip videos.'
+        });
+        return;
+      }
+
+      if (player && isStaff(player)) {
+        addAuditLog({
+          actorUid: player.uid,
+          actorUsername: player.username,
+          actorRole: player.role,
+          actionType: 'media_control',
+          targetUsername: cinemaState.title,
+          details: `Skipped current video "${cinemaState.title}"`
+        });
+      }
+      advanceToNextVideo();
+    });
+
+    // =========================================================================
+    // 4. Hierarchical Admin & Moderator Actions (Server-Side Verified)
+    // =========================================================================
+
+    socket.on('admin:request_sync', () => {
+      const caller = players.get(socket.id);
+      if (!isStaff(caller)) return;
+      broadcastAdminSync();
+    });
+
+    // Update Global Server Settings (Queue Control Mode & Auth Mode)
+    socket.on(
+      'admin:update_server_settings',
+      (data: {
+        authMode?: AuthAccessMode;
+        queueControlMode?: QueueControlMode;
+        whitelistedIdentifiers?: string[];
+      }) => {
+        const caller = players.get(socket.id);
+        if (!caller || !isStaff(caller)) {
+          socket.emit('mod:error', {
+            message: 'Only Cinema Staff can update room settings.'
+          });
+          return;
+        }
+
+        // Only Admins can toggle Auth Mode / Whitelist; both Admins and Mods can toggle Queue Control Mode
+        if (data.authMode && caller.role === 'admin') {
+          serverSettings.authMode = data.authMode;
+        }
+        if (Array.isArray(data.whitelistedIdentifiers) && caller.role === 'admin') {
+          const cleaned = Array.from(
+            new Set([
+              'admin',
+              ...data.whitelistedIdentifiers.map((s) => String(s).trim()).filter(Boolean)
+            ])
+          );
+          serverSettings.whitelistedIdentifiers = cleaned;
+        }
+        if (data.queueControlMode) {
+          serverSettings.queueControlMode = data.queueControlMode;
+        }
+
+        io.emit('server:settings_updated', serverSettings);
+        broadcastAdminSync();
+
+        addAuditLog({
+          actorUid: caller.uid,
+          actorUsername: caller.username,
+          actorRole: caller.role,
+          actionType: 'settings_change',
+          targetUsername: 'Server Config',
+          details: `Auth: ${serverSettings.authMode}, Queue: ${serverSettings.queueControlMode}`
+        });
+      }
+    );
+
+    // Tab 1: Scheduled Break Planner (Mod + Admin)
+    socket.on(
+      'mod:set_break',
+      (data: {
+        mode: 'video_timestamp' | 'clock_time' | 'immediate';
+        targetVideoSeconds?: number;
+        targetClockTime?: string;
+        durationMinutes: number;
+        reason?: string;
+      }) => {
+        const caller = players.get(socket.id);
+        if (!isStaff(caller)) return;
+
+        const durMins = Math.max(1, Math.min(60, Number(data.durationMinutes) || 5));
+        const reason = (data.reason || 'Popcorn & Refreshment Intermission').trim().slice(0, 120);
+        const now = Date.now();
+        const isImmediate = data.mode === 'immediate';
+
+        cinemaState.scheduledBreak = {
+          id: `brk-${now}`,
+          mode: data.mode,
+          targetVideoSeconds: data.targetVideoSeconds,
+          targetClockTime: data.targetClockTime,
+          durationMinutes: durMins,
+          reason,
+          scheduledBy: caller!.username,
+          isActive: isImmediate,
+          breakStartedAt: isImmediate ? now : undefined,
+          breakEndsAt: isImmediate ? now + durMins * 60 * 1000 : undefined
+        };
+
+        if (isImmediate) {
+          pauseCinemaVideoForBreak();
+        }
+
+        io.emit('video:updated', { cinemaState });
+
+        addAuditLog({
+          actorUid: caller!.uid,
+          actorUsername: caller!.username,
+          actorRole: caller!.role,
+          actionType: 'scheduled_break',
+          targetUsername: 'All Players',
+          details: isImmediate
+            ? `Started immediate ${durMins}m break: "${reason}"`
+            : data.mode === 'clock_time'
+            ? `Scheduled ${durMins}m break at ${data.targetClockTime}: "${reason}"`
+            : `Scheduled ${durMins}m break at video minute ${Math.round((data.targetVideoSeconds || 0) / 60)}m`
+        });
+
+        const sysMsg: ChatMessage = {
+          id: `brk-plan-${now}`,
+          senderId: 'system',
+          username: 'Staff Notice',
+          color: '#f59e0b',
+          text: isImmediate
+            ? `🍿 ${caller!.username} started a ${durMins}-minute intermission break: ${reason}`
+            : `⏰ ${caller!.username} scheduled a ${durMins}-minute intermission break (${
+                data.mode === 'clock_time'
+                  ? `at ${data.targetClockTime}`
+                  : `at ${Math.floor((data.targetVideoSeconds || 0) / 60)}m ${Math.floor((data.targetVideoSeconds || 0) % 60)}s`
+              }).`,
+          timestamp: now
+        };
+        chatMessages.push(sysMsg);
+        io.emit('chat:new_message', sysMsg);
+      }
+    );
+
+    socket.on('mod:clear_break', () => {
+      const caller = players.get(socket.id);
+      if (!isStaff(caller)) return;
+
+      const wasActive = cinemaState.scheduledBreak?.isActive;
+      cinemaState.scheduledBreak = null;
+      if (wasActive) {
+        resumeCinemaVideoAfterBreak();
+      }
+      io.emit('video:updated', { cinemaState });
+
+      addAuditLog({
+        actorUid: caller!.uid,
+        actorUsername: caller!.username,
+        actorRole: caller!.role,
+        actionType: 'scheduled_break',
+        targetUsername: 'All Players',
+        details: 'Cancelled scheduled/active intermission break and resumed movie'
+      });
+    });
+
+    // Tab 2: User Moderation - Mute Chat / Mute Voice (Mod + Admin, with strict hierarchy protection)
+    socket.on(
+      'mod:mute_user',
+      (data: { targetSocketId?: string; targetUid?: string; muteType: 'chat' | 'voice'; muted: boolean }) => {
+        const caller = players.get(socket.id);
+        if (!isStaff(caller)) return;
+
+        let targetPlayer = data.targetSocketId ? players.get(data.targetSocketId) : undefined;
+        if (!targetPlayer && data.targetUid) {
+          for (const p of players.values()) {
+            if (p.uid === data.targetUid) {
+              targetPlayer = p;
+              break;
+            }
+          }
+        }
+
+        const targetUid = targetPlayer?.uid || data.targetUid || '';
+        const targetRecord = registeredUsers.get(targetUid);
+        const targetRole: UserRole = targetPlayer?.role || targetRecord?.role || 'user';
+        const targetName = targetPlayer?.username || targetRecord?.username || 'User';
+
+        if (caller!.role === 'moderator' && targetRole !== 'user') {
+          socket.emit('mod:error', {
+            message: 'Moderators cannot restrict or modify other Moderators or Admins.'
+          });
+          return;
+        }
+
+        if (targetPlayer) {
+          if (data.muteType === 'chat') {
+            targetPlayer.isMutedChat = data.muted;
+          } else {
+            targetPlayer.isMutedVoice = data.muted;
+            io.to(targetPlayer.id).emit('mod:voice_mute_enforced', {
+              isMutedVoice: data.muted
+            });
+          }
+          io.emit('player:moderation_updated', {
+            id: targetPlayer.id,
+            uid: targetPlayer.uid,
+            role: targetPlayer.role,
+            isMutedChat: targetPlayer.isMutedChat,
+            isMutedVoice: targetPlayer.isMutedVoice
+          });
+        }
+
+        if (targetRecord) {
+          if (data.muteType === 'chat') targetRecord.isMutedChat = data.muted;
+          else targetRecord.isMutedVoice = data.muted;
+        }
+
+        addAuditLog({
+          actorUid: caller!.uid,
+          actorUsername: caller!.username,
+          actorRole: caller!.role,
+          actionType: data.muteType === 'chat' ? 'mute_chat' : 'mute_voice',
+          targetUsername: targetName,
+          details: `${data.muted ? 'Muted' : 'Unmuted'} ${data.muteType} for ${targetName}`
+        });
+      }
+    );
+
+    // Tab 2: Kick / Ban User from Server (Mod + Admin, with strict hierarchy protection)
+    socket.on(
+      'mod:kick_ban',
+      (data: { targetSocketId?: string; targetUid?: string; ban: boolean; reason?: string }) => {
+        const caller = players.get(socket.id);
+        if (!isStaff(caller)) return;
+
+        let targetPlayer = data.targetSocketId ? players.get(data.targetSocketId) : undefined;
+        if (!targetPlayer && data.targetUid) {
+          for (const p of players.values()) {
+            if (p.uid === data.targetUid) {
+              targetPlayer = p;
+              break;
+            }
+          }
+        }
+
+        const targetUid = targetPlayer?.uid || data.targetUid || '';
+        const targetRecord = registeredUsers.get(targetUid);
+        const targetRole: UserRole = targetPlayer?.role || targetRecord?.role || 'user';
+        const targetName = targetPlayer?.username || targetRecord?.username || 'User';
+
+        if (caller!.role === 'moderator' && targetRole !== 'user') {
+          socket.emit('mod:error', {
+            message: 'Moderators cannot kick or ban other Moderators or Admins.'
+          });
+          return;
+        }
+
+        if (targetUid === caller!.uid) return;
+
+        if (targetRecord) {
+          targetRecord.isBanned = data.ban;
+        }
+
+        if (targetPlayer) {
+          io.to(targetPlayer.id).emit('mod:kicked', {
+            reason:
+              data.reason ||
+              (data.ban
+                ? `You have been banned from TheatreTogether by ${caller!.username}.`
+                : `You have been kicked from the cinema by ${caller!.username}.`)
+          });
+          const targetSock = io.sockets.sockets.get(targetPlayer.id);
+          players.delete(targetPlayer.id);
+          io.emit('player:left', { id: targetPlayer.id });
+          targetSock?.disconnect(true);
+        }
+
+        addAuditLog({
+          actorUid: caller!.uid,
+          actorUsername: caller!.username,
+          actorRole: caller!.role,
+          actionType: 'kick_ban',
+          targetUsername: targetName,
+          details: `${data.ban ? 'Banned' : 'Kicked'} ${targetName} (${data.reason || 'Policy violation'})`
+        });
+      }
+    );
+
+    // Tab 4: Staff Management - Promote / Demote Moderator (Admin-only)
+    socket.on(
+      'admin:set_role',
+      (data: { targetUid: string; newRole: 'moderator' | 'user' }) => {
+        const caller = players.get(socket.id);
+        if (!caller || caller.role !== 'admin') {
+          socket.emit('mod:error', {
+            message: 'Only Admins can promote or revoke Moderator privileges.'
+          });
+          return;
+        }
+
+        const targetRecord = registeredUsers.get(data.targetUid);
+        if (targetRecord && targetRecord.role === 'admin') {
+          return;
+        }
+
+        if (targetRecord) {
+          targetRecord.role = data.newRole;
+        }
+
+        for (const acc of userAccounts.values()) {
+          if (acc.uid === data.targetUid) {
+            acc.role = data.newRole;
+          }
+        }
+
+        let targetName = targetRecord?.username || data.targetUid;
+        for (const p of players.values()) {
+          if (p.uid === data.targetUid) {
+            p.role = data.newRole;
+            targetName = p.username;
+            io.to(p.id).emit('player:role_updated', { role: data.newRole });
+            io.emit('player:moderation_updated', {
+              id: p.id,
+              uid: p.uid,
+              role: p.role,
+              isMutedChat: p.isMutedChat,
+              isMutedVoice: p.isMutedVoice
+            });
+          }
+        }
+
+        addAuditLog({
+          actorUid: caller.uid,
+          actorUsername: caller.username,
+          actorRole: caller.role,
+          actionType: 'role_change',
+          targetUsername: targetName,
+          details: `Changed ${targetName}'s role to ${data.newRole.toUpperCase()}`
+        });
+      }
+    );
+
+    // 5. Live Chat (Enforces Server-Side Chat Mute)
+    socket.on('chat:send', (data: { text: string }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+
+      if (player.isMutedChat) {
+        socket.emit('chat:new_message', {
+          id: `muted-${Date.now()}`,
+          senderId: 'system',
+          username: 'Moderation',
+          color: '#ef4444',
+          text: '🔇 You are currently muted in text chat by a moderator.',
+          timestamp: Date.now()
+        });
+        return;
+      }
+
+      const cleanText = (data.text || '').trim().slice(0, 200);
+      if (!cleanText) return;
+
+      const message: ChatMessage = {
+        id: `msg-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
+        senderId: socket.id,
+        username: player.username,
+        color: player.color,
+        role: player.role,
+        text: cleanText,
+        timestamp: Date.now()
+      };
+
+      chatMessages.push(message);
+      if (chatMessages.length > 80) chatMessages.shift();
+
+      io.emit('chat:new_message', message);
+    });
+
+    // 6. Emote & Dance Wheel Sync + Reactions & Popcorn Grab
+    socket.on('player-emote', (data: { emoteName?: string | null }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+
+      const emoteName = data?.emoteName ? String(data.emoteName).slice(0, 24) : null;
+      player.activeEmote = emoteName;
+
+      io.emit('player-emote', {
+        id: socket.id,
+        emoteName
+      });
+    });
+
+    socket.on('player:grab_popcorn', () => {
+      const player = players.get(socket.id);
+      if (!player) return;
+
+      io.emit('player:popcorn_munched', {
+        id: socket.id,
+        username: player.username,
+        timestamp: Date.now(),
+        duration: 5000
+      });
+    });
+
+    socket.on('reaction:send', (data: { emoji: string }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+
+      io.emit('player:reaction', {
+        id: socket.id,
+        username: player.username,
+        emoji: (data.emoji || '🍿').slice(0, 16),
+        timestamp: Date.now()
+      });
+    });
+
+    // 7. WebRTC Mesh Signaling for 3D Proximity Voice Chat (Enforces Voice Mute)
+    socket.on('webrtc:offer', (data: { to: string; offer: any }) => {
+      const player = players.get(socket.id);
+      if (player?.isMutedVoice) return;
+      io.to(data.to).emit('webrtc:offer', {
+        from: socket.id,
+        offer: data.offer
+      });
+    });
+
+    socket.on('webrtc:answer', (data: { to: string; answer: any }) => {
+      io.to(data.to).emit('webrtc:answer', {
+        from: socket.id,
+        answer: data.answer
+      });
+    });
+
+    socket.on('webrtc:ice-candidate', (data: { to: string; candidate: any }) => {
+      io.to(data.to).emit('webrtc:ice-candidate', {
+        from: socket.id,
+        candidate: data.candidate
+      });
+    });
+
+    // 8. Disconnect
+    socket.on('disconnect', () => {
+      const player = players.get(socket.id);
+      if (player) {
+        players.delete(socket.id);
+        socket.broadcast.emit('player:left', { id: socket.id });
+
+        const reg = registeredUsers.get(player.uid);
+        if (reg) reg.lastSeenAt = Date.now();
+
+        addAuditLog({
+          actorUid: player.uid,
+          actorUsername: player.username,
+          actorRole: player.role,
+          actionType: 'leave',
+          targetUsername: player.username,
+          details: `Disconnected from cinema (${player.zone})`
+        });
+      }
+    });
+  });
+
+  app.get('/health', (_req, res) => {
+    res.status(200).send('OK');
+  });
+
+  app.get('/healthz', (_req, res) => {
+    res.status(200).send('ok');
+  });
+
+  app.get('/api/health', (_req, res) => {
+    res.status(200).json({
+      status: 'ok',
+      playersCount: players.size,
+      currentVideo: cinemaState.title,
+      currentTime: getCalculatedCinemaTime(),
+      serverSettings
+    });
+  });
+
+  let viteMiddleware: any = null;
+
+  if (isProd) {
+    const distPath = path.resolve(__dirname, 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.resolve(distPath, 'index.html'));
+    });
+  } else {
+    app.use((req, res, next) => {
+      if (viteMiddleware) {
+        return viteMiddleware(req, res, next);
+      }
+      if (req.method === 'GET' && (req.path === '/' || req.path === '/index.html')) {
+        const builtIndex = path.resolve(__dirname, 'dist', 'index.html');
+        const rootIndex = path.resolve(__dirname, 'index.html');
+        if (fs.existsSync(builtIndex)) {
+          return res.status(200).sendFile(builtIndex);
+        }
+        if (fs.existsSync(rootIndex)) {
+          return res.status(200).sendFile(rootIndex);
+        }
+        return res.status(200).send('<!doctype html><html><body>Starting TheatreTogether...</body></html>');
+      }
+      next();
+    });
+  }
+
+  // Bind port immediately on 0.0.0.0:(process.env.PORT || 3000) so Cloud Run startup probes pass immediately
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`[TheatreTogether Server] Running on http://0.0.0.0:${PORT} (mode: ${isProd ? 'production' : 'development'})`);
+  });
+
+  if (!isProd) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa'
+    });
+    viteMiddleware = vite.middlewares;
+  }
+}
+
+startServer().catch((err) => {
+  console.error('[TheatreTogether Server] Failed to start:', err);
+});

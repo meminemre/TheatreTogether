@@ -1,0 +1,253 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // 0. Global Safety Net: Default-deny catch-all
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Core Primitives & Identity Helpers
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrappedAdmin() {
+      return isSignedIn() && request.auth.token.email == 'mehmeteminemre19@gmail.com';
+    }
+
+    function isVerifiedEduUser() {
+      return isSignedIn() && (
+        request.auth.token.email.matches('.*\\.edu\\.tr$') ||
+        isBootstrappedAdmin()
+      );
+    }
+
+    function isOwner(userId) {
+      return isVerifiedEduUser() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isBootstrappedAdmin() || (
+        isVerifiedEduUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isModerator() {
+      return isVerifiedEduUser() &&
+        exists(/databases/$(database)/documents/users_public/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users_public/$(request.auth.uid)).data.role == 'moderator';
+    }
+
+    // =========================================================================
+    // Validation Blueprints
+    // =========================================================================
+    function isValidUserPublicProfile(data) {
+      return data.keys().hasAll([
+        'uid',
+        'username',
+        'role',
+        'avatarColor',
+        'universityDomain',
+        'isMutedChat',
+        'isMutedVoice',
+        'isBanned',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'uid',
+        'username',
+        'role',
+        'avatarColor',
+        'universityDomain',
+        'isMutedChat',
+        'isMutedVoice',
+        'isBanned',
+        'createdAt',
+        'updatedAt'
+      ]) &&
+      isValidId(data.uid) &&
+      data.username is string && data.username.size() >= 2 && data.username.size() <= 24 &&
+      data.role is string && (data.role == 'admin' || data.role == 'moderator' || data.role == 'user') &&
+      data.avatarColor is string && data.avatarColor.size() >= 4 && data.avatarColor.size() <= 16 &&
+      data.universityDomain is string && data.universityDomain.size() >= 2 && data.universityDomain.size() <= 64 &&
+      data.isMutedChat is bool &&
+      data.isMutedVoice is bool &&
+      data.isBanned is bool &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidUserPrivateProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'email', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 120 &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAdminRecord(data) {
+      return data.keys().hasAll(['uid', 'createdAt']) &&
+        data.keys().hasOnly(['uid', 'createdAt']) &&
+        isValidId(data.uid) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidAuditLogEntry(data) {
+      return data.keys().hasAll([
+        'actorUid',
+        'actorUsername',
+        'actionType',
+        'targetUsername',
+        'details',
+        'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'actorUid',
+        'actorUsername',
+        'actionType',
+        'targetUsername',
+        'details',
+        'createdAt'
+      ]) &&
+      isValidId(data.actorUid) &&
+      data.actorUsername is string && data.actorUsername.size() >= 1 && data.actorUsername.size() <= 32 &&
+      data.actionType is string && (
+        data.actionType == 'join' ||
+        data.actionType == 'leave' ||
+        data.actionType == 'mute_chat' ||
+        data.actionType == 'mute_voice' ||
+        data.actionType == 'kick_ban' ||
+        data.actionType == 'role_change' ||
+        data.actionType == 'media_control' ||
+        data.actionType == 'scheduled_break'
+      ) &&
+      data.targetUsername is string && data.targetUsername.size() >= 1 && data.targetUsername.size() <= 32 &&
+      data.details is string && data.details.size() >= 1 && data.details.size() <= 240 &&
+      data.createdAt is timestamp;
+    }
+
+    // =========================================================================
+    // 1. Public User Profiles (/users_public/{userId})
+    // =========================================================================
+    match /users_public/{userId} {
+      allow get: if isVerifiedEduUser() && isValidId(userId);
+      allow list: if isVerifiedEduUser() && resource.data.isBanned == false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time &&
+        incoming().isMutedChat == false &&
+        incoming().isMutedVoice == false &&
+        incoming().isBanned == false &&
+        (
+          (incoming().role == 'user') ||
+          (incoming().role == 'admin' && isBootstrappedAdmin())
+        );
+
+      allow update: if isVerifiedEduUser() &&
+        isValidId(userId) &&
+        isValidUserPublicProfile(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().universityDomain == existing().universityDomain &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          // Action 1: Owner updates their own username or avatarColor
+          (
+            isOwner(userId) &&
+            existing().isBanned == false &&
+            incoming().role == existing().role &&
+            incoming().isMutedChat == existing().isMutedChat &&
+            incoming().isMutedVoice == existing().isMutedVoice &&
+            incoming().isBanned == existing().isBanned &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarColor', 'updatedAt'])
+          ) ||
+          // Action 2: Moderator moderates a regular user (cannot modify other moderators or admins)
+          (
+            isModerator() &&
+            existing().role == 'user' &&
+            incoming().role == 'user' &&
+            incoming().username == existing().username &&
+            incoming().avatarColor == existing().avatarColor &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['isMutedChat', 'isMutedVoice', 'isBanned', 'updatedAt'])
+          ) ||
+          // Action 3: Admin manages roles or moderation flags
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['username', 'avatarColor', 'role', 'isMutedChat', 'isMutedVoice', 'isBanned', 'updatedAt'])
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // =========================================================================
+    // 2. Private User PII Profiles (/users_private/{userId})
+    // =========================================================================
+    match /users_private/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserPrivateProfile(incoming()) &&
+        incoming().uid == request.auth.uid &&
+        incoming().email == request.auth.token.email &&
+        incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // =========================================================================
+    // 3. Trusted Admin Registry (/admins/{adminId})
+    // =========================================================================
+    match /admins/{adminId} {
+      allow get: if isVerifiedEduUser() && isValidId(adminId) && (request.auth.uid == adminId || isAdmin());
+      allow list: if false;
+
+      allow create: if isValidId(adminId) &&
+        isValidAdminRecord(incoming()) &&
+        incoming().uid == adminId &&
+        incoming().createdAt == request.time &&
+        (isBootstrappedAdmin() || isAdmin());
+
+      allow update: if false;
+      allow delete: if isValidId(adminId) && isBootstrappedAdmin();
+    }
+
+    // =========================================================================
+    // 4. Server & Moderation Audit Logs (/audit_logs/{logId})
+    // =========================================================================
+    match /audit_logs/{logId} {
+      allow get: if isAdmin() && isValidId(logId);
+      allow list: if isAdmin() && resource.data.actorUid is string;
+
+      allow create: if isVerifiedEduUser() &&
+        isValidId(logId) &&
+        isValidAuditLogEntry(incoming()) &&
+        incoming().actorUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        exists(/databases/$(database)/documents/users_public/$(request.auth.uid));
+
+      allow update, delete: if false;
+    }
+  }
+}
