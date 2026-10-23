@@ -868,7 +868,10 @@ export default function App() {
       const isSecurePage =
         typeof window !== 'undefined' && window.location.protocol === 'https:';
 
-      const socket = io(window.location.origin, {
+      const socketUrl =
+        (import.meta as any).env?.VITE_SOCKET_URL || window.location.origin;
+
+      const socket = io(socketUrl, {
         secure: isSecurePage,
         transports: ['websocket', 'polling'],
         reconnection: true,
