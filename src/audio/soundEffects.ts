@@ -10,10 +10,26 @@
  */
 
 let audioCtx: AudioContext | null = null;
+let masterOutputGainNode: GainNode | null = null;
+let masterVolumeLevel = 1.0;
 let soundEffectsMuted = false;
 
 export const setSoundEffectsMuted = (muted: boolean) => {
   soundEffectsMuted = muted;
+};
+
+export const setMasterAudioVolume = (volume: number) => {
+  masterVolumeLevel = Math.max(0, Math.min(1.0, volume));
+  if (masterOutputGainNode && audioCtx) {
+    try {
+      masterOutputGainNode.gain.setTargetAtTime(
+        masterVolumeLevel,
+        audioCtx.currentTime,
+        0.025
+      );
+      masterOutputGainNode.gain.value = masterVolumeLevel;
+    } catch {}
+  }
 };
 
 function getAudioContext(): AudioContext | null {
@@ -30,6 +46,15 @@ function getAudioContext(): AudioContext | null {
     audioCtx.resume().catch(() => {});
   }
   return audioCtx;
+}
+
+function getMasterGainNode(ctx: AudioContext): GainNode {
+  if (!masterOutputGainNode) {
+    masterOutputGainNode = ctx.createGain();
+    masterOutputGainNode.gain.setValueAtTime(masterVolumeLevel, ctx.currentTime);
+    masterOutputGainNode.connect(ctx.destination);
+  }
+  return masterOutputGainNode;
 }
 
 /**
@@ -96,7 +121,7 @@ export const playPopcornSound = () => {
 
     src.connect(filter);
     filter.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getMasterGainNode(ctx));
     src.start(t0);
   });
 };
@@ -115,7 +140,7 @@ export const playClapSound = () => {
   const wetGain = ctx.createGain();
   wetGain.gain.setValueAtTime(0.28, now);
   convolver.connect(wetGain);
-  wetGain.connect(ctx.destination);
+  wetGain.connect(getMasterGainNode(ctx));
 
   // 5 micro-staggered handclap strikes simulating natural studio applause
   const clapStrikes = [0, 0.011, 0.023, 0.095, 0.195];
@@ -149,7 +174,7 @@ export const playClapSound = () => {
 
     src.connect(palmFilter);
     palmFilter.connect(strikeGain);
-    strikeGain.connect(ctx.destination);
+    strikeGain.connect(getMasterGainNode(ctx));
     strikeGain.connect(convolver);
 
     src.start(startTime);
@@ -177,7 +202,7 @@ export const playCheerSound = () => {
   masterGain.gain.exponentialRampToValueAtTime(0.001, now + 0.68);
 
   masterFilter.connect(masterGain);
-  masterGain.connect(ctx.destination);
+  masterGain.connect(getMasterGainNode(ctx));
 
   // Warm F-Major 9th acoustic chord voicings
   const notes = [349.23, 440.0, 523.25, 659.25, 783.99];
@@ -242,7 +267,7 @@ export const playChimeSound = () => {
 
     const src = ctx.createBufferSource();
     src.buffer = buf;
-    src.connect(ctx.destination);
+    src.connect(getMasterGainNode(ctx));
     src.start(t0);
   });
 };
@@ -279,7 +304,7 @@ export const playSitSound = () => {
   filter.frequency.setValueAtTime(520, now);
 
   src.connect(filter);
-  filter.connect(ctx.destination);
+  filter.connect(getMasterGainNode(ctx));
   src.start(now);
 };
 
@@ -323,7 +348,7 @@ export const playPopcornCrunchSound = () => {
 
     src.connect(formant);
     formant.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getMasterGainNode(ctx));
     src.start(t0);
   });
 };
@@ -392,7 +417,7 @@ class TheaterAmbienceManager {
 
     source.connect(lowpass);
     lowpass.connect(gain);
-    gain.connect(ctx.destination);
+    gain.connect(getMasterGainNode(ctx));
     source.start(0);
 
     this.loopSource = source;

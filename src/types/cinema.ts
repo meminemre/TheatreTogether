@@ -70,6 +70,9 @@ export interface AvatarConfig {
 }
 
 export interface AudioSettings {
+  masterVolume?: number;
+  videoVolume?: number;
+  antiTrollProtection?: boolean;
   selectedDeviceId: string;
   inputMode: 'voice_activity' | 'push_to_talk';
   pttKey: string;
@@ -96,6 +99,9 @@ export const DEFAULT_AVATAR_CONFIG: AvatarConfig = {
 };
 
 export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
+  masterVolume: 1.0,
+  videoVolume: 0.85,
+  antiTrollProtection: true,
   selectedDeviceId: '',
   inputMode: 'voice_activity',
   pttKey: 'KeyV',
@@ -168,6 +174,8 @@ export interface CinemaState {
   currentTime: number;
   pausedAtElapsed: number;
   startedAt: number;
+  serverTime?: number;
+  clientReceivedAt?: number;
   requestedBy: string;
   requestedByColor: string;
   scheduledBreak?: ScheduledBreakState | null;

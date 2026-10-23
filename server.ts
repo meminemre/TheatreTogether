@@ -104,6 +104,7 @@ interface CinemaState {
   currentTime: number;
   pausedAtElapsed: number;
   startedAt: number;
+  serverTime?: number;
   requestedBy: string;
   requestedByColor: string;
   scheduledBreak?: ScheduledBreakState | null;
@@ -468,12 +469,12 @@ async function startServer() {
     });
   });
 
-  // Default initial video: Big Buck Bunny (Open Movie)
+  // Default initial video: Sintel / Cyberpunk 1080p Open Cinema
   let cinemaState: CinemaState = {
-    videoId: 'aqz-KE-bpKQ',
-    title: 'Big Buck Bunny (4K 60fps Open Movie)',
-    url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
-    duration: 635,
+    videoId: 'qIcTM8WXFjk',
+    title: 'Cyberpunk 2077 - Official Cinematic E3 Trailer',
+    url: 'https://www.youtube.com/watch?v=qIcTM8WXFjk',
+    duration: 254,
     playing: true,
     isPaused: false,
     currentTime: 0,
@@ -487,21 +488,21 @@ async function startServer() {
   const videoQueue: QueueItem[] = [
     {
       id: 'q-default-1',
-      videoId: 'qIcTM8WXFjk',
-      title: 'Cyberpunk 2077 - Official Cinematic E3 Trailer',
-      url: 'https://www.youtube.com/watch?v=qIcTM8WXFjk',
-      duration: 254,
-      addedBy: 'Cinema Bot',
-      addedByColor: '#8b5cf6'
-    },
-    {
-      id: 'q-default-2',
       videoId: 'eRsGyueVLvQ',
       title: 'Sintel - Third Open Movie by Blender Foundation',
       url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
       duration: 888,
       addedBy: 'Cinema Bot',
       addedByColor: '#ec4899'
+    },
+    {
+      id: 'q-default-2',
+      videoId: 'cWGEvYd8y_c',
+      title: '1980s Retro Drive-In Movie Theater Intro & Countdowns',
+      url: 'https://www.youtube.com/watch?v=cWGEvYd8y_c',
+      duration: 602,
+      addedBy: 'Cinema Bot',
+      addedByColor: '#8b5cf6'
     }
   ];
 
@@ -512,6 +513,14 @@ async function startServer() {
       return cinemaState.pausedAtElapsed;
     }
     return Math.max(0, (Date.now() - cinemaState.startedAt) / 1000);
+  }
+
+  function getSyncedCinemaState(): CinemaState {
+    return {
+      ...cinemaState,
+      currentTime: getCalculatedCinemaTime(),
+      serverTime: Date.now()
+    };
   }
 
   function pauseCinemaVideoForBreak() {
@@ -529,7 +538,15 @@ async function startServer() {
     cinemaState.startedAt = Date.now() - elapsed * 1000;
   }
 
-  function advanceToNextVideo(): void {
+  let lastAdvanceAt = 0;
+
+  function advanceToNextVideo(forceSkip: boolean = false): void {
+    const now = Date.now();
+    if (!forceSkip && now - lastAdvanceAt < 4000) {
+      return;
+    }
+    lastAdvanceAt = now;
+
     if (videoQueue.length > 0) {
       const nextVideo = videoQueue.shift()!;
       const dur = nextVideo.duration || KNOWN_DURATIONS[nextVideo.videoId] || 0;
@@ -542,20 +559,22 @@ async function startServer() {
         isPaused: false,
         currentTime: 0,
         pausedAtElapsed: 0,
-        startedAt: Date.now(),
+        startedAt: now,
+        serverTime: now,
         requestedBy: nextVideo.addedBy,
         requestedByColor: nextVideo.addedByColor,
         scheduledBreak: cinemaState.scheduledBreak
       };
-      io.emit('video:updated', { cinemaState });
+      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
       io.emit('queue:updated', videoQueue);
-    } else if (cinemaState.duration > 0) {
-      cinemaState.startedAt = Date.now();
+    } else if (cinemaState.duration > 0 || forceSkip) {
+      cinemaState.startedAt = now;
       cinemaState.currentTime = 0;
       cinemaState.pausedAtElapsed = 0;
       cinemaState.isPaused = false;
       cinemaState.playing = true;
-      io.emit('video:updated', { cinemaState });
+      cinemaState.serverTime = now;
+      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
     }
   }
 
@@ -568,7 +587,7 @@ async function startServer() {
       if (sb.isActive && sb.breakEndsAt && now >= sb.breakEndsAt) {
         cinemaState.scheduledBreak = null;
         resumeCinemaVideoAfterBreak();
-        io.emit('video:updated', { cinemaState });
+        io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
         const resumeMsg: ChatMessage = {
           id: `brk-end-${now}`,
@@ -606,7 +625,7 @@ async function startServer() {
           sb.breakStartedAt = now;
           sb.breakEndsAt = now + sb.durationMinutes * 60 * 1000;
           pauseCinemaVideoForBreak();
-          io.emit('video:updated', { cinemaState });
+          io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
           const breakMsg: ChatMessage = {
             id: `brk-start-${now}`,
@@ -623,9 +642,9 @@ async function startServer() {
     }
 
     if (!cinemaState.isPaused && cinemaState.playing && cinemaState.duration > 0) {
-      const targetSeconds = (Date.now() - cinemaState.startedAt) / 1000;
+      const targetSeconds = (now - cinemaState.startedAt) / 1000;
       if (targetSeconds >= cinemaState.duration) {
-        advanceToNextVideo();
+        advanceToNextVideo(false);
       }
     }
   }, 1000);
@@ -761,10 +780,7 @@ async function startServer() {
           selfId: socket.id,
           selfRole: role,
           players: Array.from(players.values()),
-          cinemaState: {
-            ...cinemaState,
-            currentTime: getCalculatedCinemaTime()
-          },
+          cinemaState: getSyncedCinemaState(),
           queue: videoQueue,
           chatMessages: chatMessages.slice(-50),
           serverSettings
@@ -854,7 +870,7 @@ async function startServer() {
         player.zone = getZone(data.position[2]);
         player.lastActionTime = Date.now();
 
-        if ((player.isWalking || player.isSitting) && player.activeEmote) {
+        if (player.isWalking && player.activeEmote) {
           player.activeEmote = null;
           io.emit('player-emote', { id: socket.id, emoteName: null });
         }
@@ -891,6 +907,8 @@ async function startServer() {
         const color = player.color;
         const dur = data.duration || KNOWN_DURATIONS[data.videoId] || 0;
 
+        const now = Date.now();
+        lastAdvanceAt = now;
         cinemaState = {
           videoId: data.videoId,
           title: data.title || 'Custom Video',
@@ -900,13 +918,14 @@ async function startServer() {
           isPaused: false,
           currentTime: 0,
           pausedAtElapsed: 0,
-          startedAt: Date.now(),
+          startedAt: now,
+          serverTime: now,
           requestedBy: username,
           requestedByColor: color,
           scheduledBreak: cinemaState.scheduledBreak
         };
 
-        io.emit('video:updated', { cinemaState });
+        io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
         if (isStaff(player)) {
           addAuditLog({
@@ -936,7 +955,7 @@ async function startServer() {
       if (
         data.videoId === cinemaState.videoId &&
         typeof data.duration === 'number' &&
-        data.duration > 0 &&
+        data.duration > 5 &&
         cinemaState.duration === 0
       ) {
         cinemaState.duration = Math.ceil(data.duration);
@@ -944,11 +963,17 @@ async function startServer() {
       }
     });
 
+    socket.on('video:request_sync', () => {
+      socket.emit('video:sync', { cinemaState: getSyncedCinemaState() });
+    });
+
     socket.on('video:ended', (data: { videoId: string }) => {
       if (data.videoId === cinemaState.videoId) {
         const elapsed = getCalculatedCinemaTime();
-        if (elapsed >= 5) {
-          advanceToNextVideo();
+        const minRequiredElapsed =
+          cinemaState.duration > 10 ? Math.max(5, cinemaState.duration - 6) : 5;
+        if (elapsed >= minRequiredElapsed) {
+          advanceToNextVideo(false);
         }
       }
     });
@@ -982,7 +1007,7 @@ async function startServer() {
         cinemaState.currentTime = elapsed;
       }
 
-      io.emit('video:updated', { cinemaState });
+      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
       if (isStaff(player)) {
         addAuditLog({
@@ -1010,7 +1035,7 @@ async function startServer() {
       cinemaState.pausedAtElapsed = target;
       cinemaState.startedAt = Date.now() - target * 1000;
 
-      io.emit('video:updated', { cinemaState });
+      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
     });
 
     socket.on(
@@ -1070,7 +1095,7 @@ async function startServer() {
           details: `Skipped current video "${cinemaState.title}"`
         });
       }
-      advanceToNextVideo();
+      advanceToNextVideo(true);
     });
 
     // =========================================================================
@@ -1471,7 +1496,7 @@ async function startServer() {
       });
     });
 
-    // 7. WebRTC Mesh Signaling for 3D Proximity Voice Chat (Enforces Voice Mute)
+    // 7. WebRTC Mesh Signaling + Live 3D Proximity Voice Stream Relay (Enforces Voice Mute)
     socket.on('webrtc:offer', (data: { to: string; offer: any }) => {
       const player = players.get(socket.id);
       if (player?.isMutedVoice) return;
@@ -1492,6 +1517,33 @@ async function startServer() {
       io.to(data.to).emit('webrtc:ice-candidate', {
         from: socket.id,
         candidate: data.candidate
+      });
+    });
+
+    socket.on(
+      'voice:stream',
+      (data: { pcm: ArrayBuffer | number[]; sampleRate?: number; level?: number }) => {
+        const player = players.get(socket.id);
+        if (!player || player.isMutedVoice || player.isSelfMuted) return;
+        if (!data || !data.pcm) return;
+
+        socket.broadcast.emit('voice:stream', {
+          id: socket.id,
+          pcm: data.pcm,
+          sampleRate: data.sampleRate || 16000,
+          level: typeof data.level === 'number' ? data.level : 0.5
+        });
+      }
+    );
+
+    socket.on('player:speaking', (data: { isSpeaking: boolean; level?: number }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+      const canSpeak = !player.isMutedVoice && !player.isSelfMuted;
+      socket.broadcast.emit('player:speaking_updated', {
+        id: socket.id,
+        isSpeaking: canSpeak && !!data?.isSpeaking,
+        level: canSpeak && data?.isSpeaking ? Math.min(1, Math.max(0, Number(data.level) || 0.4)) : 0
       });
     });
 

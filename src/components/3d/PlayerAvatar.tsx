@@ -169,8 +169,71 @@ function drawSlashMicrophoneBadge(
   ctx.restore();
 }
 
+/**
+ * Draws a crisp vector speaker (Volume2 / Hoparlör) icon centered at (cx, cy) with given radius
+ * when a player is actively speaking.
+ */
+function drawSpeakerBadge(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number
+) {
+  ctx.save();
+
+  // Outer emerald badge circle with soft glow
+  ctx.shadowColor = 'rgba(16, 185, 129, 0.85)';
+  ctx.shadowBlur = 8;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 2;
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(16, 185, 129, 0.95)';
+  ctx.fill();
+
+  ctx.lineWidth = Math.max(2, radius * 0.12);
+  ctx.strokeStyle = '#a7f3d0';
+  ctx.stroke();
+
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  const s = radius / 24;
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Speaker body + cone polygon
+  ctx.beginPath();
+  ctx.moveTo(cx - 10 * s, cy - 3.8 * s);
+  ctx.lineTo(cx - 5.2 * s, cy - 3.8 * s);
+  ctx.lineTo(cx + 0.8 * s, cy - 9.2 * s);
+  ctx.lineTo(cx + 0.8 * s, cy + 9.2 * s);
+  ctx.lineTo(cx - 5.2 * s, cy + 3.8 * s);
+  ctx.lineTo(cx - 10 * s, cy + 3.8 * s);
+  ctx.closePath();
+  ctx.fill();
+
+  // 2. Inner sound wave arc
+  ctx.lineWidth = Math.max(2.0, 2.5 * s);
+  ctx.beginPath();
+  ctx.arc(cx + 1.2 * s, cy, 5.2 * s, -Math.PI * 0.32, Math.PI * 0.32, false);
+  ctx.stroke();
+
+  // 3. Outer sound wave arc
+  ctx.beginPath();
+  ctx.arc(cx + 1.2 * s, cy, 9.2 * s, -Math.PI * 0.36, Math.PI * 0.36, false);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
 let cachedServerMuteBadgeTexture: THREE.CanvasTexture | null = null;
 let cachedUserMuteBadgeTexture: THREE.CanvasTexture | null = null;
+let cachedSpeakerBadgeTexture: THREE.CanvasTexture | null = null;
 
 function getSharedMuteBadgeTexture(isServerMuted: boolean): THREE.CanvasTexture {
   if (isServerMuted && cachedServerMuteBadgeTexture) return cachedServerMuteBadgeTexture;
@@ -194,16 +257,77 @@ function getSharedMuteBadgeTexture(isServerMuted: boolean): THREE.CanvasTexture 
   return tex;
 }
 
+function getSharedSpeakerBadgeTexture(): THREE.CanvasTexture {
+  if (cachedSpeakerBadgeTexture) return cachedSpeakerBadgeTexture;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    drawSpeakerBadge(ctx, 64, 64, 48);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  cachedSpeakerBadgeTexture = tex;
+  return tex;
+}
+
+const EMOTE_BUBBLE_TEXTURES = new Map<string, THREE.CanvasTexture>();
+
+function getEmoteBubbleTexture(text: string): THREE.CanvasTexture {
+  if (EMOTE_BUBBLE_TEXTURES.has(text)) {
+    return EMOTE_BUBBLE_TEXTURES.get(text)!;
+  }
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 320;
+  canvas.height = 100;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Glowing badge background
+    ctx.shadowColor = 'rgba(229, 9, 20, 0.9)';
+    ctx.shadowBlur = 14;
+    ctx.shadowOffsetY = 3;
+
+    ctx.fillStyle = 'rgba(18, 18, 22, 0.96)';
+    ctx.beginPath();
+    ctx.roundRect(16, 12, canvas.width - 32, canvas.height - 24, 26);
+    ctx.fill();
+
+    ctx.lineWidth = 3.5;
+    ctx.strokeStyle = '#e50914';
+    ctx.stroke();
+
+    ctx.shadowColor = 'transparent';
+    ctx.shadowBlur = 0;
+    ctx.font = '700 34px Inter, system-ui, -apple-system, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  EMOTE_BUBBLE_TEXTURES.set(text, tex);
+  return tex;
+}
+
 /**
  * Generates a high-DPI 2D CanvasTexture with a 100% transparent background
- * displaying the player's username (plus slash-microphone icon if muted, and optional emote badge)
- * for the depth-tested 2D Sprite nametag.
+ * displaying the player's username (plus slash-microphone icon if muted, speaker icon if speaking,
+ * and optional emote badge) for the depth-tested 2D Sprite nametag.
  */
 function createUsernameSpriteTexture(
   username: string,
   activeEmote?: EmoteName | null,
   isServerMuted: boolean = false,
-  isSelfMuted: boolean = false
+  isSelfMuted: boolean = false,
+  isSpeaking: boolean = false
 ): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
@@ -226,6 +350,8 @@ function createUsernameSpriteTexture(
     }
 
     const isMutedAny = isServerMuted || isSelfMuted;
+    const isActivelySpeaking = !isMutedAny && isSpeaking;
+    const hasBadge = isMutedAny || isActivelySpeaking;
     const nameY = activeEmote ? 105 : 88;
     ctx.font = '700 42px Inter, system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
@@ -235,7 +361,7 @@ function createUsernameSpriteTexture(
     const textWidth = Math.min(380, textMetrics.width);
     const badgeRadius = 21;
     const badgeGap = 12;
-    const totalOffset = isMutedAny ? (badgeRadius * 2 + badgeGap) / 2 : 0;
+    const totalOffset = hasBadge ? (badgeRadius * 2 + badgeGap) / 2 : 0;
     const textCenterX = canvas.width / 2 + totalOffset;
 
     ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
@@ -246,12 +372,15 @@ function createUsernameSpriteTexture(
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
     ctx.strokeText(username, textCenterX, nameY);
 
-    ctx.fillStyle = '#ffffff';
+    ctx.fillStyle = isActivelySpeaking ? '#6ee7b7' : '#ffffff';
     ctx.fillText(username, textCenterX, nameY);
 
     if (isMutedAny) {
       const iconCenterX = textCenterX - textWidth / 2 - badgeGap - badgeRadius;
       drawSlashMicrophoneBadge(ctx, iconCenterX, nameY, badgeRadius, isServerMuted);
+    } else if (isActivelySpeaking) {
+      const iconCenterX = textCenterX - textWidth / 2 - badgeGap - badgeRadius;
+      drawSpeakerBadge(ctx, iconCenterX, nameY, badgeRadius);
     }
   }
   const texture = new THREE.CanvasTexture(canvas);
@@ -283,11 +412,16 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   const nametagMaterialRef = useRef<THREE.SpriteMaterial>(null);
   const muteBadgeSpriteRef = useRef<THREE.Sprite>(null);
   const muteBadgeMaterialRef = useRef<THREE.SpriteMaterial>(null);
+  const emoteBubbleSpriteRef = useRef<THREE.Sprite>(null);
+  const emoteBubbleMaterialRef = useRef<THREE.SpriteMaterial>(null);
 
   const fallbackTargetPos = useRef(new THREE.Vector3(...player.position));
   const targetQuat = useRef(new THREE.Quaternion());
   const prevPos = useRef(new THREE.Vector3(...player.position));
   const initializedRef = useRef(false);
+  const lastActiveWallTimeRef = useRef<number>(Date.now());
+  const prevTargetRotRef = useRef<number>(player.rotation);
+  const prevSittingRef = useRef<boolean>(player.isSitting);
 
   const avatarConfig: AvatarConfig = {
     ...DEFAULT_AVATAR_CONFIG,
@@ -323,6 +457,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   const isServerMuted = !!player.isMutedVoice;
   const isSelfMuted = !!player.isSelfMuted;
   const isVoiceMuted = isServerMuted || isSelfMuted;
+  const isSpeakingVisible = !isVoiceMuted && !!isSpeaking;
 
   const nametagTexture = useMemo(
     () =>
@@ -330,14 +465,18 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         player.username || 'Player',
         activeEmote,
         isServerMuted,
-        isSelfMuted
+        isSelfMuted,
+        isSpeakingVisible
       ),
-    [player.username, activeEmote, isServerMuted, isSelfMuted]
+    [player.username, activeEmote, isServerMuted, isSelfMuted, isSpeakingVisible]
   );
 
   const muteBadgeTexture = useMemo(
-    () => getSharedMuteBadgeTexture(isServerMuted),
-    [isServerMuted]
+    () =>
+      isVoiceMuted
+        ? getSharedMuteBadgeTexture(isServerMuted)
+        : getSharedSpeakerBadgeTexture(),
+    [isVoiceMuted, isServerMuted]
   );
 
   useEffect(() => {
@@ -345,6 +484,24 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       nametagTexture.dispose();
     };
   }, [nametagTexture]);
+
+  // Reset inactivity timer for the local player on any keyboard, mouse, or touch input
+  useEffect(() => {
+    if (!isSelf || previewMode) return;
+    const markLocalActive = () => {
+      lastActiveWallTimeRef.current = Date.now();
+    };
+    window.addEventListener('keydown', markLocalActive, { passive: true });
+    window.addEventListener('pointerdown', markLocalActive, { passive: true });
+    window.addEventListener('pointermove', markLocalActive, { passive: true });
+    window.addEventListener('touchstart', markLocalActive, { passive: true });
+    return () => {
+      window.removeEventListener('keydown', markLocalActive);
+      window.removeEventListener('pointerdown', markLocalActive);
+      window.removeEventListener('pointermove', markLocalActive);
+      window.removeEventListener('touchstart', markLocalActive);
+    };
+  }, [isSelf, previewMode]);
 
   const isAvatarVisible = previewMode || !isSelf || showSelfAvatar;
 
@@ -429,9 +586,32 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     }
 
     if (muteBadgeSpriteRef.current) {
-      muteBadgeSpriteRef.current.visible = withinDistance && isVoiceMuted;
-      if (withinDistance && isVoiceMuted && muteBadgeMaterialRef.current) {
+      const showTopBadge = withinDistance && (isVoiceMuted || isSpeakingVisible);
+      muteBadgeSpriteRef.current.visible = showTopBadge;
+      if (showTopBadge && muteBadgeMaterialRef.current) {
         muteBadgeMaterialRef.current.opacity = distanceOpacity;
+      }
+    }
+
+    // Dynamic 3D Floating Emote & Reaction Bubble above avatar
+    const activeReactionText =
+      currentEmote && EMOTE_BADGE_MAP[currentEmote]
+        ? EMOTE_BADGE_MAP[currentEmote]
+        : player.reaction && Date.now() - player.reaction.timestamp < 5000
+        ? EMOTE_BADGE_MAP[player.reaction.emoji as EmoteName] || player.reaction.emoji
+        : null;
+
+    if (emoteBubbleSpriteRef.current) {
+      const showEmoteBubble = withinDistance && !!activeReactionText;
+      emoteBubbleSpriteRef.current.visible = showEmoteBubble;
+      if (showEmoteBubble && emoteBubbleMaterialRef.current) {
+        emoteBubbleMaterialRef.current.opacity = distanceOpacity;
+        const targetMap = getEmoteBubbleTexture(activeReactionText!);
+        if (emoteBubbleMaterialRef.current.map !== targetMap) {
+          emoteBubbleMaterialRef.current.map = targetMap;
+          emoteBubbleMaterialRef.current.needsUpdate = true;
+        }
+        emoteBubbleSpriteRef.current.position.y = 2.62 + Math.sin(t * 3.5) * 0.04;
       }
     }
 
@@ -441,6 +621,42 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
     const isMoving = !isSitting && (velocity > 0.05 || isWalkingFlag);
     const limbLerp = 1 - Math.exp(-14 * delta);
+    const idleLerp = 1 - Math.exp(-7 * delta);
+
+    const rotDelta = Math.abs(targetRot - prevTargetRotRef.current);
+    const sittingChanged = isSitting !== prevSittingRef.current;
+    prevTargetRotRef.current = targetRot;
+    prevSittingRef.current = isSitting;
+
+    const isPopcornMunching =
+      !!player.popcornMunchUntil && Date.now() < player.popcornMunchUntil;
+
+    if (
+      isMoving ||
+      rotDelta > 0.008 ||
+      sittingChanged ||
+      !!currentEmote ||
+      isPopcornMunching ||
+      (!isVoiceMuted && isSpeaking)
+    ) {
+      lastActiveWallTimeRef.current = Date.now();
+    }
+
+    const inactiveSeconds = (Date.now() - lastActiveWallTimeRef.current) / 1000;
+    const isInactiveIdle = inactiveSeconds >= 30;
+
+    // Smooth plateau envelope helper: 0 -> 1 -> 1 -> 0 within [start, end]
+    const getIdleEnvelope = (
+      timeInCycle: number,
+      start: number,
+      end: number,
+      ramp: number = 0.85
+    ): number => {
+      if (timeInCycle <= start || timeInCycle >= end) return 0;
+      const fadeIn = THREE.MathUtils.smoothstep(timeInCycle, start, start + ramp);
+      const fadeOut = 1 - THREE.MathUtils.smoothstep(timeInCycle, end - ramp, end);
+      return fadeIn * fadeOut;
+    };
 
     const resetBodyOffsets = () => {
       if (bodyBounceRef.current) {
@@ -490,53 +706,20 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       if (leftArmRef.current) {
         leftArmRef.current.rotation.set(swing * 0.35, 0, 0);
       }
-    } else if (isSitting) {
-      resetBodyOffsets();
-      if (leftLegRef.current) {
-        leftLegRef.current.rotation.x = THREE.MathUtils.damp(
-          leftLegRef.current.rotation.x,
-          -Math.PI / 2,
-          12,
-          delta
-        );
-        leftLegRef.current.rotation.z = THREE.MathUtils.lerp(
-          leftLegRef.current.rotation.z,
-          0,
-          limbLerp
-        );
-        leftLegRef.current.position.set(-0.16, 0.4, 0.22);
-      }
-      if (rightLegRef.current) {
-        rightLegRef.current.rotation.x = THREE.MathUtils.damp(
-          rightLegRef.current.rotation.x,
-          -Math.PI / 2,
-          12,
-          delta
-        );
-        rightLegRef.current.rotation.z = THREE.MathUtils.lerp(
-          rightLegRef.current.rotation.z,
-          0,
-          limbLerp
-        );
-        rightLegRef.current.position.set(0.16, 0.4, 0.22);
-      }
-      if (rightArmRef.current) {
-        rightArmRef.current.rotation.set(
-          THREE.MathUtils.damp(rightArmRef.current.rotation.x, -0.3, 12, delta),
-          0,
-          0
-        );
-      }
-      if (leftArmRef.current) {
-        leftArmRef.current.rotation.set(
-          THREE.MathUtils.damp(leftArmRef.current.rotation.x, -0.3, 12, delta),
-          0,
-          0
-        );
-      }
     } else if (currentEmote) {
-      if (leftLegRef.current) leftLegRef.current.position.set(-0.16, 0.45, 0);
-      if (rightLegRef.current) rightLegRef.current.position.set(0.16, 0.45, 0);
+      if (isSitting) {
+        if (leftLegRef.current) {
+          leftLegRef.current.rotation.set(-Math.PI / 2, 0, 0);
+          leftLegRef.current.position.set(-0.16, 0.4, 0.22);
+        }
+        if (rightLegRef.current) {
+          rightLegRef.current.rotation.set(-Math.PI / 2, 0, 0);
+          rightLegRef.current.position.set(0.16, 0.4, 0.22);
+        }
+      } else {
+        if (leftLegRef.current) leftLegRef.current.position.set(-0.16, 0.45, 0);
+        if (rightLegRef.current) rightLegRef.current.position.set(0.16, 0.45, 0);
+      }
 
       switch (currentEmote) {
         case 'hype': {
@@ -560,11 +743,13 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           if (rightArmRef.current) {
             rightArmRef.current.rotation.set(-1.3 - beat * 0.75, 0, 0.45 - beat * 0.25);
           }
-          if (leftLegRef.current) {
-            leftLegRef.current.rotation.set(beat * 0.35, 0, -0.08);
-          }
-          if (rightLegRef.current) {
-            rightLegRef.current.rotation.set(-beat * 0.35, 0, 0.08);
+          if (!isSitting) {
+            if (leftLegRef.current) {
+              leftLegRef.current.rotation.set(beat * 0.35, 0, -0.08);
+            }
+            if (rightLegRef.current) {
+              rightLegRef.current.rotation.set(-beat * 0.35, 0, 0.08);
+            }
           }
           break;
         }
@@ -590,11 +775,13 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           if (rightArmRef.current) {
             rightArmRef.current.rotation.set(-frontBack, 0, armSweep + 0.25);
           }
-          if (leftLegRef.current) {
-            leftLegRef.current.rotation.set(0, 0, -hipSwing * 0.7);
-          }
-          if (rightLegRef.current) {
-            rightLegRef.current.rotation.set(0, 0, -hipSwing * 0.7);
+          if (!isSitting) {
+            if (leftLegRef.current) {
+              leftLegRef.current.rotation.set(0, 0, -hipSwing * 0.7);
+            }
+            if (rightLegRef.current) {
+              rightLegRef.current.rotation.set(0, 0, -hipSwing * 0.7);
+            }
           }
           break;
         }
@@ -633,11 +820,13 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
               stepIndex === 3 ? Math.PI / 2 : 0.15
             );
           }
-          if (leftLegRef.current) {
-            leftLegRef.current.rotation.set(stepIndex === 0 ? -0.4 : 0, 0, 0);
-          }
-          if (rightLegRef.current) {
-            rightLegRef.current.rotation.set(stepIndex === 2 ? -0.4 : 0, 0, 0);
+          if (!isSitting) {
+            if (leftLegRef.current) {
+              leftLegRef.current.rotation.set(stepIndex === 0 ? -0.4 : 0, 0, 0);
+            }
+            if (rightLegRef.current) {
+              rightLegRef.current.rotation.set(stepIndex === 2 ? -0.4 : 0, 0, 0);
+            }
           }
           break;
         }
@@ -729,7 +918,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
         case 'zen': {
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.set(0, 0.38 + Math.sin(t * 2.5) * 0.1, 0);
+            bodyBounceRef.current.position.set(0, (isSitting ? 0.18 : 0.38) + Math.sin(t * 2.5) * 0.1, 0);
           }
           if (torsoRef.current) {
             torsoRef.current.rotation.set(0, Math.sin(t * 1.2) * 0.15, 0);
@@ -743,14 +932,210 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           if (rightArmRef.current) {
             rightArmRef.current.rotation.set(-0.7, -0.35, 0.45);
           }
-          if (leftLegRef.current) {
-            leftLegRef.current.rotation.set(-1.1, 0.4, -0.6);
-          }
-          if (rightLegRef.current) {
-            rightLegRef.current.rotation.set(-1.1, -0.4, 0.6);
+          if (!isSitting) {
+            if (leftLegRef.current) {
+              leftLegRef.current.rotation.set(-1.1, 0.4, -0.6);
+            }
+            if (rightLegRef.current) {
+              rightLegRef.current.rotation.set(-1.1, -0.4, 0.6);
+            }
           }
           break;
         }
+      }
+    } else if (isSitting) {
+      if (leftLegRef.current) {
+        leftLegRef.current.rotation.x = THREE.MathUtils.damp(
+          leftLegRef.current.rotation.x,
+          -Math.PI / 2,
+          12,
+          delta
+        );
+        leftLegRef.current.rotation.z = THREE.MathUtils.lerp(
+          leftLegRef.current.rotation.z,
+          0,
+          limbLerp
+        );
+        leftLegRef.current.position.set(-0.16, 0.4, 0.22);
+      }
+      if (rightLegRef.current) {
+        rightLegRef.current.rotation.x = THREE.MathUtils.damp(
+          rightLegRef.current.rotation.x,
+          -Math.PI / 2,
+          12,
+          delta
+        );
+        rightLegRef.current.rotation.z = THREE.MathUtils.lerp(
+          rightLegRef.current.rotation.z,
+          0,
+          limbLerp
+        );
+        rightLegRef.current.position.set(0.16, 0.4, 0.22);
+      }
+
+      if (isInactiveIdle) {
+        const idleElapsed = inactiveSeconds - 30;
+        const cycleTime = idleElapsed % 20;
+        const watchEnv = getIdleEnvelope(cycleTime, 0.4, 5.2, 0.9);
+        const stretchEnv = getIdleEnvelope(cycleTime, 8.5, 14.0, 1.0);
+        const lookEnv = getIdleEnvelope(cycleTime, 14.5, 18.5, 0.8);
+        const lookWave = Math.sin(((cycleTime - 14.5) / 4.0) * Math.PI * 2);
+        const stretchPulse = Math.sin(t * 3.2) * 0.08 * stretchEnv;
+
+        const targetHeadX = 0.32 * watchEnv - 0.22 * stretchEnv;
+        const targetHeadY = 0.28 * watchEnv + 0.36 * lookWave * lookEnv;
+        const targetHeadZ = -0.08 * watchEnv + Math.sin(t * 2.4) * 0.1 * stretchEnv;
+
+        const targetTorsoX = 0.04 * watchEnv - 0.12 * stretchEnv;
+        const targetTorsoY = 0.08 * watchEnv + 0.12 * lookWave * lookEnv;
+
+        const targetLeftArmX = -0.3 - 0.85 * watchEnv - 2.05 * stretchEnv + stretchPulse;
+        const targetLeftArmY = 0.52 * watchEnv;
+        const targetLeftArmZ = 0.42 * watchEnv - 0.26 * stretchEnv;
+
+        const targetRightArmX = -0.3 - 2.05 * stretchEnv - stretchPulse;
+        const targetRightArmZ = 0.26 * stretchEnv;
+
+        if (headRef.current) {
+          headRef.current.rotation.set(
+            THREE.MathUtils.lerp(headRef.current.rotation.x, targetHeadX, idleLerp),
+            THREE.MathUtils.lerp(headRef.current.rotation.y, targetHeadY, idleLerp),
+            THREE.MathUtils.lerp(headRef.current.rotation.z, targetHeadZ, idleLerp)
+          );
+        }
+        if (torsoRef.current) {
+          torsoRef.current.rotation.set(
+            THREE.MathUtils.lerp(torsoRef.current.rotation.x, targetTorsoX, idleLerp),
+            THREE.MathUtils.lerp(torsoRef.current.rotation.y, targetTorsoY, idleLerp),
+            THREE.MathUtils.lerp(torsoRef.current.rotation.z, 0, idleLerp)
+          );
+        }
+        if (leftArmRef.current) {
+          leftArmRef.current.rotation.set(
+            THREE.MathUtils.lerp(leftArmRef.current.rotation.x, targetLeftArmX, idleLerp),
+            THREE.MathUtils.lerp(leftArmRef.current.rotation.y, targetLeftArmY, idleLerp),
+            THREE.MathUtils.lerp(leftArmRef.current.rotation.z, targetLeftArmZ, idleLerp)
+          );
+        }
+        if (rightArmRef.current) {
+          rightArmRef.current.rotation.set(
+            THREE.MathUtils.lerp(rightArmRef.current.rotation.x, targetRightArmX, idleLerp),
+            THREE.MathUtils.lerp(rightArmRef.current.rotation.y, 0, idleLerp),
+            THREE.MathUtils.lerp(rightArmRef.current.rotation.z, targetRightArmZ, idleLerp)
+          );
+        }
+      } else {
+        resetBodyOffsets();
+        if (rightArmRef.current) {
+          rightArmRef.current.rotation.set(
+            THREE.MathUtils.damp(rightArmRef.current.rotation.x, -0.3, 12, delta),
+            0,
+            0
+          );
+        }
+        if (leftArmRef.current) {
+          leftArmRef.current.rotation.set(
+            THREE.MathUtils.damp(leftArmRef.current.rotation.x, -0.3, 12, delta),
+            0,
+            0
+          );
+        }
+      }
+    } else if (isInactiveIdle) {
+      // Subtle idle animations when standing inactive for > 30 seconds:
+      // Cycles smoothly between checking wrist watch (0.4-5.2s), calm breathing,
+      // overhead/shoulder stretching (8.5-14.0s), and glancing around (14.5-18.5s).
+      const idleElapsed = inactiveSeconds - 30;
+      const cycleTime = idleElapsed % 20;
+
+      const watchEnv = getIdleEnvelope(cycleTime, 0.4, 5.2, 0.9);
+      const stretchEnv = getIdleEnvelope(cycleTime, 8.5, 14.0, 1.0);
+      const lookEnv = getIdleEnvelope(cycleTime, 14.5, 18.5, 0.8);
+
+      const breatheWave = Math.sin(t * 2.1);
+      const watchWristTap = Math.sin(t * 4.5) * 0.05 * watchEnv;
+      const stretchPulse = Math.sin(t * 3.2) * 0.09 * stretchEnv;
+      const lookWave = Math.sin(((cycleTime - 14.5) / 4.0) * Math.PI * 2);
+
+      if (bodyBounceRef.current) {
+        const targetBounceY = breatheWave * 0.012 + 0.028 * stretchEnv;
+        const targetBounceX = 0.02 * lookWave * lookEnv;
+        bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
+          bodyBounceRef.current.position.y,
+          targetBounceY,
+          idleLerp
+        );
+        bodyBounceRef.current.position.x = THREE.MathUtils.lerp(
+          bodyBounceRef.current.position.x,
+          targetBounceX,
+          idleLerp
+        );
+      }
+
+      if (torsoRef.current) {
+        const targetTorsoX =
+          breatheWave * 0.015 + 0.05 * watchEnv - 0.15 * stretchEnv;
+        const targetTorsoY = 0.1 * watchEnv + 0.14 * lookWave * lookEnv;
+        const targetTorsoZ = 0.03 * lookWave * lookEnv;
+        torsoRef.current.rotation.set(
+          THREE.MathUtils.lerp(torsoRef.current.rotation.x, targetTorsoX, idleLerp),
+          THREE.MathUtils.lerp(torsoRef.current.rotation.y, targetTorsoY, idleLerp),
+          THREE.MathUtils.lerp(torsoRef.current.rotation.z, targetTorsoZ, idleLerp)
+        );
+      }
+
+      if (headRef.current) {
+        const targetHeadX =
+          0.35 * watchEnv + watchWristTap - 0.22 * stretchEnv + breatheWave * 0.015;
+        const targetHeadY = 0.3 * watchEnv + 0.42 * lookWave * lookEnv;
+        const targetHeadZ =
+          -0.09 * watchEnv + Math.sin(t * 2.4) * 0.12 * stretchEnv;
+        headRef.current.rotation.set(
+          THREE.MathUtils.lerp(headRef.current.rotation.x, targetHeadX, idleLerp),
+          THREE.MathUtils.lerp(headRef.current.rotation.y, targetHeadY, idleLerp),
+          THREE.MathUtils.lerp(headRef.current.rotation.z, targetHeadZ, idleLerp)
+        );
+      }
+
+      if (leftArmRef.current) {
+        const targetLeftArmX = -1.15 * watchEnv - 2.45 * stretchEnv + stretchPulse;
+        const targetLeftArmY = 0.56 * watchEnv;
+        const targetLeftArmZ =
+          -0.03 * (1 - watchEnv - stretchEnv) + 0.44 * watchEnv - 0.28 * stretchEnv;
+        leftArmRef.current.rotation.set(
+          THREE.MathUtils.lerp(leftArmRef.current.rotation.x, targetLeftArmX, idleLerp),
+          THREE.MathUtils.lerp(leftArmRef.current.rotation.y, targetLeftArmY, idleLerp),
+          THREE.MathUtils.lerp(leftArmRef.current.rotation.z, targetLeftArmZ, idleLerp)
+        );
+      }
+
+      if (rightArmRef.current) {
+        const targetRightArmX =
+          0.04 * watchEnv - 2.45 * stretchEnv - stretchPulse;
+        const targetRightArmZ =
+          0.03 * (1 - stretchEnv) + 0.28 * stretchEnv;
+        rightArmRef.current.rotation.set(
+          THREE.MathUtils.lerp(rightArmRef.current.rotation.x, targetRightArmX, idleLerp),
+          THREE.MathUtils.lerp(rightArmRef.current.rotation.y, 0, idleLerp),
+          THREE.MathUtils.lerp(rightArmRef.current.rotation.z, targetRightArmZ, idleLerp)
+        );
+      }
+
+      if (leftLegRef.current) {
+        leftLegRef.current.rotation.set(
+          THREE.MathUtils.lerp(leftLegRef.current.rotation.x, 0, idleLerp),
+          THREE.MathUtils.lerp(leftLegRef.current.rotation.y, 0, idleLerp),
+          THREE.MathUtils.lerp(leftLegRef.current.rotation.z, -0.03 * stretchEnv, idleLerp)
+        );
+        leftLegRef.current.position.set(-0.16, 0.45, 0);
+      }
+      if (rightLegRef.current) {
+        rightLegRef.current.rotation.set(
+          THREE.MathUtils.lerp(rightLegRef.current.rotation.x, 0, idleLerp),
+          THREE.MathUtils.lerp(rightLegRef.current.rotation.y, 0, idleLerp),
+          THREE.MathUtils.lerp(rightLegRef.current.rotation.z, 0.03 * stretchEnv, idleLerp)
+        );
+        rightLegRef.current.position.set(0.16, 0.45, 0);
       }
     } else {
       resetBodyOffsets();
@@ -778,6 +1163,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         );
       }
       if (leftArmRef.current) {
+        rightArmRef.current;
         leftArmRef.current.rotation.set(
           THREE.MathUtils.lerp(leftArmRef.current.rotation.x, 0, limbLerp),
           THREE.MathUtils.lerp(leftArmRef.current.rotation.y, 0, limbLerp),
@@ -834,7 +1220,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
             />
           </sprite>
 
-          {isVoiceMuted && (
+          {(isVoiceMuted || isSpeakingVisible) && (
             <sprite
               ref={muteBadgeSpriteRef}
               position={[0, 2.48, 0]}
@@ -849,6 +1235,21 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
               />
             </sprite>
           )}
+
+          {/* Floating Emote / Reaction Bubble Sprite */}
+          <sprite
+            ref={emoteBubbleSpriteRef}
+            position={[0, 2.65, 0]}
+            scale={[1.4, 0.44, 1]}
+            visible={false}
+          >
+            <spriteMaterial
+              ref={emoteBubbleMaterialRef}
+              transparent
+              depthTest={true}
+              depthWrite={false}
+            />
+          </sprite>
         </>
       )}
 

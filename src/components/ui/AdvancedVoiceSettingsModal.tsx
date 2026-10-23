@@ -11,6 +11,7 @@ import {
   Zap
 } from 'lucide-react';
 import { spatialVoice } from '../../audio/spatialVoiceEngine';
+import { setMasterAudioVolume } from '../../audio/soundEffects';
 import { AudioSettings } from '../../types/cinema';
 
 interface AdvancedVoiceSettingsModalProps {
@@ -86,6 +87,15 @@ export const AdvancedVoiceSettingsModal: React.FC<AdvancedVoiceSettingsModalProp
     onUpdateSettings({ inputGain: val });
   };
 
+  const masterVolume = audioSettings.masterVolume ?? 1.0;
+
+  const handleMasterVolumeChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const val = Math.max(0, Math.min(1, Number(e.target.value)));
+    spatialVoice.setMasterVolume(val);
+    setMasterAudioVolume(val);
+    onUpdateSettings({ masterVolume: val });
+  };
+
   const handleLoopbackToggle = () => {
     const next = !isLoopbackTesting;
     setIsLoopbackTesting(next);
@@ -123,6 +133,38 @@ export const AdvancedVoiceSettingsModal: React.FC<AdvancedVoiceSettingsModalProp
         </div>
 
         <div className="space-y-6">
+          {/* ========================================================= */}
+          {/* 0. MASTER VOLUME SLIDER (THEATRE AUDIO & VIDEO PLAYBACK)  */}
+          {/* ========================================================= */}
+          <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-slate-200 flex items-center gap-1.5">
+                <Headphones className="w-4 h-4 text-rose-400" />
+                Master Volume (Theatre Audio & Video Playback)
+              </span>
+              <span className="font-mono text-rose-400 font-bold">
+                {Math.round(masterVolume * 100)}%
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-400">
+              Controls the master gain node for 3D spatial voice, theatre acoustics, and cinema video playback.
+            </p>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              value={masterVolume}
+              onChange={handleMasterVolumeChange}
+              className="w-full h-2 bg-slate-800 rounded-lg appearance-none cursor-pointer accent-rose-500 focus:outline-none"
+            />
+            <div className="flex justify-between text-[10px] text-slate-500 font-mono">
+              <span>0% (Muted)</span>
+              <span>50%</span>
+              <span>100% (Max Volume)</span>
+            </div>
+          </div>
+
           {/* ========================================================= */}
           {/* 1. DISCORD-STYLE LIVE DECIBEL METER & THRESHOLD SLIDER     */}
           {/* ========================================================= */}

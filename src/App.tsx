@@ -8,7 +8,7 @@ import { Canvas, useThree, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { io, Socket } from 'socket.io-client';
-import { Maximize, Minimize, Shield, AlertCircle, Film } from 'lucide-react';
+import { Maximize, Minimize, Shield, AlertCircle, Film, RefreshCw, Volume2, VolumeX } from 'lucide-react';
 
 import {
   PlayerState,
@@ -45,6 +45,7 @@ import {
   AdminModDashboard,
   ScheduledBreakCountdownOverlay
 } from './components/ui/AdminModDashboard';
+import { ScreenProximityAlert } from './components/ui/ScreenProximityAlert';
 import { updateCustomUsernameInFirestore } from './firebase';
 import { spatialVoice } from './audio/spatialVoiceEngine';
 import {
@@ -55,6 +56,7 @@ import {
   playSitSound,
   playPopcornCrunchSound,
   setSoundEffectsMuted,
+  setMasterAudioVolume,
   theaterAmbience
 } from './audio/soundEffects';
 
@@ -67,16 +69,19 @@ function SpatialVoiceUpdater({
   playersRef,
   isVideoPlaying,
   isLocalSitting,
-  isWatchOnlyMode
+  isWatchOnlyMode,
+  onProximityAlertChange
 }: {
   selfId: string;
   playersRef: React.MutableRefObject<Record<string, MutablePlayerTarget>>;
   isVideoPlaying: boolean;
   isLocalSitting: boolean;
   isWatchOnlyMode: boolean;
+  onProximityAlertChange?: (isFar: boolean) => void;
 }) {
   const { camera } = useThree();
   const lastAudioUpdateRef = useRef<number>(0);
+  const lastFarStateRef = useRef<boolean>(false);
 
   useFrame(() => {
     const now = performance.now();
@@ -109,6 +114,13 @@ function SpatialVoiceUpdater({
 
     // Update theater background sound loop (projector hum + room murmur) based on proximity to screen
     theaterAmbience.updateProximity(localPos, isWatchOnlyMode);
+
+    // Visual Proximity Alert: alert when user is standing too far from the screen (Z >= -1.0) while video is playing
+    const isFar = !isWatchOnlyMode && isVideoPlaying && localPos[2] >= -1.0;
+    if (isFar !== lastFarStateRef.current) {
+      lastFarStateRef.current = isFar;
+      onProximityAlertChange?.(isFar);
+    }
   });
 
   return null;
@@ -278,13 +290,15 @@ export default function App() {
   const [nearPopcorn, setNearPopcorn] = useState<boolean>(false);
   const [selfPopcornMunchUntil, setSelfPopcornMunchUntil] = useState<number | null>(null);
   const [resyncTrigger, setResyncTrigger] = useState<number>(0);
+  const [isServerSynced, setIsServerSynced] = useState<boolean>(false);
+  const [isFarFromScreen, setIsFarFromScreen] = useState<boolean>(false);
 
   const [players, setPlayers] = useState<PlayerState[]>([]);
   const [cinemaState, setCinemaState] = useState<CinemaState>({
-    videoId: 'aqz-KE-bpKQ',
-    title: 'Big Buck Bunny (4K 60fps Open Movie)',
-    url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
-    duration: 635,
+    videoId: 'qIcTM8WXFjk',
+    title: 'Cyberpunk 2077 — Official Cinematic Trailer',
+    url: 'https://www.youtube.com/watch?v=qIcTM8WXFjk',
+    duration: 255,
     playing: true,
     isPaused: false,
     currentTime: 0,
@@ -532,6 +546,9 @@ export default function App() {
   }, []);
 
   const handleResyncVideo = useCallback(() => {
+    if (socketRef.current && socketRef.current.connected) {
+      socketRef.current.emit('video:request_sync');
+    }
     setResyncTrigger((prev) => prev + 1);
     playChimeSound();
   }, []);
@@ -826,9 +843,17 @@ export default function App() {
       setCurrentUser({ uid, email, username, color, role });
       setAvatarConfig(config);
       setAudioSettings(settings);
+      spatialVoice.setMasterVolume(settings.masterVolume ?? 1.0);
+      spatialVoice.setAntiTrollProtection(settings.antiTrollProtection ?? true);
+      setMasterAudioVolume(settings.masterVolume ?? 1.0);
       setMicPermission(spatialVoice.permissionState);
       setHasJoined(true);
       setKickedReason(null);
+
+      // Fallback timer so screen loads even if init packet is delayed
+      setTimeout(() => {
+        setIsServerSynced(true);
+      }, 600);
 
       // Start theater ambience manager on user interaction
       theaterAmbience.start();
@@ -865,10 +890,12 @@ export default function App() {
         hasConnectedOnce: false
       };
 
+      const socketUrl = import.meta.env.VITE_SOCKET_URL || window.location.origin;
+
       const isSecurePage =
         typeof window !== 'undefined' && window.location.protocol === 'https:';
 
-      const socket = io(window.location.origin, {
+      const socket = io(socketUrl, {
         secure: isSecurePage,
         transports: ['websocket', 'polling'],
         reconnection: true,
@@ -991,7 +1018,11 @@ export default function App() {
             };
           });
           setPlayers(data.players);
-          setCinemaState(data.cinemaState);
+          setCinemaState({
+            ...data.cinemaState,
+            clientReceivedAt: Date.now()
+          });
+          setIsServerSynced(true);
           setQueue(data.queue || []);
           setMessages(data.chatMessages || []);
           if (data.serverSettings) setServerSettings(data.serverSettings);
@@ -1077,6 +1108,22 @@ export default function App() {
         'webrtc:ice-candidate',
         async (data: { from: string; candidate: RTCIceCandidateInit }) => {
           await spatialVoice.handleIceCandidate(data.from, data.candidate);
+        }
+      );
+
+      // Live spatial voice stream relay (100% reliable 3D distance-attenuated voice chat)
+      socket.on(
+        'voice:stream',
+        (data: { id: string; pcm: ArrayBuffer | Uint8Array | number[]; sampleRate: number; level: number }) => {
+          spatialVoice.handleIncomingVoiceStream(data.id, data.pcm, data.sampleRate, data.level);
+        }
+      );
+
+      // Real-time speaking indicator next to speaking player's username
+      socket.on(
+        'player:speaking_updated',
+        (data: { id: string; isSpeaking: boolean; level: number }) => {
+          spatialVoice.handleRemoteSpeakingState(data.id, data.isSpeaking, data.level);
         }
       );
 
@@ -1183,7 +1230,7 @@ export default function App() {
           const existingRef = playersRef.current[data.id];
           const sittingChanged = !existingRef || existingRef.isSitting !== data.isSitting;
           const emoteCleared =
-            existingRef && existingRef.activeEmote && (data.isWalking || data.isSitting);
+            existingRef && existingRef.activeEmote && data.isWalking;
 
           if (!existingRef) {
             playersRef.current[data.id] = {
@@ -1200,12 +1247,14 @@ export default function App() {
             existingRef.isWalking = !!data.isWalking;
             existingRef.isSitting = data.isSitting;
             existingRef.seatId = data.seatId;
-            if (data.isWalking || data.isSitting) {
+            if (data.isWalking) {
               existingRef.activeEmote = null;
+            } else if (data.activeEmote !== undefined) {
+              existingRef.activeEmote = data.activeEmote;
             }
           }
 
-          if (sittingChanged || emoteCleared) {
+          if (sittingChanged || emoteCleared || data.activeEmote !== undefined) {
             setPlayers((prev) =>
               prev.map((p) =>
                 p.id === data.id
@@ -1215,7 +1264,7 @@ export default function App() {
                       rotation: data.rotation,
                       isSitting: data.isSitting,
                       seatId: data.seatId,
-                      activeEmote: data.isWalking || data.isSitting ? null : p.activeEmote,
+                      activeEmote: data.isWalking ? null : (data.activeEmote !== undefined ? data.activeEmote : p.activeEmote),
                       zone: data.zone
                     }
                   : p
@@ -1278,8 +1327,18 @@ export default function App() {
       });
 
       socket.on('video:updated', (data: { cinemaState: CinemaState }) => {
-        setCinemaState(data.cinemaState);
+        setCinemaState({
+          ...data.cinemaState,
+          clientReceivedAt: Date.now()
+        });
         playChimeSound();
+      });
+
+      socket.on('video:sync', (data: { cinemaState: CinemaState }) => {
+        setCinemaState({
+          ...data.cinemaState,
+          clientReceivedAt: Date.now()
+        });
       });
 
       socket.on('queue:updated', (updatedQueue: QueueItem[]) => {
@@ -1379,10 +1438,15 @@ export default function App() {
     }
     if (socketRef.current) {
       const nextPlaying = !cinemaState.playing;
+      const localDeltaSec = cinemaState.clientReceivedAt
+        ? Math.max(0, (Date.now() - cinemaState.clientReceivedAt) / 1000)
+        : 0;
       const currentCalculated =
         cinemaState.isPaused || !cinemaState.playing
           ? cinemaState.pausedAtElapsed || cinemaState.currentTime
-          : (Date.now() - cinemaState.startedAt) / 1000;
+          : cinemaState.clientReceivedAt
+          ? (cinemaState.currentTime || 0) + localDeltaSec
+          : Math.max(0, ((cinemaState.serverTime || Date.now()) - cinemaState.startedAt) / 1000);
 
       socketRef.current.emit('video:playback', {
         playing: nextPlaying,
@@ -1457,6 +1521,13 @@ export default function App() {
   const handleUpdateAudioSettings = useCallback((newVals: Partial<AudioSettings>) => {
     setAudioSettings((prev) => {
       const updated = { ...prev, ...newVals };
+      if (newVals.masterVolume !== undefined) {
+        spatialVoice.setMasterVolume(newVals.masterVolume);
+        setMasterAudioVolume(newVals.masterVolume);
+      }
+      if (newVals.antiTrollProtection !== undefined) {
+        spatialVoice.setAntiTrollProtection(newVals.antiTrollProtection);
+      }
       if (newVals.inputMode !== undefined) {
         spatialVoice.setInputMode(newVals.inputMode);
       }
@@ -1642,6 +1713,10 @@ export default function App() {
                 selfId={selfId}
                 playersRef={playersRef}
                 isWatchOnlyMode={isWatchOnlyMode}
+                masterVolume={audioSettings.masterVolume ?? 1.0}
+                videoVolume={audioSettings.videoVolume ?? 0.85}
+                antiTrollProtection={audioSettings.antiTrollProtection ?? true}
+                isServerSynced={isServerSynced}
                 resyncTrigger={resyncTrigger}
                 screenPortalRef={screenPortalRef}
                 onVideoDuration={handleVideoDuration}
@@ -1651,9 +1726,10 @@ export default function App() {
               <SpatialVoiceUpdater
                 selfId={selfId}
                 playersRef={playersRef}
-                isVideoPlaying={cinemaState.playing}
+                isVideoPlaying={Boolean(cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive)}
                 isLocalSitting={isSeated}
                 isWatchOnlyMode={isWatchOnlyMode}
+                onProximityAlertChange={setIsFarFromScreen}
               />
 
               {players
@@ -1733,6 +1809,14 @@ export default function App() {
             onEndBreakEarly={handleClearBreak}
           />
 
+          {/* Visual Screen Proximity Alert when standing too far from screen in non-watch-only mode */}
+          <ScreenProximityAlert
+            isFarFromScreen={isFarFromScreen}
+            isVideoPlaying={Boolean(cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive)}
+            isWatchOnlyMode={isWatchOnlyMode}
+            onEnterFocusMode={() => handleToggleWatchOnlyMode(true)}
+          />
+
           {/* Fortnite-Style Radial Emote & Dance Wheel ([B] Key or Mobile 💃 Button) */}
           <EmojiReactionRadialMenu
             isOpen={isReactionRadialOpen}
@@ -1752,6 +1836,14 @@ export default function App() {
                 <span>Watch-Only Mode</span>
               </span>
               <button
+                onClick={handleResyncVideo}
+                className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.15] text-[#f4f4f6] font-mono text-[10px] flex items-center gap-1 transition cursor-pointer"
+                title="Resync Video Playback [R]"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>Resync [R]</span>
+              </button>
+              <button
                 onClick={() => handleToggleWatchOnlyMode(false)}
                 className="px-2 py-0.5 rounded bg-white/[0.08] hover:bg-white/[0.15] text-[#f4f4f6] font-mono text-[10px] transition cursor-pointer"
               >
@@ -1769,7 +1861,7 @@ export default function App() {
             onToggleMute={handleToggleOrEnableMic}
           />
 
-          {/* Top-Left Secondary Fullscreen / Staff Buttons (Desktop) */}
+          {/* Top-Left Secondary Fullscreen / Resync / Video Volume / Staff Buttons (Desktop) */}
           <div className="fixed top-4 left-16 z-30 hidden md:flex items-center gap-1.5 select-none">
             <button
               onClick={handleToggleFullscreen}
@@ -1783,6 +1875,57 @@ export default function App() {
               )}
               <span className="text-[10px] font-mono">[F]</span>
             </button>
+
+            <button
+              onClick={handleResyncVideo}
+              className="h-[36px] px-2.5 rounded-[8px] bg-[#0c0c0e]/90 border border-white/[0.08] hover:border-white/20 text-[#8e8e93] hover:text-[#f4f4f6] flex items-center gap-1.5 text-xs transition cursor-pointer"
+              title="Resync Video with Server [R]"
+            >
+              <RefreshCw className="w-3.5 h-3.5 text-[#10b981]" />
+              <span>Resync</span>
+              <span className="text-[10px] font-mono">[R]</span>
+            </button>
+
+            {/* Quick Main Video Volume Slider */}
+            <div
+              className="h-[36px] px-2.5 rounded-[8px] bg-[#0c0c0e]/90 border border-white/[0.08] hover:border-white/20 flex items-center gap-2 text-xs text-[#f4f4f6]"
+              title="Ana Video Sesi (Main Video Volume)"
+            >
+              <button
+                type="button"
+                onClick={() =>
+                  handleUpdateAudioSettings({
+                    videoVolume: (audioSettings.videoVolume ?? 0.85) > 0.01 ? 0 : 0.85
+                  })
+                }
+                className="text-[#8e8e93] hover:text-[#f4f4f6] transition cursor-pointer"
+                title={
+                  (audioSettings.videoVolume ?? 0.85) > 0.01
+                    ? 'Videoyu Sessize Al'
+                    : 'Video Sesini Aç'
+                }
+              >
+                {(audioSettings.videoVolume ?? 0.85) <= 0.01 ? (
+                  <VolumeX className="w-3.5 h-3.5 text-[#e50914]" />
+                ) : (
+                  <Volume2 className="w-3.5 h-3.5 text-[#10b981]" />
+                )}
+              </button>
+              <input
+                type="range"
+                min="0"
+                max="1"
+                step="0.02"
+                value={audioSettings.videoVolume ?? 0.85}
+                onChange={(e) =>
+                  handleUpdateAudioSettings({ videoVolume: Number(e.target.value) })
+                }
+                className="w-16 h-1.5 bg-[#141417] rounded-lg appearance-none cursor-pointer accent-[#e50914]"
+              />
+              <span className="text-[10px] font-mono text-[#8e8e93] w-7 text-right">
+                {Math.round((audioSettings.videoVolume ?? 0.85) * 100)}%
+              </span>
+            </div>
 
             {isStaff && (
               <button
@@ -1933,6 +2076,9 @@ export default function App() {
             queue={queue}
             queueControlMode={serverSettings.queueControlMode}
             isStaff={isStaff}
+            videoVolume={audioSettings.videoVolume ?? 0.85}
+            onChangeVideoVolume={(vol) => handleUpdateAudioSettings({ videoVolume: vol })}
+            onResyncVideo={handleResyncVideo}
             onPlayVideo={handlePlayVideo}
             onAddToQueue={handleAddToQueue}
             onSkipVideo={handleSkipVideo}

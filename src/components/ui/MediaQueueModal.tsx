@@ -9,7 +9,10 @@ import {
   Film,
   Link as LinkIcon,
   CheckCircle2,
-  ShieldAlert
+  ShieldAlert,
+  RefreshCw,
+  Volume2,
+  VolumeX
 } from 'lucide-react';
 import { CinemaState, QueueItem, QueueControlMode } from '../../types/cinema';
 import { PRESET_VIDEOS, extractYouTubeId } from '../../utils/youtube';
@@ -22,6 +25,9 @@ interface MediaQueueModalProps {
   queue: QueueItem[];
   queueControlMode?: QueueControlMode;
   isStaff?: boolean;
+  videoVolume?: number;
+  onChangeVideoVolume?: (volume: number) => void;
+  onResyncVideo?: () => void;
   onPlayVideo: (videoId: string, title: string, url: string) => void;
   onAddToQueue: (videoId: string, title: string, url: string) => void;
   onSkipVideo: () => void;
@@ -36,6 +42,9 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   queue,
   queueControlMode = 'public',
   isStaff = false,
+  videoVolume = 0.85,
+  onChangeVideoVolume,
+  onResyncVideo,
   onPlayVideo,
   onAddToQueue,
   onSkipVideo,
@@ -280,6 +289,21 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
               </div>
 
               <div className="flex items-center gap-1.5">
+                {onResyncVideo && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onResyncVideo();
+                      setSuccessMsg('Video sunucu zamanıyla senkronize edildi');
+                      setTimeout(() => setSuccessMsg(''), 2000);
+                    }}
+                    className="h-[36px] px-2.5 rounded-[8px] bg-[#0c0c0e] border border-white/[0.08] text-[#f4f4f6] hover:bg-white/[0.06] flex items-center gap-1.5 text-xs font-medium transition cursor-pointer"
+                    title="Videoyu Senkronize Et [R]"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[#10b981]" />
+                    <span>Resync</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={handleTogglePlayClick}
@@ -302,6 +326,40 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Local Main Video Volume Slider inside Queue Modal */}
+            {onChangeVideoVolume && (
+              <div className="pt-2 mt-2 border-t border-white/[0.06] flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs text-[#8e8e93]">
+                  <button
+                    type="button"
+                    onClick={() => onChangeVideoVolume(videoVolume > 0.01 ? 0 : 0.85)}
+                    className="text-[#f4f4f6] hover:text-[#e50914] transition cursor-pointer"
+                  >
+                    {videoVolume <= 0.01 ? (
+                      <VolumeX className="w-3.5 h-3.5 text-[#e50914]" />
+                    ) : (
+                      <Volume2 className="w-3.5 h-3.5 text-[#10b981]" />
+                    )}
+                  </button>
+                  <span>Ana Video Sesi (Kişisel)</span>
+                </div>
+                <div className="flex items-center gap-2 flex-1 max-w-[200px]">
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.01"
+                    value={videoVolume}
+                    onChange={(e) => onChangeVideoVolume(Number(e.target.value))}
+                    className="w-full h-1.5 bg-[#0c0c0e] rounded-lg appearance-none cursor-pointer accent-[#e50914]"
+                  />
+                  <span className="text-[11px] font-mono text-[#f4f4f6] w-9 text-right">
+                    {Math.round(videoVolume * 100)}%
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Queue List */}

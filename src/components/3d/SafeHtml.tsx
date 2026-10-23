@@ -61,7 +61,7 @@ function objectZIndex(
   return undefined;
 }
 
-const epsilon = (value: number) => (Math.abs(value) < 1e-10 ? 0 : value);
+const epsilon = (value: number) => (Math.abs(value) < 1e-10 ? 0 : Math.round(value * 1e5) / 1e5);
 
 function getCSSMatrix(
   matrix: THREE.Matrix4,
@@ -146,6 +146,16 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
   fullScreenModeRef.current = fullScreenMode;
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
+
+  // Cached DOM style refs to avoid mutating 3D iframe styles at 60 FPS when camera is stationary
+  const lastOuterTransformRef = useRef<string>('');
+  const lastInnerTransformRef = useRef<string>('');
+  const lastElTransformRef = useRef<string>('');
+  const lastPerspectiveRef = useRef<string>('');
+  const lastZIndexRef = useRef<string>('');
+  const lastWidthRef = useRef<string>('');
+  const lastHeightRef = useRef<string>('');
+  const lastFullScreenAppliedRef = useRef<boolean>(false);
 
   const target =
     portal?.current ||
@@ -282,31 +292,53 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     if (!grp) return;
 
     if (hiddenRef.current) {
-      if (el.style.display !== 'none') {
-        el.style.display = 'none';
+      if (el.style.visibility !== 'hidden') {
+        el.style.visibility = 'hidden';
+        el.style.opacity = '0';
       }
       return;
     }
 
     // In Full-Screen Watch-Only Focus Mode, bypass 3D CSS matrix projection completely
     if (transform && fullScreenModeRef.current) {
-      el.style.display = 'block';
-      el.style.position = 'fixed';
-      el.style.top = '0px';
-      el.style.left = '0px';
-      el.style.width = '100vw';
-      el.style.height = '100vh';
-      el.style.perspective = 'none';
-      el.style.zIndex = '20';
-      if (transformOuterRef.current && transformInnerRef.current) {
-        transformOuterRef.current.style.transform = 'none';
-        transformOuterRef.current.style.width = '100vw';
-        transformOuterRef.current.style.height = '100vh';
-        transformInnerRef.current.style.transform = 'none';
-        transformInnerRef.current.style.width = '100vw';
-        transformInnerRef.current.style.height = '100vh';
+      if (!lastFullScreenAppliedRef.current) {
+        lastFullScreenAppliedRef.current = true;
+        lastOuterTransformRef.current = '';
+        lastInnerTransformRef.current = '';
+        el.style.display = 'block';
+        el.style.visibility = 'visible';
+        el.style.opacity = '1';
+        el.style.position = 'fixed';
+        el.style.top = '0px';
+        el.style.left = '0px';
+        el.style.width = '100vw';
+        el.style.height = '100vh';
+        el.style.perspective = 'none';
+        el.style.zIndex = '20';
+        if (transformOuterRef.current && transformInnerRef.current) {
+          transformOuterRef.current.style.transform = 'none';
+          transformOuterRef.current.style.width = '100vw';
+          transformOuterRef.current.style.height = '100vh';
+          transformInnerRef.current.style.transform = 'none';
+          transformInnerRef.current.style.width = '100vw';
+          transformInnerRef.current.style.height = '100vh';
+        }
       }
       return;
+    }
+
+    if (lastFullScreenAppliedRef.current) {
+      lastFullScreenAppliedRef.current = false;
+      el.style.position = 'absolute';
+      lastWidthRef.current = '';
+      lastHeightRef.current = '';
+      lastPerspectiveRef.current = '';
+      lastOuterTransformRef.current = '';
+      lastInnerTransformRef.current = '';
+      if (transformInnerRef.current) {
+        transformInnerRef.current.style.width = '';
+        transformInnerRef.current.style.height = '';
+      }
     }
 
     camera.updateMatrixWorld();
@@ -314,21 +346,29 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
 
     const isBehindCamera = isObjectBehindCamera(grp, camera);
     const shouldBeVisible = !isBehindCamera && !hiddenRef.current;
-    const nextDisplay = shouldBeVisible ? 'block' : 'none';
-    if (el.style.display !== nextDisplay) {
-      el.style.display = nextDisplay;
+    if (el.style.display !== 'block') {
+      el.style.display = 'block';
+    }
+    const nextVisibility = shouldBeVisible ? 'visible' : 'hidden';
+    if (el.style.visibility !== nextVisibility) {
+      el.style.visibility = nextVisibility;
+      el.style.opacity = shouldBeVisible ? '1' : '0';
     }
     if (!shouldBeVisible) return;
 
     const zIdx = objectZIndex(grp, camera, zIndexRange);
     if (zIdx !== undefined) {
-      el.style.zIndex = `${zIdx}`;
+      const nextZ = `${zIdx}`;
+      if (lastZIndexRef.current !== nextZ) {
+        lastZIndexRef.current = nextZ;
+        el.style.zIndex = nextZ;
+      }
     }
 
     if (transform) {
       const widthHalf = size.width / 2;
       const heightHalf = size.height / 2;
-      const fov = camera.projectionMatrix.elements[5] * heightHalf;
+      const fov = Math.round(camera.projectionMatrix.elements[5] * heightHalf * 100) / 100;
       const isOrtho = (camera as THREE.OrthographicCamera).isOrthographicCamera;
 
       const cameraMatrix = getCameraCSSMatrix(camera.matrixWorldInverse);
@@ -336,21 +376,42 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         ? `scale(${fov})`
         : `translateZ(${fov}px)`;
 
-      el.style.position = 'absolute';
-      el.style.width = `${size.width}px`;
-      el.style.height = `${size.height}px`;
-      el.style.perspective = isOrtho ? '' : `${fov}px`;
+      const nextWidth = `${size.width}px`;
+      const nextHeight = `${size.height}px`;
+      const nextPerspective = isOrtho ? '' : `${fov}px`;
+
+      if (lastWidthRef.current !== nextWidth || lastHeightRef.current !== nextHeight) {
+        lastWidthRef.current = nextWidth;
+        lastHeightRef.current = nextHeight;
+        el.style.position = 'absolute';
+        el.style.width = nextWidth;
+        el.style.height = nextHeight;
+        if (transformOuterRef.current) {
+          transformOuterRef.current.style.width = nextWidth;
+          transformOuterRef.current.style.height = nextHeight;
+        }
+      }
+
+      if (lastPerspectiveRef.current !== nextPerspective) {
+        lastPerspectiveRef.current = nextPerspective;
+        el.style.perspective = nextPerspective;
+      }
 
       if (transformOuterRef.current && transformInnerRef.current) {
-        transformOuterRef.current.style.width = `${size.width}px`;
-        transformOuterRef.current.style.height = `${size.height}px`;
-        transformOuterRef.current.style.transform = `${cameraTransform}${cameraMatrix}translate(${widthHalf}px,${heightHalf}px)`;
-        transformInnerRef.current.style.width = '';
-        transformInnerRef.current.style.height = '';
-        transformInnerRef.current.style.transform = getObjectCSSMatrix(
+        const nextOuterTransform = `${cameraTransform}${cameraMatrix}translate(${widthHalf}px,${heightHalf}px)`;
+        if (lastOuterTransformRef.current !== nextOuterTransform) {
+          lastOuterTransformRef.current = nextOuterTransform;
+          transformOuterRef.current.style.transform = nextOuterTransform;
+        }
+
+        const nextInnerTransform = getObjectCSSMatrix(
           grp.matrixWorld,
           1 / ((distanceFactor || 10) / 400)
         );
+        if (lastInnerTransformRef.current !== nextInnerTransform) {
+          lastInnerTransformRef.current = nextInnerTransform;
+          transformInnerRef.current.style.transform = nextInnerTransform;
+        }
       }
     } else {
       const vec = defaultCalculatePosition(grp, camera, size);
@@ -358,7 +419,11 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         distanceFactor === undefined
           ? 1
           : objectScale(grp, camera) * distanceFactor;
-      el.style.transform = `translate3d(${vec[0]}px,${vec[1]}px,0) scale(${s})`;
+      const nextElTransform = `translate3d(${Math.round(vec[0] * 10) / 10}px,${Math.round(vec[1] * 10) / 10}px,0) scale(${Math.round(s * 1000) / 1000})`;
+      if (lastElTransformRef.current !== nextElTransform) {
+        lastElTransformRef.current = nextElTransform;
+        el.style.transform = nextElTransform;
+      }
     }
   });
 

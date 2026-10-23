@@ -9,7 +9,8 @@ import {
   Maximize2,
   Settings,
   ChevronDown,
-  Shield
+  Shield,
+  RefreshCw
 } from 'lucide-react';
 
 interface MinimalKeybindLegendProps {
@@ -41,6 +42,7 @@ export const MinimalKeybindLegend: React.FC<MinimalKeybindLegendProps> = ({
   onToggleWatchOnly,
   onToggleEmoteWheel,
   onToggleAdminPanel,
+  onResyncVideo,
   isMuted,
   isWatchOnlyMode = false,
   isStaff = false,
@@ -113,6 +115,20 @@ export const MinimalKeybindLegend: React.FC<MinimalKeybindLegendProps> = ({
           <span>Video Queue</span>
           <span className="text-[10px] text-[#8e8e93] font-mono">[U]</span>
         </button>
+
+        {/* Resync [R] */}
+        {onResyncVideo && (
+          <button
+            type="button"
+            onClick={onResyncVideo}
+            className="h-[32px] px-2.5 rounded-[6px] flex items-center gap-1.5 text-xs font-medium text-[#f4f4f6] hover:bg-white/[0.06] transition cursor-pointer"
+            title="Resync Video Playback [R]"
+          >
+            <RefreshCw className="w-3.5 h-3.5 text-[#10b981]" />
+            <span>Resync</span>
+            <span className="text-[10px] text-[#8e8e93] font-mono">[R]</span>
+          </button>
+        )}
 
         {/* Chat [T] */}
         <button

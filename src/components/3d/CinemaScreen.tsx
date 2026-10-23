@@ -83,6 +83,10 @@ interface CinemaScreenProps {
   playersRef?: React.MutableRefObject<Record<string, MutablePlayerTarget>>;
   screenPortalRef?: React.RefObject<HTMLDivElement | null>;
   isWatchOnlyMode?: boolean;
+  masterVolume?: number;
+  videoVolume?: number;
+  antiTrollProtection?: boolean;
+  isServerSynced?: boolean;
   resyncTrigger?: number;
   onVideoDuration?: (videoId: string, duration: number) => void;
   onVideoEnded?: (videoId: string) => void;
@@ -94,6 +98,10 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   playersRef,
   screenPortalRef,
   isWatchOnlyMode = false,
+  masterVolume = 1.0,
+  videoVolume = 0.85,
+  antiTrollProtection = true,
+  isServerSynced = true,
   resyncTrigger = 0,
   onVideoDuration,
   onVideoEnded
@@ -104,57 +112,123 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   const ytPlayerRef = useRef<any>(null);
   const isPlayerReadyRef = useRef<boolean>(false);
   const loadedVideoIdRef = useRef<string>('');
+  const lastLoadOrSeekAtRef = useRef<number>(0);
   const cinemaStateRef = useRef<CinemaState>(cinemaState);
   const volumeRef = useRef<number>(25);
+  const masterVolumeRef = useRef<number>(masterVolume);
+  const videoVolumeRef = useRef<number>(videoVolume);
+  const antiTrollRef = useRef<boolean>(antiTrollProtection);
+  const softRampStartAtRef = useRef<number>(0);
   const lastVisibleStateRef = useRef<boolean>(true);
   const lastZoneCheckTimeRef = useRef<number>(0);
   const needsUserGestureUnmuteRef = useRef<boolean>(false);
   const camDirRef = useRef<THREE.Vector3>(new THREE.Vector3());
 
   cinemaStateRef.current = cinemaState;
+  masterVolumeRef.current = Math.max(0, Math.min(1, masterVolume));
+  videoVolumeRef.current = Math.max(0, Math.min(1, videoVolume));
+  antiTrollRef.current = antiTrollProtection;
+
+  const getEffectiveYouTubeVolume = useCallback(() => {
+    const rawVol = Math.round(
+      volumeRef.current * videoVolumeRef.current * masterVolumeRef.current
+    );
+    const maxSafeCeiling = antiTrollRef.current ? 75 : 100;
+    const cappedVol = Math.max(0, Math.min(maxSafeCeiling, rawVol));
+
+    // If Anti-Troll Protection is active and a new video just loaded, ramp volume smoothly over 1.8s
+    if (antiTrollRef.current && softRampStartAtRef.current > 0) {
+      const elapsedRamp = (Date.now() - softRampStartAtRef.current) / 1800;
+      if (elapsedRamp < 1.0) {
+        const rampFactor = 0.3 + 0.7 * Math.max(0, elapsedRamp);
+        return Math.round(cappedVol * rampFactor);
+      }
+    }
+    return cappedVol;
+  }, []);
 
   const computeTargetSeconds = useCallback((state: CinemaState): number => {
     if (state.isPaused || !state.playing) {
       return Math.max(0, state.pausedAtElapsed || state.currentTime || 0);
     }
+    if (state.clientReceivedAt) {
+      const localDeltaSec = Math.max(0, (Date.now() - state.clientReceivedAt) / 1000);
+      const baseElapsed =
+        typeof state.currentTime === 'number' && state.currentTime >= 0
+          ? state.currentTime
+          : state.serverTime
+          ? Math.max(0, (state.serverTime - state.startedAt) / 1000)
+          : 0;
+      return Math.max(0, baseElapsed + localDeltaSec);
+    }
+    if (state.serverTime) {
+      return Math.max(0, (state.serverTime - state.startedAt) / 1000);
+    }
     return Math.max(0, (Date.now() - state.startedAt) / 1000);
   }, []);
 
   const syncPlayerWithServer = useCallback(
-    (forceUnmuteAndPlay: boolean = false) => {
+    (forceManualResync: boolean = false) => {
       const player = ytPlayerRef.current;
       if (!player || !isPlayerReadyRef.current) return;
 
       const state = cinemaStateRef.current;
       const targetSeconds = computeTargetSeconds(state);
+      const now = Date.now();
+      const timeSinceLastLoadOrSeek = now - lastLoadOrSeekAtRef.current;
 
       try {
-        const targetVol = Math.max(0, Math.min(100, Math.round(volumeRef.current)));
+        const targetVol = getEffectiveYouTubeVolume();
         if (typeof player.setVolume === 'function') {
           player.setVolume(targetVol);
         }
 
-        if (forceUnmuteAndPlay && typeof player.unMute === 'function') {
+        if (forceManualResync && typeof player.unMute === 'function' && targetVol > 0) {
           player.unMute();
           needsUserGestureUnmuteRef.current = false;
         }
 
-        if (typeof player.getCurrentTime === 'function') {
-          const currentSec = Number(player.getCurrentTime()) || 0;
-          if (Math.abs(currentSec - targetSeconds) > 2.0) {
-            player.seekTo(targetSeconds, true);
+        // Guarantee identical videoId across all connected clients
+        if (state.videoId && state.videoId !== loadedVideoIdRef.current) {
+          loadedVideoIdRef.current = state.videoId;
+          lastLoadOrSeekAtRef.current = now;
+          softRampStartAtRef.current = now;
+          player.loadVideoById({
+            videoId: state.videoId,
+            startSeconds: Math.max(0, Math.floor(targetSeconds))
+          });
+          if (state.isPaused || !state.playing) {
+            setTimeout(() => {
+              try {
+                player.pauseVideo?.();
+              } catch {}
+            }, 400);
           }
+          return;
         }
 
         const playerState =
           typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
+
+        // Only seek when the user explicitly clicks the Resync [R] button (forceManualResync === true)
+        // so normal playback is NEVER interrupted by automatic seekTo buffering loops!
+        if (forceManualResync && typeof player.getCurrentTime === 'function') {
+          const dur = Number(player.getDuration?.()) || state.duration || 0;
+          const clampedTarget =
+            dur > 5 ? Math.min(targetSeconds, Math.max(0, dur - 1)) : targetSeconds;
+          lastLoadOrSeekAtRef.current = now;
+          player.seekTo(clampedTarget, true);
+        }
 
         if (state.isPaused || !state.playing) {
           if (playerState === 1 && typeof player.pauseVideo === 'function') {
             player.pauseVideo();
           }
         } else {
-          if (playerState !== 1 && playerState !== 3) {
+          if (
+            (playerState === 2 || playerState === 5 || (forceManualResync && playerState !== 1)) &&
+            (forceManualResync || timeSinceLastLoadOrSeek > 2000)
+          ) {
             if (typeof player.playVideo === 'function') {
               player.playVideo();
             }
@@ -162,7 +236,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         }
       } catch {}
     },
-    [computeTargetSeconds]
+    [computeTargetSeconds, getEffectiveYouTubeVolume]
   );
 
   /**
@@ -182,8 +256,6 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       : camera.position.z;
 
     camera.getWorldDirection(camDirRef.current);
-    // Screen is at Z = -29.2 facing +Z. Hardware depth cutout handles all wall/seat/avatar occlusion,
-    // so we keep the screen visible whenever the camera isn't facing completely backward.
     const isLookingTowardScreen = camDirRef.current.z < 0.65;
     const shouldShowScreen = isWatchOnlyMode || isLookingTowardScreen;
 
@@ -192,9 +264,6 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       if (screenOuterWrapperRef.current) {
         screenOuterWrapperRef.current.style.opacity = shouldShowScreen ? '1' : '0';
         screenOuterWrapperRef.current.style.visibility = shouldShowScreen ? 'visible' : 'hidden';
-      }
-      if (shouldShowScreen) {
-        syncPlayerWithServer(false);
       }
     }
 
@@ -210,16 +279,36 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       targetVol = Math.round(15 + progress * 85);
     }
 
-    if (Math.abs(targetVol - volumeRef.current) >= 2) {
+    const rampActive =
+      antiTrollRef.current &&
+      softRampStartAtRef.current > 0 &&
+      Date.now() - softRampStartAtRef.current < 2000;
+
+    if (Math.abs(targetVol - volumeRef.current) >= 2 || rampActive) {
       volumeRef.current = targetVol;
       const player = ytPlayerRef.current;
       if (player && isPlayerReadyRef.current) {
         try {
-          player.setVolume(targetVol);
+          player.setVolume(getEffectiveYouTubeVolume());
         } catch {}
       }
     }
   });
+
+  // Immediately update YouTube player volume when Master Volume, Video Volume, or Anti-Troll setting changes
+  useEffect(() => {
+    const player = ytPlayerRef.current;
+    if (!player || !isPlayerReadyRef.current) return;
+    try {
+      const effectiveVol = getEffectiveYouTubeVolume();
+      player.setVolume?.(effectiveVol);
+      if (effectiveVol === 0) {
+        player.mute?.();
+      } else if (!needsUserGestureUnmuteRef.current) {
+        player.unMute?.();
+      }
+    } catch {}
+  }, [masterVolume, videoVolume, antiTrollProtection, getEffectiveYouTubeVolume]);
 
   // Unlock unmuted playback on the user's first mouse click or WASD / key press
   useEffect(() => {
@@ -228,23 +317,25 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       if (!player || !isPlayerReadyRef.current) return;
 
       try {
-        const targetVol = Math.max(0, Math.min(100, Math.round(volumeRef.current)));
-        if (typeof player.unMute === 'function') {
+        const targetVol = getEffectiveYouTubeVolume();
+        if (targetVol > 0 && typeof player.unMute === 'function') {
           player.unMute();
         }
         if (typeof player.setVolume === 'function') {
           player.setVolume(targetVol);
         }
 
-        const state = cinemaStateRef.current;
-        if (!state.isPaused && state.playing) {
-          const pState =
-            typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
-          if (pState !== 1 && pState !== 3 && typeof player.playVideo === 'function') {
-            player.playVideo();
+        if (needsUserGestureUnmuteRef.current) {
+          needsUserGestureUnmuteRef.current = false;
+          const state = cinemaStateRef.current;
+          if (!state.isPaused && state.playing) {
+            const pState =
+              typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
+            if ((pState === 2 || pState === 5 || pState === -1) && typeof player.playVideo === 'function') {
+              player.playVideo();
+            }
           }
         }
-        needsUserGestureUnmuteRef.current = false;
       } catch {}
     };
 
@@ -254,22 +345,38 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       window.removeEventListener('pointerdown', unlockYouTubeAudio);
       window.removeEventListener('keydown', unlockYouTubeAudio);
     };
-  }, []);
+  }, [getEffectiveYouTubeVolume]);
 
-  // Load YouTube IFrame API once and instantiate persistent window.YT.Player
+  // Load YouTube IFrame API once and instantiate persistent window.YT.Player after server init arrives
   useEffect(() => {
+    if (!isServerSynced) return;
     let isCancelled = false;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
-    loadYouTubeIframeAPI().then((YT) => {
-      if (isCancelled || !playerContainerRef.current || ytPlayerRef.current) return;
+    const initPlayerWhenContainerReady = (YT: any) => {
+      if (isCancelled || ytPlayerRef.current) return;
+      const container = playerContainerRef.current;
+      if (!container) {
+        pollTimer = setTimeout(() => initPlayerWhenContainerReady(YT), 50);
+        return;
+      }
+
+      // Create an imperative mount element inside container so React reconciliation never touches the YT iframe
+      container.innerHTML = '';
+      const mountEl = document.createElement('div');
+      mountEl.style.width = '100%';
+      mountEl.style.height = '100%';
+      container.appendChild(mountEl);
 
       const initialState = cinemaStateRef.current;
-      const initialStart = Math.floor(computeTargetSeconds(initialState));
+      const initialStart = Math.max(0, Math.floor(computeTargetSeconds(initialState)));
       loadedVideoIdRef.current = initialState.videoId;
+      lastLoadOrSeekAtRef.current = Date.now();
+      softRampStartAtRef.current = Date.now();
 
-      ytPlayerRef.current = new YT.Player(playerContainerRef.current, {
-        width: '640',
-        height: '360',
+      ytPlayerRef.current = new YT.Player(mountEl, {
+        width: '100%',
+        height: '100%',
         videoId: initialState.videoId,
         playerVars: {
           autoplay: 1,
@@ -285,10 +392,14 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
           onReady: (event: any) => {
             if (isCancelled) return;
             isPlayerReadyRef.current = true;
+            lastLoadOrSeekAtRef.current = Date.now();
             const p = event.target;
             try {
               const iframeEl = p.getIframe?.();
               if (iframeEl) {
+                iframeEl.style.width = '100%';
+                iframeEl.style.height = '100%';
+                iframeEl.style.border = '0';
                 iframeEl.setAttribute(
                   'allow',
                   'microphone; camera; autoplay; encrypted-media; picture-in-picture'
@@ -297,35 +408,48 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
             } catch {}
 
             const state = cinemaStateRef.current;
-            const targetSec = computeTargetSeconds(state);
-            const targetVol = Math.max(0, Math.min(100, Math.round(volumeRef.current)));
+            const targetVol = getEffectiveYouTubeVolume();
+            const targetSec = Math.max(0, Math.floor(computeTargetSeconds(state)));
 
             try {
-              p.setVolume(targetVol);
-              p.unMute();
-              if (targetSec > 1) {
-                p.seekTo(targetSec, true);
-              }
-              if (!state.isPaused && state.playing) {
-                p.playVideo();
+              // If videoId changed while the iframe was booting, load the authoritative videoId
+              if (state.videoId && state.videoId !== loadedVideoIdRef.current) {
+                loadedVideoIdRef.current = state.videoId;
+                lastLoadOrSeekAtRef.current = Date.now();
+                softRampStartAtRef.current = Date.now();
+                p.loadVideoById({
+                  videoId: state.videoId,
+                  startSeconds: targetSec
+                });
               }
 
+              p.setVolume(targetVol);
+              if (targetVol > 0) {
+                p.unMute();
+              } else {
+                p.mute?.();
+              }
+
+              if (state.isPaused || !state.playing) {
+                p.pauseVideo?.();
+              }
+
+              // Only fall back to muted play if browser blocked unmuted autoplay (player still in -1 or 5)
               setTimeout(() => {
-                if (!isPlayerReadyRef.current) return;
+                if (isCancelled || !isPlayerReadyRef.current) return;
                 try {
                   const currentPState = p.getPlayerState?.();
                   if (
                     !cinemaStateRef.current.isPaused &&
                     cinemaStateRef.current.playing &&
-                    currentPState !== 1 &&
-                    currentPState !== 3
+                    (currentPState === -1 || currentPState === 5)
                   ) {
                     needsUserGestureUnmuteRef.current = true;
-                    p.mute();
-                    p.playVideo();
+                    p.mute?.();
+                    p.playVideo?.();
                   }
                 } catch {}
-              }, 600);
+              }, 1500);
             } catch {}
           },
           onStateChange: (event: any) => {
@@ -335,82 +459,108 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
 
             if (event.data === (YTState ? YTState.PLAYING : 1)) {
               try {
-                const dur = Number(p.getDuration?.()) || 0;
-                if (dur > 0 && onVideoDuration) {
-                  onVideoDuration(cinemaStateRef.current.videoId, dur);
+                const targetVol = getEffectiveYouTubeVolume();
+                p.setVolume?.(targetVol);
+                if (!needsUserGestureUnmuteRef.current && targetVol > 0) {
+                  p.unMute?.();
                 }
-                const targetSec = computeTargetSeconds(cinemaStateRef.current);
-                const curSec = Number(p.getCurrentTime?.()) || 0;
-                if (Math.abs(curSec - targetSec) > 2.0) {
-                  p.seekTo(targetSec, true);
+
+                const videoData = p.getVideoData?.();
+                const currentPlayingId = videoData?.video_id || loadedVideoIdRef.current;
+                const dur = Number(p.getDuration?.()) || 0;
+                if (
+                  dur > 5 &&
+                  onVideoDuration &&
+                  currentPlayingId === cinemaStateRef.current.videoId
+                ) {
+                  onVideoDuration(cinemaStateRef.current.videoId, dur);
                 }
               } catch {}
             }
 
             if (event.data === (YTState ? YTState.ENDED : 0)) {
-              if (onVideoEnded) {
+              const timeSinceLoad = Date.now() - lastLoadOrSeekAtRef.current;
+              const videoData = p.getVideoData?.();
+              const endedVideoId = videoData?.video_id || loadedVideoIdRef.current;
+              if (
+                timeSinceLoad > 4000 &&
+                onVideoEnded &&
+                endedVideoId === cinemaStateRef.current.videoId
+              ) {
                 onVideoEnded(cinemaStateRef.current.videoId);
               }
             }
           }
         }
       });
+    };
+
+    loadYouTubeIframeAPI().then((YT) => {
+      initPlayerWhenContainerReady(YT);
     });
 
     return () => {
       isCancelled = true;
+      if (pollTimer) clearTimeout(pollTimer);
     };
-  }, [computeTargetSeconds, onVideoDuration, onVideoEnded]);
+  }, [isServerSynced, computeTargetSeconds, getEffectiveYouTubeVolume, onVideoDuration, onVideoEnded]);
 
-  // Handle videoId changes or server state updates without destroying the YT.Player instance
+  // Handle videoId changes or play/pause updates without destroying the YT.Player instance
   useEffect(() => {
     const player = ytPlayerRef.current;
     if (!player || !isPlayerReadyRef.current) return;
 
-    const targetSec = computeTargetSeconds(cinemaState);
+    const targetSec = Math.max(0, Math.floor(computeTargetSeconds(cinemaState)));
 
     if (cinemaState.videoId && cinemaState.videoId !== loadedVideoIdRef.current) {
       loadedVideoIdRef.current = cinemaState.videoId;
+      lastLoadOrSeekAtRef.current = Date.now();
+      softRampStartAtRef.current = Date.now();
       try {
         player.loadVideoById({
           videoId: cinemaState.videoId,
           startSeconds: targetSec
         });
-        const targetVol = Math.max(0, Math.min(100, Math.round(volumeRef.current)));
-        player.setVolume(targetVol);
-        if (!needsUserGestureUnmuteRef.current) {
-          player.unMute();
+        const targetVol = getEffectiveYouTubeVolume();
+        player.setVolume?.(targetVol);
+        if (!needsUserGestureUnmuteRef.current && targetVol > 0) {
+          player.unMute?.();
         }
-        if (!cinemaState.isPaused && cinemaState.playing && typeof player.playVideo === 'function') {
-          player.playVideo();
-        }
-        setTimeout(() => {
-          if (!isPlayerReadyRef.current) return;
-          try {
-            const pState = player.getPlayerState?.();
-            if (
-              !cinemaStateRef.current.isPaused &&
-              cinemaStateRef.current.playing &&
-              pState !== 1 &&
-              pState !== 3
-            ) {
-              needsUserGestureUnmuteRef.current = true;
-              player.mute?.();
-              player.playVideo?.();
+        if (cinemaState.isPaused || !cinemaState.playing) {
+          setTimeout(() => {
+            try {
+              player.pauseVideo?.();
+            } catch {}
+          }, 400);
+        } else {
+          setTimeout(() => {
+            if (!isPlayerReadyRef.current || loadedVideoIdRef.current !== cinemaState.videoId) {
+              return;
             }
-          } catch {}
-        }, 450);
+            try {
+              const pState = player.getPlayerState?.();
+              if (
+                !cinemaStateRef.current.isPaused &&
+                cinemaStateRef.current.playing &&
+                (pState === -1 || pState === 5)
+              ) {
+                needsUserGestureUnmuteRef.current = true;
+                player.mute?.();
+                player.playVideo?.();
+              }
+            } catch {}
+          }, 1600);
+        }
       } catch {}
     } else {
       syncPlayerWithServer(false);
     }
   }, [
     cinemaState.videoId,
-    cinemaState.startedAt,
     cinemaState.playing,
     cinemaState.isPaused,
-    cinemaState.pausedAtElapsed,
     computeTargetSeconds,
+    getEffectiveYouTubeVolume,
     syncPlayerWithServer
   ]);
 
@@ -419,13 +569,6 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       syncPlayerWithServer(true);
     }
   }, [resyncTrigger, syncPlayerWithServer]);
-
-  useEffect(() => {
-    const interval = setInterval(() => {
-      syncPlayerWithServer(false);
-    }, 5000);
-    return () => clearInterval(interval);
-  }, [syncPlayerWithServer]);
 
   return (
     <group>

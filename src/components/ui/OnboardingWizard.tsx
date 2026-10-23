@@ -261,6 +261,18 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
     await spatialVoice.getAudioContext().resume();
     if (!watchOnlyChecked) {
       playChimeSound();
+      if (!spatialVoice.hasActiveMicrophone()) {
+        spatialVoice
+          .startMicrophone(audioSettings.selectedDeviceId || undefined, {
+            thresholdDb: audioSettings.thresholdDb,
+            inputMode: audioSettings.inputMode,
+            inputGain: audioSettings.inputGain,
+            echoCancellation: audioSettings.echoCancellation,
+            noiseSuppression: audioSettings.noiseSuppression,
+            autoGainControl: audioSettings.autoGainControl
+          })
+          .catch(() => {});
+      }
     }
 
     onJoin({

@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Check } from 'lucide-react';
+import { X, Check, Volume2, VolumeX, Tv, ShieldCheck } from 'lucide-react';
 import {
   AvatarConfig,
   AvatarArchetype,
@@ -11,6 +11,8 @@ import {
 } from '../../types/cinema';
 import { AvatarStudioPreview } from '../3d/AvatarStudioPreview';
 import { AdvancedVoiceSettingsModal } from './AdvancedVoiceSettingsModal';
+import { spatialVoice } from '../../audio/spatialVoiceEngine';
+import { setMasterAudioVolume } from '../../audio/soundEffects';
 
 interface InGameSettingsModalProps {
   isOpen: boolean;
@@ -105,6 +107,27 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
 
   if (!isOpen) return null;
 
+  const masterVolume = audioSettings.masterVolume ?? 1.0;
+  const videoVolume = audioSettings.videoVolume ?? 0.85;
+  const antiTrollProtection = audioSettings.antiTrollProtection ?? true;
+
+  const handleMasterVolumeChange = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    spatialVoice.setMasterVolume(clamped);
+    setMasterAudioVolume(clamped);
+    onUpdateAudioSettings({ masterVolume: clamped });
+  };
+
+  const handleVideoVolumeChange = (nextVol: number) => {
+    const clamped = Math.max(0, Math.min(1, nextVol));
+    onUpdateAudioSettings({ videoVolume: clamped });
+  };
+
+  const handleToggleAntiTroll = (enabled: boolean) => {
+    spatialVoice.setAntiTrollProtection(enabled);
+    onUpdateAudioSettings({ antiTrollProtection: enabled });
+  };
+
   const handleApplyAvatar = () => {
     const cleanName = localUsername.trim().slice(0, 24);
     onUpdateAvatar(localAvatar, cleanName.length >= 2 ? cleanName : undefined);
@@ -160,6 +183,109 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
           >
             <X className="w-4 h-4" />
           </button>
+        </div>
+
+        {/* Volume & Anti-Troll Loudness Protection Controls */}
+        <div className="mb-5 p-3.5 rounded-[8px] bg-[#141417] border border-white/[0.08] space-y-3.5">
+          {/* 1. Master Volume Slider */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleMasterVolumeChange(masterVolume > 0 ? 0 : 1.0)}
+                  className="text-[#f4f4f6] hover:text-[#e50914] transition cursor-pointer"
+                  title={masterVolume > 0 ? 'Mute Master Audio' : 'Unmute Master Audio'}
+                >
+                  {masterVolume <= 0.001 ? (
+                    <VolumeX className="w-4 h-4 text-[#e50914]" />
+                  ) : (
+                    <Volume2 className="w-4 h-4 text-[#10b981]" />
+                  )}
+                </button>
+                <span className="font-semibold text-[#f4f4f6]">
+                  Genel Ses (Master Volume — Tüm Salon & Sesli Sohbet)
+                </span>
+              </div>
+              <span className="font-mono font-semibold text-[#f4f4f6]">
+                {Math.round(masterVolume * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              value={masterVolume}
+              onChange={(e) => handleMasterVolumeChange(Number(e.target.value))}
+              className="w-full h-2 bg-[#0c0c0e] rounded-lg appearance-none cursor-pointer accent-[#e50914] focus:outline-none"
+            />
+          </div>
+
+          {/* 2. Dedicated Main Video Volume Slider */}
+          <div className="space-y-1.5 pt-2.5 border-t border-white/[0.06]">
+            <div className="flex items-center justify-between text-xs">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => handleVideoVolumeChange(videoVolume > 0 ? 0 : 0.85)}
+                  className="text-[#f4f4f6] hover:text-[#e50914] transition cursor-pointer"
+                  title={videoVolume > 0 ? 'Videoyu Sessize Al' : 'Video Sesini Aç'}
+                >
+                  {videoVolume <= 0.001 ? (
+                    <VolumeX className="w-4 h-4 text-[#e50914]" />
+                  ) : (
+                    <Tv className="w-4 h-4 text-[#10b981]" />
+                  )}
+                </button>
+                <span className="font-semibold text-[#f4f4f6]">
+                  Ana Video Sesi (Main Video Volume — Yalnızca Senin İçin)
+                </span>
+              </div>
+              <span className="font-mono font-semibold text-[#f4f4f6]">
+                {Math.round(videoVolume * 100)}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min="0"
+              max="1"
+              step="0.01"
+              value={videoVolume}
+              onChange={(e) => handleVideoVolumeChange(Number(e.target.value))}
+              className="w-full h-2 bg-[#0c0c0e] rounded-lg appearance-none cursor-pointer accent-[#e50914] focus:outline-none"
+            />
+          </div>
+
+          {/* 3. Anti-Troll / Loudness Limiter Protection Toggle */}
+          <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <ShieldCheck
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  antiTrollProtection ? 'text-[#10b981]' : 'text-[#8e8e93]'
+                }`}
+              />
+              <div>
+                <span className="text-xs font-semibold text-[#f4f4f6] block">
+                  Aşırı Ses & Troll Koruması (Anti-Earrape Limiter)
+                </span>
+                <span className="text-[11px] text-[#8e8e93] block">
+                  Aşırı yüksek sesli videoları ve mikrofona bağıran/troll yapan kişilerin ses patlamalarını otomatik bastırır.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => handleToggleAntiTroll(!antiTrollProtection)}
+              className={`h-[28px] px-3 rounded-[6px] text-xs font-semibold border shrink-0 transition cursor-pointer ${
+                antiTrollProtection
+                  ? 'bg-[#10b981]/20 text-[#10b981] border-[#10b981]/40'
+                  : 'bg-[#0c0c0e] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+              }`}
+            >
+              {antiTrollProtection ? 'Aktif' : 'Kapalı'}
+            </button>
+          </div>
         </div>
 
         {/* Tab 1: Live Avatar & Username Customizer */}
