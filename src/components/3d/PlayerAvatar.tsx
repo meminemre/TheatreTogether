@@ -89,13 +89,121 @@ const EMOTE_BADGE_MAP: Record<EmoteName, string> = {
 };
 
 /**
+ * Draws a crisp vector slash-microphone (MicOff) icon centered at (cx, cy) with given radius.
+ * Differentiates server mute (intense crimson badge) vs user self-mute (dark badge with red slash-mic).
+ */
+function drawSlashMicrophoneBadge(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  isServerMuted: boolean
+) {
+  ctx.save();
+
+  // Outer badge circle with subtle shadow
+  ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
+  ctx.shadowBlur = 6;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 2;
+
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+  ctx.fillStyle = isServerMuted ? 'rgba(185, 28, 28, 0.94)' : 'rgba(20, 20, 25, 0.92)';
+  ctx.fill();
+
+  ctx.lineWidth = Math.max(2, radius * 0.12);
+  ctx.strokeStyle = isServerMuted ? '#fca5a5' : '#ef4444';
+  ctx.stroke();
+
+  // Reset shadow for inner crisp vector strokes
+  ctx.shadowColor = 'transparent';
+  ctx.shadowBlur = 0;
+  ctx.shadowOffsetY = 0;
+
+  const s = radius / 24;
+  ctx.strokeStyle = '#ffffff';
+  ctx.fillStyle = '#ffffff';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Microphone capsule (rounded vertical pill)
+  const capW = 8 * s;
+  const capH = 13 * s;
+  const capX = cx - capW / 2;
+  const capY = cy - 11 * s;
+  const capR = 4 * s;
+  ctx.beginPath();
+  ctx.roundRect(capX, capY, capW, capH, capR);
+  ctx.fill();
+
+  // 2. U-shaped microphone cradle arc
+  ctx.lineWidth = Math.max(2, 2.6 * s);
+  ctx.beginPath();
+  ctx.arc(cx, cy - 3.5 * s, 7.8 * s, 0, Math.PI, false);
+  ctx.stroke();
+
+  // 3. Microphone vertical stem & base
+  ctx.beginPath();
+  ctx.moveTo(cx, cy + 4.3 * s);
+  ctx.lineTo(cx, cy + 9.5 * s);
+  ctx.moveTo(cx - 5 * s, cy + 9.5 * s);
+  ctx.lineTo(cx + 5 * s, cy + 9.5 * s);
+  ctx.stroke();
+
+  // 4. Diagonal slash cut-out backing + red/white slash line
+  ctx.lineWidth = Math.max(3.5, 5.2 * s);
+  ctx.strokeStyle = isServerMuted ? 'rgba(153, 27, 27, 0.98)' : 'rgba(20, 20, 25, 0.98)';
+  ctx.beginPath();
+  ctx.moveTo(cx - 10.5 * s, cy - 10.5 * s);
+  ctx.lineTo(cx + 10.5 * s, cy + 10.5 * s);
+  ctx.stroke();
+
+  ctx.lineWidth = Math.max(2.4, 3.2 * s);
+  ctx.strokeStyle = isServerMuted ? '#ffffff' : '#ef4444';
+  ctx.beginPath();
+  ctx.moveTo(cx - 10.5 * s, cy - 10.5 * s);
+  ctx.lineTo(cx + 10.5 * s, cy + 10.5 * s);
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+let cachedServerMuteBadgeTexture: THREE.CanvasTexture | null = null;
+let cachedUserMuteBadgeTexture: THREE.CanvasTexture | null = null;
+
+function getSharedMuteBadgeTexture(isServerMuted: boolean): THREE.CanvasTexture {
+  if (isServerMuted && cachedServerMuteBadgeTexture) return cachedServerMuteBadgeTexture;
+  if (!isServerMuted && cachedUserMuteBadgeTexture) return cachedUserMuteBadgeTexture;
+
+  const canvas = document.createElement('canvas');
+  canvas.width = 128;
+  canvas.height = 128;
+  const ctx = canvas.getContext('2d');
+  if (ctx) {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    drawSlashMicrophoneBadge(ctx, 64, 64, 48, isServerMuted);
+  }
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.needsUpdate = true;
+  if (isServerMuted) {
+    cachedServerMuteBadgeTexture = tex;
+  } else {
+    cachedUserMuteBadgeTexture = tex;
+  }
+  return tex;
+}
+
+/**
  * Generates a high-DPI 2D CanvasTexture with a 100% transparent background
- * displaying the player's username (and optional small emote badge above it when dancing)
+ * displaying the player's username (plus slash-microphone icon if muted, and optional emote badge)
  * for the depth-tested 2D Sprite nametag.
  */
 function createUsernameSpriteTexture(
   username: string,
-  activeEmote?: EmoteName | null
+  activeEmote?: EmoteName | null,
+  isServerMuted: boolean = false,
+  isSelfMuted: boolean = false
 ): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
   canvas.width = 512;
@@ -117,20 +225,34 @@ function createUsernameSpriteTexture(
       ctx.fillText(EMOTE_BADGE_MAP[activeEmote], canvas.width / 2, 42);
     }
 
+    const isMutedAny = isServerMuted || isSelfMuted;
     const nameY = activeEmote ? 105 : 88;
     ctx.font = '700 42px Inter, system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+
+    const textMetrics = ctx.measureText(username);
+    const textWidth = Math.min(380, textMetrics.width);
+    const badgeRadius = 21;
+    const badgeGap = 12;
+    const totalOffset = isMutedAny ? (badgeRadius * 2 + badgeGap) / 2 : 0;
+    const textCenterX = canvas.width / 2 + totalOffset;
+
     ctx.shadowColor = 'rgba(0, 0, 0, 0.95)';
     ctx.shadowBlur = 8;
     ctx.shadowOffsetX = 0;
     ctx.shadowOffsetY = 2;
     ctx.lineWidth = 5;
     ctx.strokeStyle = 'rgba(0, 0, 0, 0.85)';
-    ctx.strokeText(username, canvas.width / 2, nameY);
+    ctx.strokeText(username, textCenterX, nameY);
 
     ctx.fillStyle = '#ffffff';
-    ctx.fillText(username, canvas.width / 2, nameY);
+    ctx.fillText(username, textCenterX, nameY);
+
+    if (isMutedAny) {
+      const iconCenterX = textCenterX - textWidth / 2 - badgeGap - badgeRadius;
+      drawSlashMicrophoneBadge(ctx, iconCenterX, nameY, badgeRadius, isServerMuted);
+    }
   }
   const texture = new THREE.CanvasTexture(canvas);
   texture.needsUpdate = true;
@@ -159,6 +281,8 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
   const nametagSpriteRef = useRef<THREE.Sprite>(null);
   const nametagMaterialRef = useRef<THREE.SpriteMaterial>(null);
+  const muteBadgeSpriteRef = useRef<THREE.Sprite>(null);
+  const muteBadgeMaterialRef = useRef<THREE.SpriteMaterial>(null);
 
   const fallbackTargetPos = useRef(new THREE.Vector3(...player.position));
   const targetQuat = useRef(new THREE.Quaternion());
@@ -196,10 +320,24 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   const expression = avatarConfig.expression || 'happy';
 
   const activeEmote: EmoteName | null = player.activeEmote || null;
+  const isServerMuted = !!player.isMutedVoice;
+  const isSelfMuted = !!player.isSelfMuted;
+  const isVoiceMuted = isServerMuted || isSelfMuted;
 
   const nametagTexture = useMemo(
-    () => createUsernameSpriteTexture(player.username || 'Player', activeEmote),
-    [player.username, activeEmote]
+    () =>
+      createUsernameSpriteTexture(
+        player.username || 'Player',
+        activeEmote,
+        isServerMuted,
+        isSelfMuted
+      ),
+    [player.username, activeEmote, isServerMuted, isSelfMuted]
+  );
+
+  const muteBadgeTexture = useMemo(
+    () => getSharedMuteBadgeTexture(isServerMuted),
+    [isServerMuted]
   );
 
   useEffect(() => {
@@ -216,7 +354,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
     if (jawRef.current) {
       const targetMouthOpen =
-        isSpeaking || activeEmote === 'laugh' || activeEmote === 'popcorn'
+        (!isVoiceMuted && isSpeaking) || activeEmote === 'laugh' || activeEmote === 'popcorn'
           ? Math.min(
               1.0,
               Math.max(
@@ -274,18 +412,26 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     targetQuat.current.setFromAxisAngle(Y_AXIS, targetRot);
     mesh.quaternion.slerp(targetQuat.current, 1 - Math.exp(-12 * delta));
 
+    const distToCamera = mesh.position.distanceTo(state.camera.position);
+    const withinDistance =
+      !previewMode && isAvatarVisible && distToCamera <= NAMETAG_MAX_DISTANCE;
+    const fadeStart = NAMETAG_MAX_DISTANCE * 0.75;
+    const distanceOpacity =
+      distToCamera <= fadeStart
+        ? 1.0
+        : Math.max(0, 1.0 - (distToCamera - fadeStart) / (NAMETAG_MAX_DISTANCE - fadeStart));
+
     if (nametagSpriteRef.current) {
-      const distToCamera = mesh.position.distanceTo(state.camera.position);
-      const withinDistance =
-        !previewMode && isAvatarVisible && distToCamera <= NAMETAG_MAX_DISTANCE;
       nametagSpriteRef.current.visible = withinDistance;
       if (withinDistance && nametagMaterialRef.current) {
-        const fadeStart = NAMETAG_MAX_DISTANCE * 0.75;
-        const opacity =
-          distToCamera <= fadeStart
-            ? 1.0
-            : Math.max(0, 1.0 - (distToCamera - fadeStart) / (NAMETAG_MAX_DISTANCE - fadeStart));
-        nametagMaterialRef.current.opacity = opacity;
+        nametagMaterialRef.current.opacity = distanceOpacity;
+      }
+    }
+
+    if (muteBadgeSpriteRef.current) {
+      muteBadgeSpriteRef.current.visible = withinDistance && isVoiceMuted;
+      if (withinDistance && isVoiceMuted && muteBadgeMaterialRef.current) {
+        muteBadgeMaterialRef.current.opacity = distanceOpacity;
       }
     }
 
@@ -671,25 +817,43 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
   return (
     <group ref={groupRef} visible={isAvatarVisible}>
-      {/* FLOATING 2D SPRITE NAMETAG */}
+      {/* FLOATING 2D SPRITE NAMETAG & SLASH-MICROPHONE MUTE BADGE */}
       {!previewMode && (
-        <sprite
-          ref={nametagSpriteRef}
-          position={[0, 2.15, 0]}
-          scale={[1.85, 0.56, 1]}
-        >
-          <spriteMaterial
-            ref={nametagMaterialRef}
-            map={nametagTexture}
-            transparent
-            depthTest={true}
-            depthWrite={false}
-          />
-        </sprite>
+        <>
+          <sprite
+            ref={nametagSpriteRef}
+            position={[0, 2.15, 0]}
+            scale={[1.85, 0.56, 1]}
+          >
+            <spriteMaterial
+              ref={nametagMaterialRef}
+              map={nametagTexture}
+              transparent
+              depthTest={true}
+              depthWrite={false}
+            />
+          </sprite>
+
+          {isVoiceMuted && (
+            <sprite
+              ref={muteBadgeSpriteRef}
+              position={[0, 2.48, 0]}
+              scale={[0.26, 0.26, 1]}
+            >
+              <spriteMaterial
+                ref={muteBadgeMaterialRef}
+                map={muteBadgeTexture}
+                transparent
+                depthTest={true}
+                depthWrite={false}
+              />
+            </sprite>
+          )}
+        </>
       )}
 
       {/* Speaking Green Aura Contact Wave */}
-      {isSpeaking && !player.isSitting && (
+      {isSpeaking && !isVoiceMuted && !player.isSitting && (
         <mesh
           position={[0, 0.03, 0]}
           rotation={[-Math.PI / 2, 0, 0]}

@@ -68,6 +68,7 @@ interface PlayerState {
   universityDomain: string;
   isMutedChat: boolean;
   isMutedVoice: boolean;
+  isSelfMuted?: boolean;
   isBanned: boolean;
   avatarConfig?: any;
   position: [number, number, number];
@@ -663,6 +664,7 @@ async function startServer() {
         rotation?: number;
         isSitting?: boolean;
         seatId?: string;
+        isSelfMuted?: boolean;
         isReconnect?: boolean;
       }) => {
         const username = (data.username || `Player_${socket.id.slice(0, 4)}`).trim().slice(0, 24);
@@ -740,6 +742,7 @@ async function startServer() {
           universityDomain: emailDomain,
           isMutedChat,
           isMutedVoice,
+          isSelfMuted: !!data.isSelfMuted,
           isBanned: false,
           avatarConfig,
           position: spawnPos,
@@ -818,6 +821,17 @@ async function startServer() {
         broadcastAdminSync();
       }
     );
+
+    // 1c. Real-time self-microphone mute state synchronization
+    socket.on('player:voice_state', (data: { isSelfMuted?: boolean }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+      player.isSelfMuted = !!data?.isSelfMuted;
+      io.emit('player:voice_state_updated', {
+        id: socket.id,
+        isSelfMuted: player.isSelfMuted
+      });
+    });
 
     // 2. Real-time player movement & rotation (automatically clears activeEmote on walk/sit)
     socket.on(

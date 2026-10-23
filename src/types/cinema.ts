@@ -128,6 +128,7 @@ export interface PlayerState {
   universityDomain?: string;
   isMutedChat?: boolean;
   isMutedVoice?: boolean;
+  isSelfMuted?: boolean;
   isBanned?: boolean;
   avatarConfig?: AvatarConfig;
   position: [number, number, number];

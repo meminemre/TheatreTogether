@@ -431,6 +431,22 @@ export default function App() {
     });
   }, [audioSettings]);
 
+  // Broadcast self microphone mute state to other players in real time
+  useEffect(() => {
+    const effectiveSelfMuted = isMuted || isWatchOnlyMode;
+    if (socketRef.current && socketRef.current.connected) {
+      socketRef.current.emit('player:voice_state', {
+        isSelfMuted: effectiveSelfMuted
+      });
+    }
+    const myId = selfIdRef.current;
+    if (myId) {
+      setPlayers((prev) =>
+        prev.map((p) => (p.id === myId ? { ...p, isSelfMuted: effectiveSelfMuted } : p))
+      );
+    }
+  }, [isMuted, isWatchOnlyMode]);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isChatFocused) return;
@@ -908,6 +924,7 @@ export default function App() {
           isSitting: sessionCacheRef.current.isSitting,
           seatId: sessionCacheRef.current.seatId,
           activeEmote: sessionCacheRef.current.activeEmote,
+          isSelfMuted: !!joinWatchOnly,
           isReconnect
         });
 
@@ -1104,23 +1121,46 @@ export default function App() {
 
       socket.on(
         'player:moderation_updated',
-        (data: { id: string; isChatMuted: boolean; isVoiceMuted: boolean }) => {
+        (data: {
+          id: string;
+          isMutedChat?: boolean;
+          isMutedVoice?: boolean;
+          isChatMuted?: boolean;
+          isVoiceMuted?: boolean;
+        }) => {
+          const nextChatMuted = data.isMutedChat ?? data.isChatMuted ?? false;
+          const nextVoiceMuted = data.isMutedVoice ?? data.isVoiceMuted ?? false;
           setPlayers((prev) =>
             prev.map((p) =>
               p.id === data.id
-                ? { ...p, isChatMuted: data.isChatMuted, isVoiceMuted: data.isVoiceMuted }
+                ? { ...p, isMutedChat: nextChatMuted, isMutedVoice: nextVoiceMuted }
                 : p
             )
           );
         }
       );
 
-      socket.on('mod:voice_mute_enforced', (data: { muted: boolean }) => {
-        if (data.muted) {
-          setIsMuted(true);
-          spatialVoice.setMute(true);
+      socket.on(
+        'player:voice_state_updated',
+        (data: { id: string; isSelfMuted: boolean }) => {
+          setPlayers((prev) =>
+            prev.map((p) =>
+              p.id === data.id ? { ...p, isSelfMuted: !!data.isSelfMuted } : p
+            )
+          );
         }
-      });
+      );
+
+      socket.on(
+        'mod:voice_mute_enforced',
+        (data: { isMutedVoice?: boolean; muted?: boolean }) => {
+          const enforced = data.isMutedVoice ?? data.muted ?? false;
+          if (enforced) {
+            setIsMuted(true);
+            spatialVoice.setMute(true);
+          }
+        }
+      );
 
       socket.on('mod:kicked', (data: { reason: string }) => {
         setKickedReason(data.reason || 'Removed from server by a Moderator.');
@@ -1636,6 +1676,8 @@ export default function App() {
                     username: currentUser.username,
                     color: currentUser.color,
                     role: currentUser.role,
+                    isMutedVoice: players.find((p) => p.id === selfId)?.isMutedVoice,
+                    isSelfMuted: isMuted || isWatchOnlyMode,
                     avatarConfig: avatarConfig,
                     position: [0, 0, 19.5],
                     rotation: 0,
