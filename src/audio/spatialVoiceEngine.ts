@@ -274,7 +274,11 @@ export class SpatialVoiceEngine {
           throw firstErr;
         }
         this.localStream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true },
+          audio: {
+            echoCancellation: this.echoCancellation,
+            noiseSuppression: this.noiseSuppression,
+            autoGainControl: this.autoGainControl
+          },
           video: false
         });
       }
@@ -559,7 +563,7 @@ export class SpatialVoiceEngine {
     }
   }
 
-  public setHardwareProcessing(options: {
+  public async setHardwareProcessing(options: {
     echoCancellation?: boolean;
     noiseSuppression?: boolean;
     autoGainControl?: boolean;
@@ -579,7 +583,29 @@ export class SpatialVoiceEngine {
     }
 
     if (changed && this.localStream) {
-      this.startMicrophone(this.selectedDeviceId);
+      // Seamless WebRTC Audio Pipeline:
+      // Try to apply native browser constraints on active tracks dynamically without breaking connections
+      let applied = false;
+      const tracks = this.localStream.getAudioTracks();
+      if (tracks.length > 0 && typeof tracks[0].applyConstraints === 'function') {
+        try {
+          const constraints: MediaTrackConstraints = {
+            echoCancellation: this.echoCancellation,
+            noiseSuppression: this.noiseSuppression,
+            autoGainControl: this.autoGainControl
+          };
+          await Promise.all(tracks.map((t) => t.applyConstraints(constraints)));
+          if (this.meterStream) {
+            await Promise.all(this.meterStream.getAudioTracks().map((t) => t.applyConstraints(constraints))).catch(() => {});
+          }
+          applied = true;
+        } catch {
+          applied = false;
+        }
+      }
+      if (!applied) {
+        await this.startMicrophone(this.selectedDeviceId);
+      }
     }
   }
 

@@ -289,28 +289,21 @@ export const AdvancedVoiceSettingsModal: React.FC<AdvancedVoiceSettingsModalProp
           {/* 3. HARDWARE AUDIO PROCESSING TOGGLES                      */}
           {/* ========================================================= */}
           <div className="p-4 rounded-xl bg-slate-950/70 border border-slate-800 space-y-3">
-            <span className="block text-xs font-semibold text-slate-200">
-              Hardware WebRTC Audio Filters
-            </span>
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-200 flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-emerald-400" />
+                Native WebRTC Browser Filters
+              </span>
+              <span className="text-[10px] text-slate-500 font-mono">Zero-Latency DSP</span>
+            </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              {/* Echo Cancellation */}
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs">
-                <input
-                  type="checkbox"
-                  checked={audioSettings.echoCancellation}
-                  onChange={(e) => {
-                    const checked = e.target.checked;
-                    spatialVoice.setHardwareProcessing({ echoCancellation: checked });
-                    onUpdateSettings({ echoCancellation: checked });
-                  }}
-                  className="rounded bg-slate-800 border-slate-700 text-emerald-500 focus:ring-0 cursor-pointer"
-                />
-                <span className="text-slate-300">Echo Cancellation</span>
-              </label>
-
               {/* Noise Suppression */}
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs">
+              <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs">
+                <div className="flex items-center gap-2">
+                  <span className={`w-2 h-2 rounded-full ${audioSettings.noiseSuppression ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                  <span className="text-slate-300">Noise Suppression</span>
+                </div>
                 <input
                   type="checkbox"
                   checked={audioSettings.noiseSuppression}
@@ -321,11 +314,32 @@ export const AdvancedVoiceSettingsModal: React.FC<AdvancedVoiceSettingsModalProp
                   }}
                   className="rounded bg-slate-800 border-slate-700 text-emerald-500 focus:ring-0 cursor-pointer"
                 />
-                <span className="text-slate-300">Noise Reduction</span>
+              </label>
+
+              {/* Echo Cancellation */}
+              <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs">
+                <div className="flex items-center gap-2">
+                  <span className={`w-2 h-2 rounded-full ${audioSettings.echoCancellation ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                  <span className="text-slate-300">Echo Cancellation</span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={audioSettings.echoCancellation}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    spatialVoice.setHardwareProcessing({ echoCancellation: checked });
+                    onUpdateSettings({ echoCancellation: checked });
+                  }}
+                  className="rounded bg-slate-800 border-slate-700 text-emerald-500 focus:ring-0 cursor-pointer"
+                />
               </label>
 
               {/* Auto Gain Control */}
-              <label className="flex items-center gap-2.5 p-2.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs">
+              <label className="flex items-center justify-between p-2.5 rounded-lg bg-slate-900 border border-slate-800 hover:border-slate-700 cursor-pointer text-xs">
+                <div className="flex items-center gap-2">
+                  <span className={`w-2 h-2 rounded-full ${audioSettings.autoGainControl ? 'bg-emerald-400' : 'bg-slate-600'}`} />
+                  <span className="text-slate-300">Auto Gain Control</span>
+                </div>
                 <input
                   type="checkbox"
                   checked={audioSettings.autoGainControl}
@@ -336,7 +350,6 @@ export const AdvancedVoiceSettingsModal: React.FC<AdvancedVoiceSettingsModalProp
                   }}
                   className="rounded bg-slate-800 border-slate-700 text-emerald-500 focus:ring-0 cursor-pointer"
                 />
-                <span className="text-slate-300">Auto Gain</span>
               </label>
             </div>
           </div>

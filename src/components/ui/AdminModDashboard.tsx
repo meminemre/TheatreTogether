@@ -19,7 +19,12 @@ import {
   Lock,
   Globe,
   Plus,
-  Trash2
+  Trash2,
+  Lightbulb,
+  Sun,
+  Moon,
+  Sparkles,
+  Wrench
 } from 'lucide-react';
 import {
   UserRole,
@@ -27,13 +32,16 @@ import {
   PlayerState,
   AuditLogItem,
   RegisteredUserRecord,
-  ServerSettings
+  ServerSettings,
+  CinemaLightingMode,
+  BannedRecord
 } from '../../types/cinema';
 import { extractYouTubeId } from '../../utils/youtube';
 import {
   updateUserRoleInFirestore,
   updateUserModerationInFirestore
 } from '../../firebase';
+import { BanManager } from './BanManager';
 
 interface AdminModDashboardProps {
   isOpen: boolean;
@@ -46,6 +54,8 @@ interface AdminModDashboardProps {
   registeredUsers: RegisteredUserRecord[];
   auditLogs: AuditLogItem[];
   serverSettings: ServerSettings;
+  lightingMode?: CinemaLightingMode;
+  onSetLighting?: (mode: CinemaLightingMode) => void;
   onUpdateServerSettings: (updates: Partial<ServerSettings>) => void;
   onPlayVideo: (videoId: string, title: string, url: string) => void;
   onTogglePlayback: () => void;
@@ -72,6 +82,9 @@ interface AdminModDashboardProps {
   }) => void;
   onSetUserRole: (payload: { targetUid: string; newRole: 'moderator' | 'user' }) => void;
   onRequestSync: () => void;
+  bannedRecords?: BannedRecord[];
+  onBanUser?: (payload: { uid?: string; ip?: string; username?: string; reason?: string }) => Promise<boolean | void> | void;
+  onUnbanUser?: (payload: { banId?: string; uid?: string; ip?: string }) => Promise<boolean | void> | void;
 }
 
 export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
@@ -84,6 +97,8 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
   registeredUsers,
   auditLogs,
   serverSettings,
+  lightingMode,
+  onSetLighting,
   onUpdateServerSettings,
   onPlayVideo,
   onTogglePlayback,
@@ -93,9 +108,12 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
   onMuteUser,
   onKickBanUser,
   onSetUserRole,
-  onRequestSync
+  onRequestSync,
+  bannedRecords = [],
+  onBanUser,
+  onUnbanUser
 }) => {
-  const [activeTab, setActiveTab] = useState<'media' | 'moderation' | 'roster_logs' | 'staff'>('media');
+  const [activeTab, setActiveTab] = useState<'media' | 'moderation' | 'bans' | 'roster_logs' | 'staff'>('media');
 
   // Tab 1: Media & Scheduled Break state
   const [videoUrl, setVideoUrl] = useState('');
@@ -195,6 +213,13 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
     }
   };
 
+  const currentLighting: CinemaLightingMode = lightingMode || serverSettings.lightingMode || 'auto';
+
+  const handleSelectLighting = (mode: CinemaLightingMode) => {
+    onSetLighting?.(mode);
+    onUpdateServerSettings({ lightingMode: mode });
+  };
+
   const handleAddWhitelistEntry = (e: React.FormEvent) => {
     e.preventDefault();
     const clean = newWhitelistEntry.trim().toLowerCase();
@@ -285,6 +310,19 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
 
           <button
             type="button"
+            onClick={() => setActiveTab('bans')}
+            className={`px-4 py-2.5 rounded-t-xl text-xs font-bold flex items-center gap-2 border-b-2 transition cursor-pointer ${
+              activeTab === 'bans'
+                ? 'border-rose-400 text-rose-300 bg-rose-500/10'
+                : 'border-transparent text-slate-400 hover:text-white'
+            }`}
+          >
+            <Ban className="w-4 h-4" />
+            <span>🚫 Ban Manager ({bannedRecords.length})</span>
+          </button>
+
+          <button
+            type="button"
             onClick={() => setActiveTab('roster_logs')}
             className={`px-4 py-2.5 rounded-t-xl text-xs font-bold flex items-center gap-2 border-b-2 transition cursor-pointer ${
               activeTab === 'roster_logs'
@@ -356,6 +394,130 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
                   >
                     <Shield className="w-3.5 h-3.5" />
                     <span>Staff Only (Admin & Mods)</span>
+                  </button>
+                </div>
+              </div>
+
+              {/* CINEMA THEATRE LIGHTING PRESETS (Staff Controls) */}
+              <div className="p-4 rounded-2xl bg-slate-950/90 border border-slate-800 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <div className="text-xs font-black uppercase tracking-wider text-amber-400 flex items-center gap-2">
+                      <Lightbulb className="w-3.5 h-3.5" />
+                      <span>Theatre Lighting Presets (Aydınlatma Modları)</span>
+                    </div>
+                    <p className="text-xs text-slate-400 mt-0.5">
+                      Synchronize real-time 3D ambient lighting across all connected clients.
+                    </p>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider bg-slate-800 border border-slate-700 text-amber-300 w-fit">
+                    Active: {currentLighting.replace('_', ' ').toUpperCase()}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 pt-1">
+                  {/* Auto (Cinema Default) */}
+                  <button
+                    type="button"
+                    onClick={() => handleSelectLighting('auto')}
+                    className={`p-3 rounded-xl border text-left transition flex flex-col justify-between gap-2.5 cursor-pointer ${
+                      currentLighting === 'auto'
+                        ? 'bg-amber-500/15 border-amber-400 text-amber-200 shadow-sm ring-1 ring-amber-400/30'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <Sun className="w-4 h-4 text-amber-400" />
+                      {currentLighting === 'auto' && (
+                        <span className="text-[9px] font-black uppercase tracking-wider text-amber-400 bg-amber-400/20 px-1.5 py-0.5 rounded">
+                          Active
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-white">Auto (Default)</div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        Dims on play, bright on pause
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Cinema Dim */}
+                  <button
+                    type="button"
+                    onClick={() => handleSelectLighting('cinema_dim')}
+                    className={`p-3 rounded-xl border text-left transition flex flex-col justify-between gap-2.5 cursor-pointer ${
+                      currentLighting === 'cinema_dim'
+                        ? 'bg-orange-500/15 border-orange-400 text-orange-200 shadow-sm ring-1 ring-orange-400/30'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <Moon className="w-4 h-4 text-orange-400" />
+                      {currentLighting === 'cinema_dim' && (
+                        <span className="text-[9px] font-black uppercase tracking-wider text-orange-400 bg-orange-400/20 px-1.5 py-0.5 rounded">
+                          Active
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-white">Cinema Dim</div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        Warm movie-optimized dimming
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Concert Mode */}
+                  <button
+                    type="button"
+                    onClick={() => handleSelectLighting('concert_mode')}
+                    className={`p-3 rounded-xl border text-left transition flex flex-col justify-between gap-2.5 cursor-pointer ${
+                      currentLighting === 'concert_mode'
+                        ? 'bg-fuchsia-500/15 border-fuchsia-400 text-fuchsia-200 shadow-sm ring-1 ring-fuchsia-400/30'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <Sparkles className="w-4 h-4 text-fuchsia-400 animate-pulse" />
+                      {currentLighting === 'concert_mode' && (
+                        <span className="text-[9px] font-black uppercase tracking-wider text-fuchsia-400 bg-fuchsia-400/20 px-1.5 py-0.5 rounded">
+                          Active
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-white">Concert Mode</div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        Dynamic pulsating neon colors
+                      </div>
+                    </div>
+                  </button>
+
+                  {/* Maintenance Lights */}
+                  <button
+                    type="button"
+                    onClick={() => handleSelectLighting('maintenance')}
+                    className={`p-3 rounded-xl border text-left transition flex flex-col justify-between gap-2.5 cursor-pointer ${
+                      currentLighting === 'maintenance'
+                        ? 'bg-cyan-500/15 border-cyan-400 text-cyan-200 shadow-sm ring-1 ring-cyan-400/30'
+                        : 'bg-slate-900 border-slate-800 text-slate-400 hover:text-white hover:border-slate-700'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between">
+                      <Wrench className="w-4 h-4 text-cyan-400" />
+                      {currentLighting === 'maintenance' && (
+                        <span className="text-[9px] font-black uppercase tracking-wider text-cyan-400 bg-cyan-400/20 px-1.5 py-0.5 rounded">
+                          Active
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-xs font-bold text-white">Maintenance</div>
+                      <div className="text-[10px] text-slate-400 mt-0.5 leading-snug">
+                        Bright white cleaning lights
+                      </div>
+                    </div>
                   </button>
                 </div>
               </div>
@@ -961,6 +1123,18 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
                 </div>
               </div>
             </div>
+          )}
+
+          {/* =================================================================== */}
+          {/* TAB 5: BAN MANAGER (UID & IP MODERATION)                            */}
+          {/* =================================================================== */}
+          {activeTab === 'bans' && (
+            <BanManager
+              bannedRecords={bannedRecords}
+              onBanUser={onBanUser || (async () => {})}
+              onUnbanUser={onUnbanUser || (async () => {})}
+              currentUserRole={selfRole}
+            />
           )}
         </div>
       </div>

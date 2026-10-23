@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, Check, Volume2, VolumeX, Tv, ShieldCheck } from 'lucide-react';
+import { X, Check, Volume2, VolumeX, Tv, ShieldCheck, Sparkles } from 'lucide-react';
 import {
   AvatarConfig,
   AvatarArchetype,
@@ -284,6 +284,52 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
               }`}
             >
               {antiTrollProtection ? 'Aktif' : 'Kapalı'}
+            </button>
+          </div>
+
+          {/* 4. Native Browser Noise Suppression & Echo Cancellation Toggle */}
+          <div className="pt-2.5 border-t border-white/[0.06] flex items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <Sparkles
+                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                  audioSettings.noiseSuppression ? 'text-emerald-400' : 'text-[#8e8e93]'
+                }`}
+              />
+              <div>
+                <span className="text-xs font-semibold text-[#f4f4f6] block">
+                  Tarayıcı Gürültü Engelleme (Native Noise Suppression)
+                </span>
+                <span className="text-[11px] text-[#8e8e93] block">
+                  Klavye tıkırtılarını, fan uğultusunu ve arka plan gürültüsünü filtreler.
+                </span>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !audioSettings.noiseSuppression;
+                spatialVoice.setHardwareProcessing({
+                  noiseSuppression: next,
+                  echoCancellation: next,
+                  autoGainControl: true
+                });
+                onUpdateAudioSettings({
+                  noiseSuppression: next,
+                  echoCancellation: next
+                });
+              }}
+              className={`h-[28px] px-3 rounded-[6px] text-xs font-semibold border shrink-0 transition cursor-pointer flex items-center gap-1.5 ${
+                audioSettings.noiseSuppression
+                  ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/40'
+                  : 'bg-[#0c0c0e] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+              }`}
+            >
+              <span
+                className={`w-1.5 h-1.5 rounded-full ${
+                  audioSettings.noiseSuppression ? 'bg-emerald-400' : 'bg-zinc-500'
+                }`}
+              />
+              {audioSettings.noiseSuppression ? 'Aktif' : 'Kapalı'}
             </button>
           </div>
         </div>

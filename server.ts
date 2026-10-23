@@ -42,11 +42,13 @@ function sanitizeAvatarConfig(raw: any, fallbackColor: string) {
 type UserRole = 'admin' | 'moderator' | 'user';
 type AuthAccessMode = 'open_access' | 'strict_whitelist';
 type QueueControlMode = 'public' | 'staff_only';
+type CinemaLightingMode = 'auto' | 'cinema_dim' | 'concert_mode' | 'maintenance';
 
 interface ServerSettings {
   authMode: AuthAccessMode;
   queueControlMode: QueueControlMode;
   whitelistedIdentifiers: string[];
+  lightingMode?: CinemaLightingMode;
 }
 
 interface UserAccountRecord {
@@ -145,6 +147,9 @@ interface AuditLogItem {
     | 'media_control'
     | 'scheduled_break'
     | 'settings_change'
+    | 'lighting_change'
+    | 'ban'
+    | 'unban'
     | 'password_change';
   targetUsername: string;
   details: string;
@@ -160,7 +165,19 @@ interface RegisteredUserRecord {
   isMutedChat: boolean;
   isMutedVoice: boolean;
   isBanned: boolean;
+  ip?: string;
   lastSeenAt: number;
+}
+
+interface BannedRecord {
+  id: string;
+  uid?: string;
+  ip?: string;
+  username: string;
+  reason: string;
+  bannedBy: string;
+  bannedByUid: string;
+  bannedAt: number;
 }
 
 const KNOWN_DURATIONS: Record<string, number> = {
@@ -190,12 +207,78 @@ async function startServer() {
   const userAccounts = new Map<string, UserAccountRecord>(); // key: lowercase username
   const auditLogs: AuditLogItem[] = [];
 
-  // Global Server Configuration (Auth Mode & Queue Control Mode)
+  // Global Server Configuration (Auth Mode, Queue Control Mode & Cinema Lighting)
   let serverSettings: ServerSettings = {
     authMode: 'open_access',
     queueControlMode: 'public',
-    whitelistedIdentifiers: ['admin', BOOTSTRAPPED_ADMIN_EMAIL]
+    whitelistedIdentifiers: ['admin', BOOTSTRAPPED_ADMIN_EMAIL],
+    lightingMode: 'auto'
   };
+
+  // Persistent storage for admin credentials and bans
+  const DATA_DIR = path.resolve(__dirname, '.data');
+  if (!fs.existsSync(DATA_DIR)) {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    } catch {}
+  }
+  const ADMIN_CREDS_FILE = path.resolve(DATA_DIR, 'admin_credentials.json');
+  const BANS_FILE = path.resolve(DATA_DIR, 'bans.json');
+
+  let currentAdminPassword = 'admin';
+  try {
+    if (fs.existsSync(ADMIN_CREDS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(ADMIN_CREDS_FILE, 'utf-8'));
+      if (parsed?.password) {
+        currentAdminPassword = String(parsed.password);
+      }
+    }
+  } catch {}
+
+  function saveAdminPassword(newPass: string) {
+    currentAdminPassword = newPass;
+    const adminAcc = userAccounts.get('admin');
+    if (adminAcc) adminAcc.password = newPass;
+    try {
+      fs.writeFileSync(
+        ADMIN_CREDS_FILE,
+        JSON.stringify({ username: 'admin', password: newPass, updatedAt: Date.now() }, null, 2)
+      );
+    } catch {}
+  }
+
+  const bannedRecords = new Map<string, BannedRecord>(); // key: id
+  const bannedIPs = new Set<string>();
+  const bannedUIDs = new Set<string>();
+
+  function loadBans() {
+    try {
+      if (fs.existsSync(BANS_FILE)) {
+        const list: BannedRecord[] = JSON.parse(fs.readFileSync(BANS_FILE, 'utf-8'));
+        if (Array.isArray(list)) {
+          list.forEach((item) => {
+            bannedRecords.set(item.id, item);
+            if (item.ip) bannedIPs.add(item.ip.trim());
+            if (item.uid) bannedUIDs.add(item.uid.trim());
+          });
+        }
+      }
+    } catch {}
+  }
+  loadBans();
+
+  function saveBans() {
+    try {
+      const list = Array.from(bannedRecords.values());
+      fs.writeFileSync(BANS_FILE, JSON.stringify(list, null, 2));
+    } catch {}
+  }
+
+  function getClientIp(socket: Socket): string {
+    const forwarded = socket.handshake.headers['x-forwarded-for'];
+    const raw = typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : socket.handshake.address || '';
+    return raw.replace(/^::ffff:/, '').trim() || '127.0.0.1';
+  }
 
   // ===========================================================================
   // SEED DEFAULT ADMIN ACCOUNT ON STARTUP (Username: admin / Password: admin)
@@ -205,7 +288,7 @@ async function startServer() {
     uid: defaultAdminUid,
     username: 'admin',
     email: 'admin@theatretogether.app',
-    password: 'admin',
+    password: currentAdminPassword,
     role: 'admin',
     color: '#ef4444',
     createdAt: Date.now()
@@ -264,6 +347,7 @@ async function startServer() {
     const allRegistered = Array.from(registeredUsers.values()).sort(
       (a, b) => b.lastSeenAt - a.lastSeenAt
     );
+    const allBans = Array.from(bannedRecords.values()).sort((a, b) => b.bannedAt - a.bannedAt);
 
     players.forEach((p, sockId) => {
       if (p.role === 'admin') {
@@ -271,14 +355,16 @@ async function startServer() {
           registeredUsers: allRegistered,
           auditLogs: auditLogs.slice(0, 120),
           activePlayers,
-          serverSettings
+          serverSettings,
+          bannedRecords: allBans
         });
       } else if (p.role === 'moderator') {
         io.to(sockId).emit('admin:sync_data', {
           registeredUsers: allRegistered,
           auditLogs: [],
           activePlayers,
-          serverSettings
+          serverSettings,
+          bannedRecords: allBans
         });
       }
     });
@@ -450,6 +536,9 @@ async function startServer() {
         return;
       }
       account.password = cleanNew;
+      if (account.username === 'admin' || account.uid === defaultAdminUid) {
+        saveAdminPassword(cleanNew);
+      }
     }
 
     if (account) {
@@ -467,6 +556,182 @@ async function startServer() {
       success: true,
       message: 'Password updated successfully!'
     });
+  });
+
+  // Dedicated /admin Login Endpoint
+  app.post('/api/admin/login', (req, res) => {
+    const { username, password } = req.body || {};
+    const cleanUser = String(username || '').trim().toLowerCase();
+    const cleanPass = String(password ?? '');
+
+    if (cleanUser !== 'admin') {
+      res.status(401).json({ error: 'Geçersiz admin kullanıcı adı.' });
+      return;
+    }
+
+    if (cleanPass !== currentAdminPassword) {
+      res.status(401).json({ error: 'Hatalı admin şifresi! (Değiştirilmediyse varsayılan: admin)' });
+      return;
+    }
+
+    res.json({
+      success: true,
+      uid: defaultAdminUid,
+      username: 'admin',
+      role: 'admin',
+      email: 'admin@theatretogether.app',
+      token: `admin_${Date.now()}`
+    });
+  });
+
+  // Dedicated /admin Change Password Endpoint
+  app.post('/api/admin/change-password', (req, res) => {
+    const { currentPassword, newPassword } = req.body || {};
+    const cleanNew = String(newPassword || '').trim();
+
+    if (cleanNew.length < 3) {
+      res.status(400).json({ error: 'Yeni şifre en az 3 karakter olmalıdır.' });
+      return;
+    }
+
+    if (currentPassword !== undefined && String(currentPassword) !== currentAdminPassword) {
+      res.status(401).json({ error: 'Mevcut şifre hatalı!' });
+      return;
+    }
+
+    saveAdminPassword(cleanNew);
+
+    addAuditLog({
+      actorUid: defaultAdminUid,
+      actorUsername: 'admin',
+      actorRole: 'admin',
+      actionType: 'password_change',
+      targetUsername: 'admin',
+      details: 'Admin şifresi başarıyla değiştirildi'
+    });
+
+    res.json({ success: true, message: 'Admin şifresi başarıyla değiştirildi!' });
+  });
+
+  // BanManager REST Endpoints
+  app.get('/api/admin/bans', (_req, res) => {
+    res.json({
+      bans: Array.from(bannedRecords.values()).sort((a, b) => b.bannedAt - a.bannedAt)
+    });
+  });
+
+  app.post('/api/admin/ban', (req, res) => {
+    const { uid, ip, username, reason, actorUsername } = req.body || {};
+    const cleanUid = String(uid || '').trim();
+    const cleanIp = String(ip || '').trim();
+    const cleanName = String(username || cleanUid || cleanIp || 'Banned User').trim().slice(0, 32);
+    const cleanReason = String(reason || 'Admin tarafından yasaklandı').trim().slice(0, 160);
+
+    if (!cleanUid && !cleanIp) {
+      res.status(400).json({ error: 'Yasaklamak için en az bir UID veya IP adresi girilmelidir.' });
+      return;
+    }
+
+    if (cleanUid === defaultAdminUid || cleanName.toLowerCase() === 'admin') {
+      res.status(400).json({ error: 'Admin hesabı yasaklanamaz.' });
+      return;
+    }
+
+    const banId = `ban_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const banRecord: BannedRecord = {
+      id: banId,
+      uid: cleanUid || undefined,
+      ip: cleanIp || undefined,
+      username: cleanName,
+      reason: cleanReason,
+      bannedBy: actorUsername || 'admin',
+      bannedByUid: defaultAdminUid,
+      bannedAt: Date.now()
+    };
+
+    bannedRecords.set(banId, banRecord);
+    if (cleanIp) bannedIPs.add(cleanIp);
+    if (cleanUid) {
+      bannedUIDs.add(cleanUid);
+      const reg = registeredUsers.get(cleanUid);
+      if (reg) reg.isBanned = true;
+    }
+    saveBans();
+
+    // Kick matching connected players
+    players.forEach((p, sockId) => {
+      const pSock = io.sockets.sockets.get(sockId);
+      const pIp = pSock ? getClientIp(pSock) : '';
+      if ((cleanUid && p.uid === cleanUid) || (cleanIp && pIp === cleanIp)) {
+        pSock?.emit('mod:kicked', { reason: cleanReason });
+        players.delete(sockId);
+        io.emit('player:left', { id: sockId });
+        pSock?.disconnect(true);
+      }
+    });
+
+    io.emit('admin:bans_updated', Array.from(bannedRecords.values()));
+    broadcastAdminSync();
+
+    addAuditLog({
+      actorUid: defaultAdminUid,
+      actorUsername: actorUsername || 'admin',
+      actorRole: 'admin',
+      actionType: 'ban',
+      targetUsername: cleanName,
+      details: `Yasaklandı: ${cleanName} (UID: ${cleanUid || 'Yok'}, IP: ${cleanIp || 'Yok'}) - Sebep: ${cleanReason}`
+    });
+
+    res.json({ success: true, ban: banRecord });
+  });
+
+  app.post('/api/admin/unban', (req, res) => {
+    const { banId, uid, ip, actorUsername } = req.body || {};
+    let targetBan: BannedRecord | undefined;
+
+    if (banId && bannedRecords.has(String(banId))) {
+      targetBan = bannedRecords.get(String(banId));
+    } else {
+      for (const b of bannedRecords.values()) {
+        if ((uid && b.uid === String(uid).trim()) || (ip && b.ip === String(ip).trim())) {
+          targetBan = b;
+          break;
+        }
+      }
+    }
+
+    if (targetBan) {
+      bannedRecords.delete(targetBan.id);
+      if (targetBan.ip) bannedIPs.delete(targetBan.ip);
+      if (targetBan.uid) {
+        bannedUIDs.delete(targetBan.uid);
+        const reg = registeredUsers.get(targetBan.uid);
+        if (reg) reg.isBanned = false;
+      }
+    }
+    if (uid) {
+      bannedUIDs.delete(String(uid).trim());
+      const reg = registeredUsers.get(String(uid).trim());
+      if (reg) reg.isBanned = false;
+    }
+    if (ip) {
+      bannedIPs.delete(String(ip).trim());
+    }
+    saveBans();
+
+    io.emit('admin:bans_updated', Array.from(bannedRecords.values()));
+    broadcastAdminSync();
+
+    addAuditLog({
+      actorUid: defaultAdminUid,
+      actorUsername: actorUsername || 'admin',
+      actorRole: 'admin',
+      actionType: 'unban',
+      targetUsername: targetBan?.username || String(uid || ip || 'User'),
+      details: `Yasak kaldırıldı (UID: ${uid || targetBan?.uid || 'Yok'}, IP: ${ip || targetBan?.ip || 'Yok'})`
+    });
+
+    res.json({ success: true, message: 'Yasak başarıyla kaldırıldı.' });
   });
 
   // Default initial video: Sintel / Cyberpunk 1080p Open Cinema
@@ -693,10 +958,19 @@ async function startServer() {
         const color = data.color || '#3b82f6';
         const emailDomain = (data.universityDomain || extractDomain(cleanEmail || username)).slice(0, 64);
 
+        const clientIp = getClientIp(socket);
         const existingRecord = registeredUsers.get(uid);
-        if (existingRecord && existingRecord.isBanned) {
+        const isIpBanned = bannedIPs.has(clientIp);
+        const isUidBanned = bannedUIDs.has(uid) || (existingRecord && existingRecord.isBanned);
+
+        if (isIpBanned || isUidBanned) {
+          const matchingBan = Array.from(bannedRecords.values()).find(
+            (b) => (b.uid && b.uid === uid) || (b.ip && b.ip === clientIp)
+          );
           socket.emit('mod:kicked', {
-            reason: 'Your account has been banned from this cinema server by a moderator.'
+            reason:
+              matchingBan?.reason ||
+              'Your account or IP address has been banned from this cinema server by an administrator.'
           });
           socket.disconnect(true);
           return;
@@ -731,6 +1005,7 @@ async function startServer() {
           isMutedChat,
           isMutedVoice,
           isBanned: false,
+          ip: clientIp,
           lastSeenAt: Date.now()
         };
         registeredUsers.set(uid, userRecord);
@@ -1115,6 +1390,7 @@ async function startServer() {
         authMode?: AuthAccessMode;
         queueControlMode?: QueueControlMode;
         whitelistedIdentifiers?: string[];
+        lightingMode?: CinemaLightingMode;
       }) => {
         const caller = players.get(socket.id);
         if (!caller || !isStaff(caller)) {
@@ -1140,6 +1416,13 @@ async function startServer() {
         if (data.queueControlMode) {
           serverSettings.queueControlMode = data.queueControlMode;
         }
+        if (data.lightingMode) {
+          const validModes: CinemaLightingMode[] = ['auto', 'cinema_dim', 'concert_mode', 'maintenance'];
+          if (validModes.includes(data.lightingMode)) {
+            serverSettings.lightingMode = data.lightingMode;
+            io.emit('server:lighting_updated', { lightingMode: data.lightingMode });
+          }
+        }
 
         io.emit('server:settings_updated', serverSettings);
         broadcastAdminSync();
@@ -1150,10 +1433,56 @@ async function startServer() {
           actorRole: caller.role,
           actionType: 'settings_change',
           targetUsername: 'Server Config',
-          details: `Auth: ${serverSettings.authMode}, Queue: ${serverSettings.queueControlMode}`
+          details: `Auth: ${serverSettings.authMode}, Queue: ${serverSettings.queueControlMode}, Lighting: ${serverSettings.lightingMode || 'auto'}`
         });
       }
     );
+
+    // Tab 1: Staff Lighting Preset Trigger (Mod + Admin)
+    socket.on('admin:set_lighting', (data: { lightingMode: CinemaLightingMode }) => {
+      const caller = players.get(socket.id);
+      if (!caller || !isStaff(caller)) {
+        socket.emit('mod:error', {
+          message: 'Only Cinema Staff (Admin & Moderators) can trigger lighting modes.'
+        });
+        return;
+      }
+
+      const validModes: CinemaLightingMode[] = ['auto', 'cinema_dim', 'concert_mode', 'maintenance'];
+      if (!validModes.includes(data.lightingMode)) return;
+
+      serverSettings.lightingMode = data.lightingMode;
+      io.emit('server:lighting_updated', { lightingMode: data.lightingMode });
+      io.emit('server:settings_updated', serverSettings);
+      broadcastAdminSync();
+
+      const modeLabels: Record<CinemaLightingMode, string> = {
+        auto: 'Auto (Cinema Default)',
+        cinema_dim: 'Cinema Dim',
+        concert_mode: 'Concert Mode',
+        maintenance: 'Maintenance Lights'
+      };
+
+      addAuditLog({
+        actorUid: caller.uid,
+        actorUsername: caller.username,
+        actorRole: caller.role,
+        actionType: 'lighting_change',
+        targetUsername: 'Theatre Lights',
+        details: `Triggered lighting mode: ${modeLabels[data.lightingMode]}`
+      });
+
+      const sysMsg: ChatMessage = {
+        id: `light-${Date.now()}`,
+        senderId: 'system',
+        username: 'Lighting System',
+        color: '#fbbf24',
+        text: `💡 ${caller.username} set cinema lighting to "${modeLabels[data.lightingMode]}".`,
+        timestamp: Date.now()
+      };
+      chatMessages.push(sysMsg);
+      io.emit('chat:new_message', sysMsg);
+    });
 
     // Tab 1: Scheduled Break Planner (Mod + Admin)
     socket.on(
@@ -1357,16 +1686,148 @@ async function startServer() {
           targetSock?.disconnect(true);
         }
 
+        if (data.ban) {
+          const targetSock = targetPlayer ? io.sockets.sockets.get(targetPlayer.id) : undefined;
+          const targetIp = targetSock ? getClientIp(targetSock) : (targetRecord?.ip || '');
+          const banId = `ban_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+          const banRecord: BannedRecord = {
+            id: banId,
+            uid: targetUid || undefined,
+            ip: targetIp || undefined,
+            username: targetName,
+            reason: data.reason || 'Kicked and banned by staff',
+            bannedBy: caller!.username,
+            bannedByUid: caller!.uid,
+            bannedAt: Date.now()
+          };
+          bannedRecords.set(banId, banRecord);
+          if (targetIp) bannedIPs.add(targetIp);
+          if (targetUid) bannedUIDs.add(targetUid);
+          saveBans();
+          io.emit('admin:bans_updated', Array.from(bannedRecords.values()));
+        }
+
         addAuditLog({
           actorUid: caller!.uid,
           actorUsername: caller!.username,
           actorRole: caller!.role,
-          actionType: 'kick_ban',
+          actionType: data.ban ? 'ban' : 'kick_ban',
           targetUsername: targetName,
           details: `${data.ban ? 'Banned' : 'Kicked'} ${targetName} (${data.reason || 'Policy violation'})`
         });
       }
     );
+
+    // Direct Ban Manager socket actions
+    socket.on('admin:ban_user', (data: { uid?: string; ip?: string; username?: string; reason?: string }) => {
+      const caller = players.get(socket.id);
+      if (!isStaff(caller)) return;
+
+      const cleanUid = String(data.uid || '').trim();
+      const cleanIp = String(data.ip || '').trim();
+      const cleanName = String(data.username || cleanUid || cleanIp || 'Banned User').trim().slice(0, 32);
+      const cleanReason = String(data.reason || 'Admin tarafından yasaklandı').trim().slice(0, 160);
+
+      if (!cleanUid && !cleanIp) return;
+      if (cleanUid === defaultAdminUid || cleanName.toLowerCase() === 'admin') return;
+
+      const banId = `ban_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const banRecord: BannedRecord = {
+        id: banId,
+        uid: cleanUid || undefined,
+        ip: cleanIp || undefined,
+        username: cleanName,
+        reason: cleanReason,
+        bannedBy: caller!.username,
+        bannedByUid: caller!.uid,
+        bannedAt: Date.now()
+      };
+
+      bannedRecords.set(banId, banRecord);
+      if (cleanIp) bannedIPs.add(cleanIp);
+      if (cleanUid) {
+        bannedUIDs.add(cleanUid);
+        const reg = registeredUsers.get(cleanUid);
+        if (reg) reg.isBanned = true;
+      }
+      saveBans();
+
+      // Kick matching connected players
+      players.forEach((p, sockId) => {
+        const pSock = io.sockets.sockets.get(sockId);
+        const pIp = pSock ? getClientIp(pSock) : '';
+        if ((cleanUid && p.uid === cleanUid) || (cleanIp && pIp === cleanIp)) {
+          pSock?.emit('mod:kicked', { reason: cleanReason });
+          players.delete(sockId);
+          io.emit('player:left', { id: sockId });
+          pSock?.disconnect(true);
+        }
+      });
+
+      io.emit('admin:bans_updated', Array.from(bannedRecords.values()));
+      broadcastAdminSync();
+
+      addAuditLog({
+        actorUid: caller!.uid,
+        actorUsername: caller!.username,
+        actorRole: caller!.role,
+        actionType: 'ban',
+        targetUsername: cleanName,
+        details: `Yasaklandı: ${cleanName} (UID: ${cleanUid || 'Yok'}, IP: ${cleanIp || 'Yok'}) - Sebep: ${cleanReason}`
+      });
+    });
+
+    socket.on('admin:unban_user', (data: { banId?: string; uid?: string; ip?: string }) => {
+      const caller = players.get(socket.id);
+      if (!isStaff(caller)) return;
+
+      const { banId, uid, ip } = data;
+      let targetBan: BannedRecord | undefined;
+
+      if (banId && bannedRecords.has(String(banId))) {
+        targetBan = bannedRecords.get(String(banId));
+      } else {
+        for (const b of bannedRecords.values()) {
+          if ((uid && b.uid === String(uid).trim()) || (ip && b.ip === String(ip).trim())) {
+            targetBan = b;
+            break;
+          }
+        }
+      }
+
+      const unbannedName = targetBan?.username || uid || ip || 'User';
+
+      if (targetBan) {
+        bannedRecords.delete(targetBan.id);
+        if (targetBan.ip) bannedIPs.delete(targetBan.ip);
+        if (targetBan.uid) {
+          bannedUIDs.delete(targetBan.uid);
+          const reg = registeredUsers.get(targetBan.uid);
+          if (reg) reg.isBanned = false;
+        }
+      }
+      if (uid) {
+        bannedUIDs.delete(String(uid).trim());
+        const reg = registeredUsers.get(String(uid).trim());
+        if (reg) reg.isBanned = false;
+      }
+      if (ip) {
+        bannedIPs.delete(String(ip).trim());
+      }
+      saveBans();
+
+      io.emit('admin:bans_updated', Array.from(bannedRecords.values()));
+      broadcastAdminSync();
+
+      addAuditLog({
+        actorUid: caller!.uid,
+        actorUsername: caller!.username,
+        actorRole: caller!.role,
+        actionType: 'unban',
+        targetUsername: unbannedName,
+        details: `Yasak kaldırıldı: ${unbannedName} (UID: ${uid || targetBan?.uid || 'Yok'}, IP: ${ip || targetBan?.ip || 'Yok'})`
+      });
+    });
 
     // Tab 4: Staff Management - Promote / Demote Moderator (Admin-only)
     socket.on(

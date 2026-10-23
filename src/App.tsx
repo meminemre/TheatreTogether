@@ -25,6 +25,8 @@ import {
   AuditLogItem,
   RegisteredUserRecord,
   ServerSettings,
+  CinemaLightingMode,
+  BannedRecord,
   DEFAULT_AVATAR_CONFIG,
   DEFAULT_AUDIO_SETTINGS
 } from './types/cinema';
@@ -45,6 +47,7 @@ import {
   AdminModDashboard,
   ScheduledBreakCountdownOverlay
 } from './components/ui/AdminModDashboard';
+import { AdminPage } from './components/ui/AdminPage';
 import { ScreenProximityAlert } from './components/ui/ScreenProximityAlert';
 import { updateCustomUsernameInFirestore } from './firebase';
 import { spatialVoice } from './audio/spatialVoiceEngine';
@@ -55,6 +58,8 @@ import {
   playChimeSound,
   playSitSound,
   playPopcornCrunchSound,
+  playVideoPlaySound,
+  playVideoPauseSound,
   setSoundEffectsMuted,
   setMasterAudioVolume,
   theaterAmbience
@@ -127,74 +132,199 @@ function SpatialVoiceUpdater({
 }
 
 /**
- * Dynamic 2.0-Second 'Dim Lights' Controller:
- * Smoothly transitions the environment's ambientLight, hemisphereLight, directionalLight,
- * and scene.environmentIntensity over 2.0 seconds when video playback starts or pauses.
+ * Dynamic Cinema Lighting Controller:
+ * Supports 4 synchronized lighting presets:
+ *  - 'auto': Default cinema mode; smoothly dims lights over 2.0s when movie starts playing, brightens when paused.
+ *  - 'cinema_dim': Predefined warm, movie-optimized dimmed ambiance with rich golden projector glow.
+ *  - 'concert_mode': High-energy dynamic concert mode with vibrant neon light pulsations (cycling magenta, electric cyan, violet, amber).
+ *  - 'maintenance': Bright, pure white cleaning/maintenance lights for full theater visibility.
  */
-function CinemaLightingController({ cinemaState }: { cinemaState: CinemaState }) {
+function CinemaLightingController({
+  cinemaState,
+  lightingMode = 'auto'
+}: {
+  cinemaState: CinemaState;
+  lightingMode?: CinemaLightingMode;
+}) {
   const { scene } = useThree();
   const ambientRef = useRef<THREE.AmbientLight>(null);
   const hemiRef = useRef<THREE.HemisphereLight>(null);
   const dirRef = useRef<THREE.DirectionalLight>(null);
+  const concertTimeRef = useRef(0);
 
   const isVideoPlaying = Boolean(
     cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive
   );
 
+  const getLightingTargets = useCallback(
+    (mode: CinemaLightingMode, playing: boolean) => {
+      switch (mode) {
+        case 'cinema_dim':
+          return {
+            ambientIntensity: 0.26,
+            dirIntensity: 0.20,
+            hemiIntensity: 0.18,
+            envIntensity: 0.16,
+            ambientColor: new THREE.Color('#fdba74'),
+            dirColor: new THREE.Color('#f59e0b'),
+            hemiSkyColor: new THREE.Color('#fb923c'),
+            hemiGroundColor: new THREE.Color('#0f172a')
+          };
+        case 'maintenance':
+          return {
+            ambientIntensity: 1.65,
+            dirIntensity: 1.40,
+            hemiIntensity: 1.05,
+            envIntensity: 0.95,
+            ambientColor: new THREE.Color('#ffffff'),
+            dirColor: new THREE.Color('#ffffff'),
+            hemiSkyColor: new THREE.Color('#f8fafc'),
+            hemiGroundColor: new THREE.Color('#64748b')
+          };
+        case 'concert_mode':
+          return {
+            ambientIntensity: 0.75,
+            dirIntensity: 0.90,
+            hemiIntensity: 0.55,
+            envIntensity: 0.45,
+            ambientColor: new THREE.Color('#d946ef'),
+            dirColor: new THREE.Color('#06b6d4'),
+            hemiSkyColor: new THREE.Color('#8b5cf6'),
+            hemiGroundColor: new THREE.Color('#1e1b4b')
+          };
+        case 'auto':
+        default:
+          return playing
+            ? {
+                ambientIntensity: 0.32,
+                dirIntensity: 0.22,
+                hemiIntensity: 0.22,
+                envIntensity: 0.20,
+                ambientColor: new THREE.Color('#fffaed'),
+                dirColor: new THREE.Color('#fde68a'),
+                hemiSkyColor: new THREE.Color('#fffaed'),
+                hemiGroundColor: new THREE.Color('#1e1b4b')
+              }
+            : {
+                ambientIntensity: 1.25,
+                dirIntensity: 0.90,
+                hemiIntensity: 0.65,
+                envIntensity: 0.55,
+                ambientColor: new THREE.Color('#fffaed'),
+                dirColor: new THREE.Color('#fed7aa'),
+                hemiSkyColor: new THREE.Color('#fffaed'),
+                hemiGroundColor: new THREE.Color('#1e1b4b')
+              };
+      }
+    },
+    []
+  );
+
   const transitionRef = useRef({
     startAmbient: 1.25,
-    targetAmbient: isVideoPlaying ? 0.35 : 1.25,
+    targetAmbient: 1.25,
     currentAmbient: 1.25,
     startDir: 0.9,
-    targetDir: isVideoPlaying ? 0.25 : 0.9,
+    targetDir: 0.9,
     currentDir: 0.9,
     startHemi: 0.65,
-    targetHemi: isVideoPlaying ? 0.24 : 0.65,
+    targetHemi: 0.65,
     currentHemi: 0.65,
     startEnv: 0.55,
-    targetEnv: isVideoPlaying ? 0.22 : 0.55,
+    targetEnv: 0.55,
     currentEnv: 0.55,
-    elapsed: 0,
+    targetAmbientColor: new THREE.Color('#fffaed'),
+    targetDirColor: new THREE.Color('#fed7aa'),
+    targetHemiSkyColor: new THREE.Color('#fffaed'),
+    targetHemiGroundColor: new THREE.Color('#1e1b4b'),
+    elapsed: 2.0,
     duration: 2.0,
-    lastVideoKey: `${cinemaState.videoId}:${cinemaState.startedAt}:${isVideoPlaying}`
+    lastKey: ''
   });
 
   useEffect(() => {
     const tr = transitionRef.current;
-    const videoKey = `${cinemaState.videoId}:${cinemaState.startedAt}:${isVideoPlaying}`;
-    if (tr.lastVideoKey === videoKey) return;
+    const currentKey = `${lightingMode}:${cinemaState.videoId}:${cinemaState.startedAt}:${isVideoPlaying}`;
+    if (tr.lastKey === currentKey) return;
+    tr.lastKey = currentKey;
 
-    const prevVideoIdAndStart = tr.lastVideoKey.split(':').slice(0, 2).join(':');
-    const nextVideoIdAndStart = `${cinemaState.videoId}:${cinemaState.startedAt}`;
-    tr.lastVideoKey = videoKey;
-
-    if (isVideoPlaying && prevVideoIdAndStart !== nextVideoIdAndStart && tr.currentAmbient < 0.6) {
-      tr.currentAmbient = 1.15;
-      tr.currentDir = 0.8;
-      tr.currentHemi = 0.6;
-      tr.currentEnv = 0.5;
-    }
+    const targets = getLightingTargets(lightingMode, isVideoPlaying);
 
     tr.startAmbient = tr.currentAmbient;
-    tr.targetAmbient = isVideoPlaying ? 0.35 : 1.25;
+    tr.targetAmbient = targets.ambientIntensity;
 
     tr.startDir = tr.currentDir;
-    tr.targetDir = isVideoPlaying ? 0.25 : 0.9;
+    tr.targetDir = targets.dirIntensity;
 
     tr.startHemi = tr.currentHemi;
-    tr.targetHemi = isVideoPlaying ? 0.24 : 0.65;
+    tr.targetHemi = targets.hemiIntensity;
 
     tr.startEnv = tr.currentEnv;
-    tr.targetEnv = isVideoPlaying ? 0.22 : 0.55;
+    tr.targetEnv = targets.envIntensity;
+
+    tr.targetAmbientColor = targets.ambientColor;
+    tr.targetDirColor = targets.dirColor;
+    tr.targetHemiSkyColor = targets.hemiSkyColor;
+    tr.targetHemiGroundColor = targets.hemiGroundColor;
 
     tr.elapsed = 0;
-    tr.duration = 2.0;
-  }, [cinemaState.videoId, cinemaState.startedAt, isVideoPlaying]);
+    tr.duration = lightingMode === 'maintenance' ? 1.5 : 2.0;
+  }, [lightingMode, cinemaState.videoId, cinemaState.startedAt, isVideoPlaying, getLightingTargets]);
 
   useFrame((_, delta) => {
     const tr = transitionRef.current;
+    const dt = Math.min(delta, 0.1);
+
+    // Dynamic Concert Mode: pulsating neon spectrum with rhythmic light pulse
+    if (lightingMode === 'concert_mode') {
+      concertTimeRef.current += dt;
+      const t = concertTimeRef.current;
+
+      const hue1 = (t * 0.15) % 1;
+      const hue2 = (hue1 + 0.38) % 1;
+      const hue3 = (hue1 + 0.68) % 1;
+
+      const pulse = 0.5 + 0.35 * Math.sin(t * 4.2) + 0.15 * Math.sin(t * 8.4);
+      const intensityScale = THREE.MathUtils.clamp(0.7 + pulse * 0.55, 0.45, 1.35);
+
+      if (ambientRef.current) {
+        ambientRef.current.color.setHSL(hue1, 0.95, 0.50);
+        ambientRef.current.intensity = THREE.MathUtils.lerp(
+          ambientRef.current.intensity,
+          0.70 * intensityScale,
+          dt * 6
+        );
+      }
+      if (dirRef.current) {
+        dirRef.current.color.setHSL(hue2, 1.0, 0.60);
+        dirRef.current.intensity = THREE.MathUtils.lerp(
+          dirRef.current.intensity,
+          0.85 * intensityScale,
+          dt * 6
+        );
+      }
+      if (hemiRef.current) {
+        hemiRef.current.color.setHSL(hue3, 0.9, 0.55);
+        hemiRef.current.groundColor.setHSL((hue1 + 0.5) % 1, 0.85, 0.15);
+        hemiRef.current.intensity = THREE.MathUtils.lerp(
+          hemiRef.current.intensity,
+          0.50 * intensityScale,
+          dt * 6
+        );
+      }
+      if ('environmentIntensity' in scene) {
+        scene.environmentIntensity = THREE.MathUtils.lerp(
+          scene.environmentIntensity || 0.4,
+          0.40 * intensityScale,
+          dt * 6
+        );
+      }
+      return;
+    }
+
+    // Static & Auto Modes: smooth ease-in-out transition of intensities
     if (tr.elapsed < tr.duration) {
-      tr.elapsed = Math.min(tr.duration, tr.elapsed + Math.min(delta, 0.1));
+      tr.elapsed = Math.min(tr.duration, tr.elapsed + dt);
       const linearT = tr.elapsed / tr.duration;
       const t = linearT * linearT * (3 - 2 * linearT);
 
@@ -216,6 +346,19 @@ function CinemaLightingController({ cinemaState }: { cinemaState: CinemaState })
         scene.environmentIntensity = tr.currentEnv;
       }
     }
+
+    // Smoothly lerp light colors towards target colors
+    const colorRate = dt * 3.5;
+    if (ambientRef.current) {
+      ambientRef.current.color.lerp(tr.targetAmbientColor, colorRate);
+    }
+    if (dirRef.current) {
+      dirRef.current.color.lerp(tr.targetDirColor, colorRate);
+    }
+    if (hemiRef.current) {
+      hemiRef.current.color.lerp(tr.targetHemiSkyColor, colorRate);
+      hemiRef.current.groundColor.lerp(tr.targetHemiGroundColor, colorRate);
+    }
   });
 
   return (
@@ -226,7 +369,7 @@ function CinemaLightingController({ cinemaState }: { cinemaState: CinemaState })
         ref={dirRef}
         position={[8, 12, 14]}
         intensity={0.9}
-        color={isVideoPlaying ? '#fde68a' : '#fed7aa'}
+        color="#fed7aa"
       />
     </>
   );
@@ -266,9 +409,36 @@ export default function App() {
   const [serverSettings, setServerSettings] = useState<ServerSettings>({
     authMode: 'open_access',
     queueControlMode: 'public',
-    whitelistedIdentifiers: ['admin']
+    whitelistedIdentifiers: ['admin'],
+    lightingMode: 'auto'
   });
+  const [lightingMode, setLightingMode] = useState<CinemaLightingMode>('auto');
   const [permissionBanner, setPermissionBanner] = useState<string | null>(null);
+  const [bannedRecords, setBannedRecords] = useState<BannedRecord[]>([]);
+
+  // /admin Route State (supports /admin pathname and #admin hash)
+  const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    return (
+      window.location.pathname.startsWith('/admin') ||
+      window.location.hash === '#admin'
+    );
+  });
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setIsAdminRoute(
+        window.location.pathname.startsWith('/admin') ||
+        window.location.hash === '#admin'
+      );
+    };
+    window.addEventListener('popstate', handlePopState);
+    window.addEventListener('hashchange', handlePopState);
+    return () => {
+      window.removeEventListener('popstate', handlePopState);
+      window.removeEventListener('hashchange', handlePopState);
+    };
+  }, []);
 
   // Mobile / Touch controls state
   const [isTouchDevice, setIsTouchDevice] = useState(false);
@@ -290,6 +460,7 @@ export default function App() {
   const [nearPopcorn, setNearPopcorn] = useState<boolean>(false);
   const [selfPopcornMunchUntil, setSelfPopcornMunchUntil] = useState<number | null>(null);
   const [resyncTrigger, setResyncTrigger] = useState<number>(0);
+  const lastPlaybackStateRef = useRef<boolean | null>(null);
   const [isServerSynced, setIsServerSynced] = useState<boolean>(false);
   const [isFarFromScreen, setIsFarFromScreen] = useState<boolean>(false);
 
@@ -404,7 +575,11 @@ export default function App() {
     if (spatialVoice.permissionState !== 'granted' || !spatialVoice.hasActiveMicrophone()) {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true }
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true
+          }
         });
         stream.getTracks().forEach((t) => t.stop());
         await spatialVoice.getAudioContext().resume();
@@ -550,7 +725,7 @@ export default function App() {
       socketRef.current.emit('video:request_sync');
     }
     setResyncTrigger((prev) => prev + 1);
-    playChimeSound();
+    playVideoPlaySound();
   }, []);
 
   const getNearestAvailableSeat = useCallback(
@@ -1022,10 +1197,18 @@ export default function App() {
             ...data.cinemaState,
             clientReceivedAt: Date.now()
           });
+          lastPlaybackStateRef.current = Boolean(
+            data.cinemaState.playing && !data.cinemaState.isPaused && !data.cinemaState.scheduledBreak?.isActive
+          );
           setIsServerSynced(true);
           setQueue(data.queue || []);
           setMessages(data.chatMessages || []);
-          if (data.serverSettings) setServerSettings(data.serverSettings);
+          if (data.serverSettings) {
+            setServerSettings(data.serverSettings);
+            if (data.serverSettings.lightingMode) {
+              setLightingMode(data.serverSettings.lightingMode);
+            }
+          }
           if (data.auditLogs) setAuditLogs(data.auditLogs);
           if (data.registeredUsers) setRegisteredUsers(data.registeredUsers);
           setResyncTrigger((prev) => prev + 1);
@@ -1053,15 +1236,37 @@ export default function App() {
           auditLogs: AuditLogItem[];
           registeredUsers: RegisteredUserRecord[];
           serverSettings?: ServerSettings;
+          bannedRecords?: BannedRecord[];
         }) => {
           if (data.auditLogs) setAuditLogs(data.auditLogs);
           if (data.registeredUsers) setRegisteredUsers(data.registeredUsers);
-          if (data.serverSettings) setServerSettings(data.serverSettings);
+          if (data.bannedRecords) setBannedRecords(data.bannedRecords);
+          if (data.serverSettings) {
+            setServerSettings(data.serverSettings);
+            if (data.serverSettings.lightingMode) {
+              setLightingMode(data.serverSettings.lightingMode);
+            }
+          }
         }
       );
 
+      socket.on('admin:bans_updated', (records: BannedRecord[]) => {
+        if (Array.isArray(records)) {
+          setBannedRecords(records);
+        }
+      });
+
       socket.on('server:settings_updated', (updatedSettings: ServerSettings) => {
         setServerSettings(updatedSettings);
+        if (updatedSettings.lightingMode) {
+          setLightingMode(updatedSettings.lightingMode);
+        }
+      });
+
+      socket.on('server:lighting_updated', (data: { lightingMode: CinemaLightingMode }) => {
+        if (data?.lightingMode) {
+          setLightingMode(data.lightingMode);
+        }
       });
 
       socket.on('permission:denied', (data: { message?: string }) => {
@@ -1327,11 +1532,25 @@ export default function App() {
       });
 
       socket.on('video:updated', (data: { cinemaState: CinemaState }) => {
+        const nextIsPlaying = Boolean(
+          data.cinemaState.playing && !data.cinemaState.isPaused && !data.cinemaState.scheduledBreak?.isActive
+        );
+        const prevIsPlaying = lastPlaybackStateRef.current;
+        lastPlaybackStateRef.current = nextIsPlaying;
+
         setCinemaState({
           ...data.cinemaState,
           clientReceivedAt: Date.now()
         });
-        playChimeSound();
+
+        // Only play soft, gentle audio cues if playback state actually transitioned
+        if (prevIsPlaying !== null && prevIsPlaying !== nextIsPlaying) {
+          if (nextIsPlaying) {
+            playVideoPlaySound();
+          } else {
+            playVideoPauseSound();
+          }
+        }
       });
 
       socket.on('video:sync', (data: { cinemaState: CinemaState }) => {
@@ -1588,6 +1807,34 @@ export default function App() {
     []
   );
 
+  const handleBanUser = useCallback(
+    async (payload: { uid?: string; ip?: string; username?: string; reason?: string }) => {
+      socketRef.current?.emit('admin:ban_user', payload);
+      try {
+        await fetch('/api/admin/ban', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch {}
+    },
+    []
+  );
+
+  const handleUnbanUser = useCallback(
+    async (payload: { banId?: string; uid?: string; ip?: string }) => {
+      socketRef.current?.emit('admin:unban_user', payload);
+      try {
+        await fetch('/api/admin/unban', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+      } catch {}
+    },
+    []
+  );
+
   const handleSetUserRole = useCallback(
     (payload: { targetUid: string; newRole: 'moderator' | 'user' }) => {
       socketRef.current?.emit('admin:set_role', payload);
@@ -1602,6 +1849,13 @@ export default function App() {
     []
   );
 
+  const handleSetLighting = useCallback((mode: CinemaLightingMode) => {
+    setLightingMode(mode);
+    if (socketRef.current && socketRef.current.connected) {
+      socketRef.current.emit('admin:set_lighting', { lightingMode: mode });
+    }
+  }, []);
+
   const handleRequestAdminSync = useCallback(() => {
     socketRef.current?.emit('admin:request_sync');
   }, []);
@@ -1613,6 +1867,29 @@ export default function App() {
       occupiedSeats.current[p.seatId] = p.username;
     }
   });
+
+  if (isAdminRoute) {
+    return (
+      <AdminPage
+        onEnterCinema={() => {
+          setIsAdminRoute(false);
+          if (window.location.pathname.startsWith('/admin')) {
+            window.history.pushState(null, '', '/');
+          } else if (window.location.hash === '#admin') {
+            window.location.hash = '';
+          }
+        }}
+        cinemaState={cinemaState}
+        serverSettings={serverSettings}
+        lightingMode={lightingMode}
+        onSetLighting={handleSetLighting}
+        onUpdateServerSettings={handleUpdateServerSettings}
+        onPlayVideo={handlePlayVideo}
+        onTogglePlayback={handleTogglePlayback}
+        onSkipVideo={handleSkipVideo}
+      />
+    );
+  }
 
   return (
     <div
@@ -1699,7 +1976,7 @@ export default function App() {
               className="relative z-10 w-full h-full block touch-none"
               style={{ touchAction: 'none' }}
             >
-              <CinemaLightingController cinemaState={cinemaState} />
+              <CinemaLightingController cinemaState={cinemaState} lightingMode={lightingMode} />
 
               <CinemaMap
                 onSeatSelect={(seat) => handleSitToggle(seat, true)}
@@ -2113,6 +2390,8 @@ export default function App() {
               auditLogs={auditLogs}
               registeredUsers={registeredUsers}
               serverSettings={serverSettings}
+              lightingMode={lightingMode}
+              onSetLighting={handleSetLighting}
               onPlayVideo={handlePlayVideo}
               onTogglePlayback={handleTogglePlayback}
               onSkipVideo={handleSkipVideo}
@@ -2123,6 +2402,9 @@ export default function App() {
               onSetUserRole={handleSetUserRole}
               onUpdateServerSettings={handleUpdateServerSettings}
               onRequestSync={handleRequestAdminSync}
+              bannedRecords={bannedRecords}
+              onBanUser={handleBanUser}
+              onUnbanUser={handleUnbanUser}
             />
           )}
         </>

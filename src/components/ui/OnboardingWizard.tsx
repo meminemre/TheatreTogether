@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
-import { ChevronDown, AlertCircle } from 'lucide-react';
+import { ChevronDown, AlertCircle, Sparkles } from 'lucide-react';
 import {
   AvatarConfig,
   AvatarArchetype,
@@ -136,7 +136,11 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
   const handleEnableMicrophone = async () => {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true }
+        audio: {
+          echoCancellation: audioSettings.echoCancellation,
+          noiseSuppression: audioSettings.noiseSuppression,
+          autoGainControl: audioSettings.autoGainControl
+        }
       });
       stream.getTracks().forEach((t) => t.stop());
       await spatialVoice.getAudioContext().resume();
@@ -147,9 +151,9 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
           thresholdDb: audioSettings.thresholdDb,
           inputMode: audioSettings.inputMode,
           inputGain: audioSettings.inputGain,
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true
+          echoCancellation: audioSettings.echoCancellation,
+          noiseSuppression: audioSettings.noiseSuppression,
+          autoGainControl: audioSettings.autoGainControl
         }
       );
 
@@ -197,11 +201,26 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
     };
   }, []);
 
+  const handleToggleNoiseSuppression = () => {
+    const next = !audioSettings.noiseSuppression;
+    setAudioSettings((prev) => ({
+      ...prev,
+      noiseSuppression: next,
+      echoCancellation: next
+    }));
+    spatialVoice.setHardwareProcessing({
+      noiseSuppression: next,
+      echoCancellation: next,
+      autoGainControl: true
+    });
+  };
+
   const handleDeviceChange = async (deviceId: string) => {
     setAudioSettings((prev) => ({ ...prev, selectedDeviceId: deviceId }));
     const ok = await spatialVoice.startMicrophone(deviceId, {
-      echoCancellation: true,
-      noiseSuppression: true
+      echoCancellation: audioSettings.echoCancellation,
+      noiseSuppression: audioSettings.noiseSuppression,
+      autoGainControl: audioSettings.autoGainControl
     });
     if (ok) {
       await spatialVoice.getAudioContext().resume();
@@ -592,6 +611,33 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
                   style={{ width: `${meterPercent}%` }}
                 />
               </div>
+
+              {/* Minimalist Native Browser Noise Suppression & Echo Cancellation Toggle */}
+              <div className="pt-2 flex items-center justify-between text-xs">
+                <div className="flex items-center gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-emerald-400" />
+                  <span className="text-xs text-[#f4f4f6] font-medium">
+                    Native Noise Suppression
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleToggleNoiseSuppression}
+                  className={`h-[24px] px-2.5 rounded-[6px] text-[11px] font-semibold border transition cursor-pointer flex items-center gap-1.5 ${
+                    audioSettings.noiseSuppression
+                      ? 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30'
+                      : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                  }`}
+                  title="Toggle built-in browser noise suppression and acoustic echo cancellation"
+                >
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full ${
+                      audioSettings.noiseSuppression ? 'bg-emerald-400' : 'bg-zinc-500'
+                    }`}
+                  />
+                  <span>{audioSettings.noiseSuppression ? 'Enabled' : 'Disabled'}</span>
+                </button>
+              </div>
             </div>
 
             {authError && (
@@ -622,6 +668,20 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
             >
               Join Cinema
             </button>
+
+            <div className="pt-1 text-center">
+              <a
+                href="/admin"
+                onClick={(e) => {
+                  e.preventDefault();
+                  window.history.pushState(null, '', '/admin');
+                  window.dispatchEvent(new PopStateEvent('popstate'));
+                }}
+                className="text-[11px] text-[#8e8e93] hover:text-[#f4f4f6] transition inline-flex items-center gap-1 cursor-pointer"
+              >
+                <span>Yönetici Paneli (Admin Portal)</span>
+              </a>
+            </div>
           </div>
         </form>
       </div>

@@ -50,10 +50,13 @@ export type EmoteName =
   | 'laugh'
   | 'zen';
 
+export type CinemaLightingMode = 'auto' | 'cinema_dim' | 'concert_mode' | 'maintenance';
+
 export interface ServerSettings {
   authMode: AuthAccessMode;
   queueControlMode: QueueControlMode;
   whitelistedIdentifiers: string[];
+  lightingMode?: CinemaLightingMode;
 }
 
 export interface AvatarConfig {
@@ -226,6 +229,9 @@ export interface AuditLogItem {
     | 'media_control'
     | 'scheduled_break'
     | 'settings_change'
+    | 'lighting_change'
+    | 'ban'
+    | 'unban'
     | 'password_change';
   targetUsername: string;
   details: string;
@@ -241,5 +247,17 @@ export interface RegisteredUserRecord {
   isMutedChat: boolean;
   isMutedVoice: boolean;
   isBanned: boolean;
+  ip?: string;
   lastSeenAt: number;
+}
+
+export interface BannedRecord {
+  id: string;
+  uid?: string;
+  ip?: string;
+  username: string;
+  reason: string;
+  bannedBy: string;
+  bannedByUid: string;
+  bannedAt: number;
 }
