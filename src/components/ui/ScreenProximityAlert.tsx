@@ -1,93 +1,77 @@
-import React, { useState, useEffect } from 'react';
-import { VolumeX, Volume1, Film, X, ArrowDown } from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { Volume1 } from 'lucide-react';
 
 interface ScreenProximityAlertProps {
   isFarFromScreen: boolean;
   isVideoPlaying: boolean;
   isWatchOnlyMode: boolean;
-  onEnterFocusMode: () => void;
+  onEnterFocusMode?: () => void;
 }
 
+/**
+ * Sleek, non-intrusive auto-dismissing toast pill:
+ * - Triggers ONLY once when the player crosses the threshold from the Auditorium (Z < 0) into the Lobby (Z > 0).
+ * - Automatically fades out and hides after 3 seconds (3000ms) so it never stays stuck on screen.
+ * - Immediately clears the timer and hides if the player walks back into the auditorium.
+ */
 export const ScreenProximityAlert: React.FC<ScreenProximityAlertProps> = ({
   isFarFromScreen,
   isVideoPlaying,
-  isWatchOnlyMode,
-  onEnterFocusMode
+  isWatchOnlyMode
 }) => {
-  const [isDismissed, setIsDismissed] = useState(false);
-  const [dismissUntil, setDismissUntil] = useState<number>(0);
+  const [rendered, setRendered] = useState(false);
+  const [visible, setVisible] = useState(false);
+  const wasFarRef = useRef<boolean>(isFarFromScreen);
 
-  // When user approaches screen again, automatically reset dismissal
   useEffect(() => {
-    if (!isFarFromScreen) {
-      setIsDismissed(false);
-      setDismissUntil(0);
+    const crossedIntoLobby = !wasFarRef.current && isFarFromScreen;
+    wasFarRef.current = isFarFromScreen;
+
+    // Immediately hide and clean up if player returns to auditorium or enters watch-only mode or video stops
+    if (!isFarFromScreen || !isVideoPlaying || isWatchOnlyMode) {
+      setVisible(false);
+      const unmountTimer = setTimeout(() => setRendered(false), 300);
+      return () => clearTimeout(unmountTimer);
     }
-  }, [isFarFromScreen]);
 
-  // Check dismissal expiration
-  const shouldShow =
-    isFarFromScreen &&
-    isVideoPlaying &&
-    !isWatchOnlyMode &&
-    (!isDismissed || Date.now() > dismissUntil);
+    // Trigger ONLY once when crossing from Auditorium into Lobby while video is playing
+    if (crossedIntoLobby && isVideoPlaying && !isWatchOnlyMode) {
+      setRendered(true);
+      const showFrame = requestAnimationFrame(() => setVisible(true));
 
-  if (!shouldShow) return null;
+      const fadeOutTimer = setTimeout(() => {
+        setVisible(false);
+      }, 2700);
 
-  const handleDismiss = () => {
-    setIsDismissed(true);
-    setDismissUntil(Date.now() + 25000); // Mute prompt for 25 seconds
-  };
+      const hideTimer = setTimeout(() => {
+        setRendered(false);
+      }, 3000);
+
+      return () => {
+        cancelAnimationFrame(showFrame);
+        clearTimeout(fadeOutTimer);
+        clearTimeout(hideTimer);
+      };
+    }
+  }, [isFarFromScreen, isVideoPlaying, isWatchOnlyMode]);
+
+  if (!rendered) return null;
 
   return (
-    <aside
+    <div
       role="status"
       aria-live="polite"
-      className="fixed top-20 left-1/2 -translate-x-1/2 z-40 max-w-lg w-[92%] sm:w-auto flex items-center gap-3 px-4 py-2.5 rounded-[12px] bg-[#141417]/95 border border-amber-500/40 text-[#f4f4f6] backdrop-blur-md shadow-2xl transition-all duration-300 animate-in fade-in slide-in-from-top-4 select-none"
+      className={`fixed top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none transition-opacity duration-300 ease-out ${
+        visible ? 'opacity-100' : 'opacity-0'
+      }`}
     >
-      {/* Pulsing Audio Warning Icon */}
-      <div className="relative flex items-center justify-center w-8 h-8 rounded-full bg-amber-500/15 text-amber-400 shrink-0 border border-amber-500/30">
-        <Volume1 className="w-4 h-4 animate-pulse" />
-        <span className="absolute -top-0.5 -right-0.5 w-2 h-2 rounded-full bg-amber-500 animate-ping" />
+      <div className="flex items-center gap-2 px-3 py-1.5 rounded-full bg-[#121318]/90 border border-white/[0.08] text-[#f4f4f6] shadow-lg backdrop-blur-sm">
+        <Volume1 className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+        <span className="text-[11px] font-medium text-[#e4e4e7] whitespace-nowrap">
+          Lobby acoustic zone · Theater audio muffled
+        </span>
       </div>
-
-      {/* Alert Message */}
-      <div className="flex-1 min-w-0 pr-1">
-        <div className="flex items-center gap-2">
-          <span className="text-xs font-semibold tracking-tight text-[#f4f4f6]">
-            Ekrandan Uzaktasınız (Ses Azaldı)
-          </span>
-          <span className="hidden sm:inline-block px-1.5 py-0.2 rounded bg-amber-500/20 text-amber-300 font-mono text-[9px] uppercase tracking-wide">
-            Ses Düşüşü
-          </span>
-        </div>
-        <p className="text-[11px] text-[#a1a1aa] leading-tight line-clamp-1 mt-0.5">
-          Film sesini net duymak için sinema salonuna yaklaşın veya [Z] ile koltuğa oturun.
-        </p>
-      </div>
-
-      {/* Action Buttons */}
-      <div className="flex items-center gap-1.5 shrink-0">
-        <button
-          type="button"
-          onClick={onEnterFocusMode}
-          className="h-[30px] px-3 rounded-[6px] bg-[#e50914] hover:bg-[#e50914]/90 text-white font-medium text-xs flex items-center gap-1.5 transition cursor-pointer shadow-sm active:scale-95"
-          title="Salonda bir koltuğa oturup odaklan [Z]"
-        >
-          <Film className="w-3.5 h-3.5" />
-          <span>Salona Geç</span>
-          <span className="hidden sm:inline text-[10px] opacity-80 font-mono">[Z]</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={handleDismiss}
-          className="h-[30px] w-[30px] rounded-[6px] text-[#8e8e93] hover:text-[#f4f4f6] hover:bg-white/[0.08] flex items-center justify-center transition cursor-pointer"
-          title="Kapat"
-        >
-          <X className="w-3.5 h-3.5" />
-        </button>
-      </div>
-    </aside>
+    </div>
   );
 };
+

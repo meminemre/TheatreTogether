@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import * as ReactDOM from 'react-dom/client';
 import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
@@ -61,7 +61,7 @@ function objectZIndex(
   return undefined;
 }
 
-const epsilon = (value: number) => (Math.abs(value) < 1e-10 ? 0 : Math.round(value * 1e5) / 1e5);
+const epsilon = (value: number) => (Math.abs(value) < 1e-10 ? 0 : value);
 
 function getCSSMatrix(
   matrix: THREE.Matrix4,
@@ -112,7 +112,8 @@ export interface SafeHtmlProps {
   transform?: boolean;
   fullScreenMode?: boolean;
   hidden?: boolean;
-  portal?: React.MutableRefObject<HTMLElement | null>;
+  maxDistance?: number;
+  portal?: React.RefObject<HTMLElement | null>;
   distanceFactor?: number;
   zIndexRange?: [number, number];
   style?: React.CSSProperties;
@@ -129,6 +130,7 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
   transform = false,
   fullScreenMode = false,
   hidden = false,
+  maxDistance,
   portal,
   distanceFactor,
   zIndexRange = [16777271, 0],
@@ -136,12 +138,31 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
   className,
   pointerEvents = 'none'
 }) => {
-  const { gl, camera, scene, size, events } = useThree();
-  const [el] = useState(() => document.createElement('div'));
+  const { gl, camera, scene, size } = useThree();
+
+  // Create imperative wrapper nodes once so React reconciliation NEVER resets CSS3D matrix transforms
+  const [domNodes] = useState(() => {
+    const el = document.createElement('div');
+    const outer = document.createElement('div');
+    const inner = document.createElement('div');
+    const content = document.createElement('div');
+
+    el.style.cssText =
+      'position:absolute;top:0;left:0;pointer-events:none;will-change:transform,perspective;backface-visibility:hidden;';
+    outer.style.cssText =
+      'position:absolute;top:0;left:0;transform-style:preserve-3d;pointer-events:none;will-change:transform;backface-visibility:hidden;';
+    inner.style.cssText =
+      'position:absolute;top:0;left:0;transform-style:preserve-3d;pointer-events:none;will-change:transform;backface-visibility:hidden;';
+
+    outer.appendChild(inner);
+    inner.appendChild(content);
+    el.appendChild(outer);
+
+    return { el, outer, inner, content };
+  });
+
   const rootRef = useRef<ReactDOM.Root | null>(null);
   const groupRef = useRef<THREE.Group>(null);
-  const transformOuterRef = useRef<HTMLDivElement>(null);
-  const transformInnerRef = useRef<HTMLDivElement>(null);
   const fullScreenModeRef = useRef(fullScreenMode);
   fullScreenModeRef.current = fullScreenMode;
   const hiddenRef = useRef(hidden);
@@ -157,21 +178,15 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
   const lastHeightRef = useRef<string>('');
   const lastFullScreenAppliedRef = useRef<boolean>(false);
 
-  const target =
-    portal?.current ||
-    (events.connected as HTMLElement | undefined) ||
-    (gl.domElement.parentNode as HTMLElement | null);
-
   // Create React root once in passive useEffect and defer unmount to macrotask
-  // so ReactDOMRoot.unmount() is NEVER called synchronously while React is rendering!
   useEffect(() => {
-    const currentRoot = ReactDOM.createRoot(el);
+    const currentRoot = ReactDOM.createRoot(domNodes.content);
     rootRef.current = currentRoot;
 
     return () => {
       rootRef.current = null;
-      if (el.parentNode) {
-        el.parentNode.removeChild(el);
+      if (domNodes.el.parentNode) {
+        domNodes.el.parentNode.removeChild(domNodes.el);
       }
       setTimeout(() => {
         try {
@@ -179,117 +194,59 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         } catch {}
       }, 0);
     };
-  }, [el]);
+  }, [domNodes]);
 
-  // Attach container element to target DOM parent
+  // Attach container element to target DOM parent (NEVER inside <canvas>, which hides children in HTML5)
   useEffect(() => {
+    const target =
+      portal?.current ||
+      document.getElementById('cinema-css3d-portal') ||
+      (gl.domElement.parentElement as HTMLElement | null);
+
     if (!target) return;
     scene.updateMatrixWorld();
-    if (transform) {
-      el.style.cssText =
-        'position:absolute;top:0;left:0;pointer-events:none;overflow:hidden;';
-    } else {
-      const vec = groupRef.current
-        ? defaultCalculatePosition(groupRef.current, camera, size)
-        : [0, 0];
-      el.style.cssText = `position:absolute;top:0;left:0;transform:translate3d(${vec[0]}px,${vec[1]}px,0);transform-origin:0 0;pointer-events:none;`;
-    }
-    target.appendChild(el);
+    target.appendChild(domNodes.el);
 
     return () => {
-      if (el.parentNode === target) {
-        target.removeChild(el);
+      if (domNodes.el.parentNode === target) {
+        target.removeChild(domNodes.el);
       }
     };
-  }, [target, transform, el]);
+  }, [portal, gl.domElement, scene, domNodes.el]);
 
-  const outerStyles = useMemo<React.CSSProperties>(() => {
-    if (transform) {
-      if (fullScreenMode) {
-        return {
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          width: '100vw',
-          height: '100vh',
-          transformStyle: 'flat',
-          transform: 'none',
-          pointerEvents: 'none'
-        };
-      }
-      return {
-        position: 'absolute',
-        top: 0,
-        left: 0,
-        width: size.width,
-        height: size.height,
-        transformStyle: 'preserve-3d',
-        pointerEvents: 'none'
-      };
-    }
-    return {
-      position: 'absolute',
-      transform: center ? 'translate3d(-50%,-50%,0)' : 'none',
-      ...style
-    };
-  }, [style, center, size.width, size.height, transform, fullScreenMode]);
+  // Update pointerEvents on inner wrapper when prop changes
+  useEffect(() => {
+    domNodes.inner.style.pointerEvents = pointerEvents;
+  }, [domNodes.inner, pointerEvents]);
 
-  const innerStyles = useMemo<React.CSSProperties>(() => {
-    if (fullScreenMode) {
-      return {
-        position: 'fixed',
-        top: 0,
-        left: 0,
-        width: '100vw',
-        height: '100vh',
-        transform: 'none',
-        pointerEvents
-      };
-    }
-    return {
-      position: 'absolute',
-      pointerEvents
-    };
-  }, [pointerEvents, fullScreenMode]);
-
-  // Render content into the managed root inside passive useEffect
+  // Render React children into content node without touching outer/inner transform wrappers
   useEffect(() => {
     const r = rootRef.current;
     if (!r) return;
 
-    if (transform) {
-      r.render(
-        <div ref={transformOuterRef} style={outerStyles}>
-          <div ref={transformInnerRef} style={innerStyles}>
-            <div
-              className={className}
-              style={
-                fullScreenMode
-                  ? {
-                      ...style,
-                      width: '100vw',
-                      height: '100vh'
-                    }
-                  : style
-              }
-            >
-              {children}
-            </div>
-          </div>
-        </div>
-      );
-    } else {
-      r.render(
-        <div style={outerStyles} className={className}>
-          {children}
-        </div>
-      );
-    }
-  });
+    const mergedStyle: React.CSSProperties = fullScreenMode
+      ? {
+          ...style,
+          width: '100vw',
+          height: '100vh'
+        }
+      : {
+          ...style,
+          transform: !transform && center ? 'translate3d(-50%,-50%,0)' : style?.transform
+        };
+
+    r.render(
+      <div className={className} style={mergedStyle}>
+        {children}
+      </div>
+    );
+  }, [children, className, style, fullScreenMode, transform, center]);
 
   useFrame(() => {
     const grp = groupRef.current;
     if (!grp) return;
+
+    const { el, outer, inner } = domNodes;
 
     if (hiddenRef.current) {
       if (el.style.visibility !== 'hidden') {
@@ -314,15 +271,14 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         el.style.width = '100vw';
         el.style.height = '100vh';
         el.style.perspective = 'none';
-        el.style.zIndex = '20';
-        if (transformOuterRef.current && transformInnerRef.current) {
-          transformOuterRef.current.style.transform = 'none';
-          transformOuterRef.current.style.width = '100vw';
-          transformOuterRef.current.style.height = '100vh';
-          transformInnerRef.current.style.transform = 'none';
-          transformInnerRef.current.style.width = '100vw';
-          transformInnerRef.current.style.height = '100vh';
-        }
+        el.style.zIndex = '40';
+        outer.style.transformStyle = 'flat';
+        outer.style.transform = 'none';
+        outer.style.width = '100vw';
+        outer.style.height = '100vh';
+        inner.style.transform = 'none';
+        inner.style.width = '100vw';
+        inner.style.height = '100vh';
       }
       return;
     }
@@ -330,19 +286,30 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     if (lastFullScreenAppliedRef.current) {
       lastFullScreenAppliedRef.current = false;
       el.style.position = 'absolute';
+      outer.style.transformStyle = 'preserve-3d';
+      inner.style.width = '';
+      inner.style.height = '';
       lastWidthRef.current = '';
       lastHeightRef.current = '';
       lastPerspectiveRef.current = '';
       lastOuterTransformRef.current = '';
       lastInnerTransformRef.current = '';
-      if (transformInnerRef.current) {
-        transformInnerRef.current.style.width = '';
-        transformInnerRef.current.style.height = '';
-      }
     }
 
     camera.updateMatrixWorld();
     grp.updateWorldMatrix(true, false);
+
+    // Optional distance culling for secondary 3D UI panels (e.g. Projection Booth Console)
+    if (maxDistance !== undefined) {
+      const objPos = v1.setFromMatrixPosition(grp.matrixWorld);
+      const camPos = v2.setFromMatrixPosition(camera.matrixWorld);
+      if (objPos.distanceTo(camPos) > maxDistance) {
+        if (el.style.display !== 'none') {
+          el.style.display = 'none';
+        }
+        return;
+      }
+    }
 
     const isBehindCamera = isObjectBehindCamera(grp, camera);
     const shouldBeVisible = !isBehindCamera && !hiddenRef.current;
@@ -368,13 +335,11 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     if (transform) {
       const widthHalf = size.width / 2;
       const heightHalf = size.height / 2;
-      const fov = Math.round(camera.projectionMatrix.elements[5] * heightHalf * 100) / 100;
+      const fov = camera.projectionMatrix.elements[5] * heightHalf;
       const isOrtho = (camera as THREE.OrthographicCamera).isOrthographicCamera;
 
       const cameraMatrix = getCameraCSSMatrix(camera.matrixWorldInverse);
-      const cameraTransform = isOrtho
-        ? `scale(${fov})`
-        : `translateZ(${fov}px)`;
+      const cameraTransform = isOrtho ? `scale(${fov})` : `translateZ(${fov}px)`;
 
       const nextWidth = `${size.width}px`;
       const nextHeight = `${size.height}px`;
@@ -386,10 +351,8 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         el.style.position = 'absolute';
         el.style.width = nextWidth;
         el.style.height = nextHeight;
-        if (transformOuterRef.current) {
-          transformOuterRef.current.style.width = nextWidth;
-          transformOuterRef.current.style.height = nextHeight;
-        }
+        outer.style.width = nextWidth;
+        outer.style.height = nextHeight;
       }
 
       if (lastPerspectiveRef.current !== nextPerspective) {
@@ -397,28 +360,24 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         el.style.perspective = nextPerspective;
       }
 
-      if (transformOuterRef.current && transformInnerRef.current) {
-        const nextOuterTransform = `${cameraTransform}${cameraMatrix}translate(${widthHalf}px,${heightHalf}px)`;
-        if (lastOuterTransformRef.current !== nextOuterTransform) {
-          lastOuterTransformRef.current = nextOuterTransform;
-          transformOuterRef.current.style.transform = nextOuterTransform;
-        }
+      const nextOuterTransform = `${cameraTransform}${cameraMatrix}translate(${widthHalf}px,${heightHalf}px)`;
+      if (lastOuterTransformRef.current !== nextOuterTransform) {
+        lastOuterTransformRef.current = nextOuterTransform;
+        outer.style.transform = nextOuterTransform;
+      }
 
-        const nextInnerTransform = getObjectCSSMatrix(
-          grp.matrixWorld,
-          1 / ((distanceFactor || 10) / 400)
-        );
-        if (lastInnerTransformRef.current !== nextInnerTransform) {
-          lastInnerTransformRef.current = nextInnerTransform;
-          transformInnerRef.current.style.transform = nextInnerTransform;
-        }
+      const nextInnerTransform = getObjectCSSMatrix(
+        grp.matrixWorld,
+        1 / ((distanceFactor || 10) / 400)
+      );
+      if (lastInnerTransformRef.current !== nextInnerTransform) {
+        lastInnerTransformRef.current = nextInnerTransform;
+        inner.style.transform = nextInnerTransform;
       }
     } else {
       const vec = defaultCalculatePosition(grp, camera, size);
       const s =
-        distanceFactor === undefined
-          ? 1
-          : objectScale(grp, camera) * distanceFactor;
+        distanceFactor === undefined ? 1 : objectScale(grp, camera) * distanceFactor;
       const nextElTransform = `translate3d(${Math.round(vec[0] * 10) / 10}px,${Math.round(vec[1] * 10) / 10}px,0) scale(${Math.round(s * 1000) / 1000})`;
       if (lastElTransformRef.current !== nextElTransform) {
         lastElTransformRef.current = nextElTransform;

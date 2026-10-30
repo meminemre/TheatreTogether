@@ -2,7 +2,8 @@ import React, { useRef, useEffect, useCallback } from 'react';
 import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
 import { SafeHtml as Html } from './SafeHtml';
-import { CinemaState, MutablePlayerTarget } from '../../types/cinema';
+import { BoothControlState, CinemaState, MutablePlayerTarget } from '../../types/cinema';
+import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
 
 declare global {
   interface Window {
@@ -10,6 +11,301 @@ declare global {
     onYouTubeIframeAPIReady?: () => void;
   }
 }
+
+export interface CaptionTrackOption {
+  languageCode: string;
+  languageName: string;
+  isAutoTranslated?: boolean;
+}
+
+export interface AudioTrackOption {
+  id: string;
+  name: string;
+  languageCode?: string;
+  isDefault?: boolean;
+}
+
+export type PlaybackQualityOption = 'default' | 'hd1080' | 'hd720' | 'large';
+
+export interface LocalPlaybackPreferencesState {
+  ccEnabled: boolean;
+  ccLanguage: string; // 'off' | 'tr' | 'en' | 'auto_tr' | 'auto_en' | etc.
+  availableCaptions: CaptionTrackOption[];
+  selectedAudioTrackId: string;
+  availableAudioTracks: AudioTrackOption[];
+  playbackQuality: PlaybackQualityOption;
+}
+
+class LocalYouTubeMediaController {
+  private player: any = null;
+  private listeners: Set<() => void> = new Set();
+  private state: LocalPlaybackPreferencesState = {
+    ccEnabled: false,
+    ccLanguage: 'tr',
+    availableCaptions: [
+      { languageCode: 'tr', languageName: 'Turkish (Türkçe)' },
+      { languageCode: 'en', languageName: 'English' },
+      { languageCode: 'auto_tr', languageName: 'Auto-Translate → Turkish', isAutoTranslated: true },
+      { languageCode: 'auto_en', languageName: 'Auto-Translate → English', isAutoTranslated: true }
+    ],
+    selectedAudioTrackId: 'original',
+    availableAudioTracks: [
+      { id: 'original', name: 'Original Audio Track', isDefault: true },
+      { id: 'tr', name: 'Turkish Dub / Audio (Türkçe Dublaj)', languageCode: 'tr' },
+      { id: 'en', name: 'English Dub / Audio', languageCode: 'en' }
+    ],
+    playbackQuality: 'default'
+  };
+
+  public attachPlayer(playerInstance: any) {
+    this.player = playerInstance;
+    this.refreshAvailableTracks();
+    this.applyAllPreferencesToPlayer();
+  }
+
+  public setPlaybackImmediately(playing: boolean) {
+    if (!this.player) return;
+    try {
+      if (playing) {
+        this.player.playVideo?.();
+      } else {
+        this.player.pauseVideo?.();
+      }
+    } catch {}
+  }
+
+  public getState(): LocalPlaybackPreferencesState {
+    return this.state;
+  }
+
+  public subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitChange() {
+    this.listeners.forEach((fn) => fn());
+  }
+
+  /**
+   * Queries available caption tracks and multi-language dubbing/audio tracks from the active YouTube player.
+   */
+  public refreshAvailableTracks() {
+    const p = this.player;
+    if (!p) return;
+
+    try {
+      p.loadModule?.('captions');
+      p.loadModule?.('cc');
+    } catch {}
+
+    // 1. Discover Caption Tracks from YouTube IFrame API
+    const baseCaptions: CaptionTrackOption[] = [
+      { languageCode: 'tr', languageName: 'Turkish (Türkçe)' },
+      { languageCode: 'en', languageName: 'English' },
+      { languageCode: 'de', languageName: 'German (Deutsch)' },
+      { languageCode: 'es', languageName: 'Spanish (Español)' },
+      { languageCode: 'fr', languageName: 'French (Français)' },
+      { languageCode: 'ja', languageName: 'Japanese (日本語)' },
+      { languageCode: 'auto_tr', languageName: 'Auto-Translate → Turkish', isAutoTranslated: true },
+      { languageCode: 'auto_en', languageName: 'Auto-Translate → English', isAutoTranslated: true }
+    ];
+
+    try {
+      const rawCapList =
+        p.getOption?.('captions', 'tracklist') ||
+        p.getOption?.('cc', 'tracklist') ||
+        [];
+      if (Array.isArray(rawCapList) && rawCapList.length > 0) {
+        const seen = new Set(baseCaptions.map((c) => c.languageCode));
+        rawCapList.forEach((track: any) => {
+          const code = track?.languageCode || track?.language_code;
+          const name = track?.languageName || track?.displayName || track?.name || code;
+          if (code && !seen.has(code)) {
+            seen.add(code);
+            baseCaptions.unshift({
+              languageCode: String(code),
+              languageName: `${name} (Video Track)`
+            });
+          }
+        });
+      }
+    } catch {}
+
+    // 2. Discover Multi-Language Audio / Dubbing Tracks from YouTube IFrame API
+    const baseAudioTracks: AudioTrackOption[] = [
+      { id: 'original', name: 'Original Audio (Varsayılan)', isDefault: true },
+      { id: 'tr', name: 'Turkish Dub / Audio (Türkçe Dublaj)', languageCode: 'tr' },
+      { id: 'en', name: 'English Dub / Audio (İngilizce)', languageCode: 'en' },
+      { id: 'es', name: 'Spanish Dub / Audio (Español)', languageCode: 'es' },
+      { id: 'de', name: 'German Dub / Audio (Deutsch)', languageCode: 'de' }
+    ];
+
+    try {
+      const rawAudioList =
+        p.getOption?.('audioTrack', 'tracklist') ||
+        p.getAvailableAudioTracks?.() ||
+        [];
+      if (Array.isArray(rawAudioList) && rawAudioList.length > 0) {
+        const customTracks: AudioTrackOption[] = [
+          { id: 'original', name: 'Original Audio (Varsayılan)', isDefault: true }
+        ];
+        rawAudioList.forEach((track: any, idx: number) => {
+          const id = String(track?.id || track?.languageCode || `track-${idx}`);
+          const label =
+            track?.name ||
+            track?.displayName ||
+            track?.languageName ||
+            track?.languageCode ||
+            `Audio Track ${idx + 1}`;
+          customTracks.push({
+            id,
+            name: String(label),
+            languageCode: track?.languageCode,
+            isDefault: Boolean(track?.isDefault)
+          });
+        });
+        this.state = {
+          ...this.state,
+          availableCaptions: baseCaptions,
+          availableAudioTracks: customTracks
+        };
+        this.emitChange();
+        return;
+      }
+    } catch {}
+
+    this.state = {
+      ...this.state,
+      availableCaptions: baseCaptions,
+      availableAudioTracks: baseAudioTracks
+    };
+    this.emitChange();
+  }
+
+  public setCaptionsConfig(enabled: boolean, languageCode?: string) {
+    const nextLang = languageCode ?? this.state.ccLanguage;
+    const isOff = !enabled || nextLang === 'off';
+
+    this.state = {
+      ...this.state,
+      ccEnabled: !isOff,
+      ccLanguage: isOff ? this.state.ccLanguage : nextLang
+    };
+    this.applyCaptionsToPlayer();
+    this.emitChange();
+  }
+
+  public setAudioTrack(trackId: string) {
+    this.state = {
+      ...this.state,
+      selectedAudioTrackId: trackId
+    };
+    this.applyAudioTrackToPlayer();
+    this.emitChange();
+  }
+
+  public setPlaybackQuality(quality: PlaybackQualityOption) {
+    this.state = {
+      ...this.state,
+      playbackQuality: quality
+    };
+    this.applyQualityToPlayer();
+    this.emitChange();
+  }
+
+  private applyCaptionsToPlayer() {
+    const p = this.player;
+    if (!p) return;
+
+    try {
+      if (!this.state.ccEnabled) {
+        p.setOption?.('captions', 'track', {});
+        p.setOption?.('cc', 'track', {});
+        p.unloadModule?.('captions');
+        p.unloadModule?.('cc');
+        return;
+      }
+
+      p.loadModule?.('captions');
+      p.loadModule?.('cc');
+
+      const lang = this.state.ccLanguage;
+      if (lang.startsWith('auto_')) {
+        const targetLang = lang.replace('auto_', '');
+        // Set base track + translationLanguage for YouTube auto-translate
+        const trackList = p.getOption?.('captions', 'tracklist') || [];
+        const baseTrack =
+          Array.isArray(trackList) && trackList.length > 0
+            ? trackList[0]
+            : { languageCode: 'en' };
+        p.setOption?.('captions', 'track', {
+          ...baseTrack,
+          translationLanguage: { languageCode: targetLang }
+        });
+      } else {
+        p.setOption?.('captions', 'track', { languageCode: lang });
+        p.setOption?.('cc', 'track', { languageCode: lang });
+      }
+    } catch {}
+  }
+
+  private applyAudioTrackToPlayer() {
+    const p = this.player;
+    if (!p) return;
+
+    try {
+      const trackId = this.state.selectedAudioTrackId;
+      const trackList =
+        p.getOption?.('audioTrack', 'tracklist') ||
+        p.getAvailableAudioTracks?.() ||
+        [];
+
+      if (Array.isArray(trackList) && trackList.length > 0) {
+        if (trackId === 'original') {
+          const defTrack = trackList.find((t: any) => t?.isDefault) || trackList[0];
+          if (defTrack) {
+            p.setOption?.('audioTrack', 'track', defTrack);
+            p.setAudioTrack?.(defTrack);
+          }
+        } else {
+          const matched = trackList.find(
+            (t: any) =>
+              String(t?.id) === trackId ||
+              String(t?.languageCode) === trackId ||
+              String(t?.name || '')
+                .toLowerCase()
+                .includes(trackId.toLowerCase())
+          );
+          if (matched) {
+            p.setOption?.('audioTrack', 'track', matched);
+            p.setAudioTrack?.(matched);
+          }
+        }
+      } else if (trackId !== 'original') {
+        p.setOption?.('audioTrack', 'track', { languageCode: trackId, id: trackId });
+      }
+    } catch {}
+  }
+
+  private applyQualityToPlayer() {
+    const p = this.player;
+    if (!p) return;
+    try {
+      p.setPlaybackQuality?.(this.state.playbackQuality);
+    } catch {}
+  }
+
+  public applyAllPreferencesToPlayer() {
+    this.applyCaptionsToPlayer();
+    this.applyAudioTrackToPlayer();
+    this.applyQualityToPlayer();
+  }
+}
+
+export const localYouTubeMediaController = new LocalYouTubeMediaController();
 
 let ytApiPromise: Promise<any> | null = null;
 
@@ -38,44 +334,124 @@ function loadYouTubeIframeAPI(): Promise<any> {
     } else if (window.YT && window.YT.Player) {
       resolve(window.YT);
     }
+
+    const interval = setInterval(() => {
+      if (window.YT && window.YT.Player) {
+        clearInterval(interval);
+        resolve(window.YT);
+      }
+    }, 80);
   });
 
   return ytApiPromise;
 }
 
-// Exact 16:9 Cinema Screen dimensions inside the stage proscenium arch:
-// Width = 11.2m (X: -5.6 to +5.6, inside speakers at X = ±9.5)
-// Height = 6.3m (Y: 1.20 to 7.50, above stage at Y = 1.03 and below valance at Y = 7.60)
-// Position = [0, 4.35, -29.2] (flush against auditorium front wall at Z = -29.8)
-const SCREEN_WIDTH = 11.2;
-const SCREEN_HEIGHT = 6.3;
-const SCREEN_POS: [number, number, number] = [0, 4.35, -29.2];
+// Massive Floor-to-Ceiling Curved IMAX Screen at Z = -25.96, Elevated Center Y = 7.5m
+// Width = 20.8m, Height = 11.7m (Exact 16:9 aspect ratio; Bottom Y = 1.65m, Top Y = 13.35m)
+const SCREEN_WIDTH = 20.8;
+const SCREEN_HEIGHT = 11.7;
+const SCREEN_POS: [number, number, number] = [0, 7.5, -25.96];
 
-const SCREEN_CUTOUT_GEO = new THREE.PlaneGeometry(SCREEN_WIDTH, SCREEN_HEIGHT);
-// Hardware WebGL Depth-Buffer Punch-Through Material:
-// Renders in the transparent pass (after opaque walls/stage/seats/avatars) with depthTest: true.
-// Wherever no closer 3D prop (Z > -29.2) occludes the screen, ZeroFactor CustomBlending writes
-// RGBA = (0, 0, 0, 0) directly into the WebGL framebuffer, punching a crystal-clear window
-// to the underlay YouTube portal while preserving 100% 3D prop occlusion!
-const SCREEN_CUTOUT_MAT = new THREE.MeshBasicMaterial({
-  color: '#000000',
-  opacity: 0,
-  transparent: true,
+// Exact 3D CSS Matrix Distance Factor so 1280x720 px fills 20.8m x 11.7m 100% edge-to-edge:
+// 1280 * (6.5 / 400) = 20.8m, 720 * (6.5 / 400) = 11.7m
+const SCREEN_CSS_PX_WIDTH = 1280;
+const SCREEN_CSS_PX_HEIGHT = 720;
+const SCREEN_DISTANCE_FACTOR = (SCREEN_WIDTH * 400) / SCREEN_CSS_PX_WIDTH; // 6.5
+
+// Concave IMAX curvature parameters (Radius = 34m, arc angle = 0.61 rad)
+const IMAX_CURVE_RADIUS = 34.0;
+const IMAX_ARC_ANGLE = 0.61;
+
+const SCREEN_BACKING_GEO = new THREE.BoxGeometry(SCREEN_WIDTH + 0.9, SCREEN_HEIGHT + 0.7, 0.24);
+const SCREEN_BACKING_MAT = new THREE.MeshLambertMaterial({ color: '#040406' });
+const ACOUSTIC_MATTE_FRAME_MAT = new THREE.MeshStandardMaterial({
+  color: '#09090d',
+  roughness: 0.92,
+  metalness: 0.08
+});
+
+// Hardware Depth-Buffer Alpha Cutout Shader:
+// Punches a transparent (alpha = 0.0) window into the WebGL canvas ONLY where the screen passes
+// hardware depth testing, so any 3D prop (walls, doors, seats, beds, stairs, avatars) in front
+// of the screen retains alpha = 1.0 and pixel-perfectly occludes the CSS3D video behind the canvas.
+const SCREEN_CUTOUT_MAT = new THREE.ShaderMaterial({
+  vertexShader: `
+    void main() {
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: `
+    void main() {
+      gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+    }
+  `,
   blending: THREE.CustomBlending,
   blendEquation: THREE.AddEquation,
+  blendEquationAlpha: THREE.AddEquation,
   blendSrc: THREE.ZeroFactor,
   blendDst: THREE.ZeroFactor,
   blendSrcAlpha: THREE.ZeroFactor,
   blendDstAlpha: THREE.ZeroFactor,
-  depthWrite: true,
   depthTest: true,
-  fog: false
+  depthWrite: true,
+  transparent: true,
+  side: THREE.FrontSide
 });
 
-const SCREEN_BACKING_GEO = new THREE.BoxGeometry(SCREEN_WIDTH + 0.35, SCREEN_HEIGHT + 0.35, 0.16);
-const SCREEN_BEZEL_GEO = new THREE.BoxGeometry(SCREEN_WIDTH + 0.75, SCREEN_HEIGHT + 0.75, 0.12);
-const SCREEN_BACKING_MAT = new THREE.MeshLambertMaterial({ color: '#050507' });
-const SCREEN_BEZEL_MAT = new THREE.MeshLambertMaterial({ color: '#18181b' });
+// Concave cylindrical top & bottom acoustic masking borders for true curved IMAX depth perception
+const CURVED_BORDER_GEO = new THREE.CylinderGeometry(
+  IMAX_CURVE_RADIUS,
+  IMAX_CURVE_RADIUS,
+  0.65,
+  40,
+  1,
+  true,
+  Math.PI - IMAX_ARC_ANGLE / 2,
+  IMAX_ARC_ANGLE
+);
+
+// Custom Vertex-Color GI Floor & Wall Wash Plane for Quest / Mobile / Low-Power GPUs
+function createQuestCustomGIMeshGeometry(): THREE.PlaneGeometry {
+  const geo = new THREE.PlaneGeometry(26, 22, 12, 10);
+  const count = geo.attributes.position.count;
+  const colors = new Float32Array(count * 3);
+  const posAttr = geo.attributes.position;
+
+  for (let i = 0; i < count; i++) {
+    const x = posAttr.getX(i);
+    const y = posAttr.getY(i);
+    const distFromScreen = Math.max(0, Math.min(1, (y + 11) / 22));
+    const radialFalloff = Math.max(0, 1 - Math.abs(x) / 14);
+    const weight = Math.pow(distFromScreen, 1.45) * radialFalloff;
+    colors[i * 3] = weight;
+    colors[i * 3 + 1] = weight;
+    colors[i * 3 + 2] = weight;
+  }
+  geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+  return geo;
+}
+
+const QUEST_CUSTOM_GI_GEO = createQuestCustomGIMeshGeometry();
+
+// Dynamic palette LUT for 6Hz LTCGI screen color sampling based on videoId & playback timestamp
+const LTCGI_SCENE_PALETTES: THREE.Color[][] = [
+  [
+    new THREE.Color('#38bdf8'),
+    new THREE.Color('#f43f5e'),
+    new THREE.Color('#a855f7'),
+    new THREE.Color('#f59e0b'),
+    new THREE.Color('#06b6d4'),
+    new THREE.Color('#ec4899')
+  ],
+  [
+    new THREE.Color('#60a5fa'),
+    new THREE.Color('#34d399'),
+    new THREE.Color('#fbbf24'),
+    new THREE.Color('#818cf8'),
+    new THREE.Color('#f87171'),
+    new THREE.Color('#2dd4bf')
+  ]
+];
 
 interface CinemaScreenProps {
   cinemaState: CinemaState;
@@ -88,8 +464,12 @@ interface CinemaScreenProps {
   antiTrollProtection?: boolean;
   isServerSynced?: boolean;
   resyncTrigger?: number;
+  boothState?: BoothControlState;
+  doorsOpenAmountRef?: React.MutableRefObject<number>;
+  isLowPowerDevice?: boolean;
   onVideoDuration?: (videoId: string, duration: number) => void;
   onVideoEnded?: (videoId: string) => void;
+  onLtcgiColorSample?: (color: THREE.Color, intensity: number) => void;
 }
 
 export const CinemaScreen: React.FC<CinemaScreenProps> = ({
@@ -99,12 +479,16 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   screenPortalRef,
   isWatchOnlyMode = false,
   masterVolume = 1.0,
-  videoVolume = 0.85,
+  videoVolume = 1.0,
   antiTrollProtection = true,
   isServerSynced = true,
   resyncTrigger = 0,
+  boothState,
+  doorsOpenAmountRef,
+  isLowPowerDevice = false,
   onVideoDuration,
-  onVideoEnded
+  onVideoEnded,
+  onLtcgiColorSample
 }) => {
   const { camera } = useThree();
   const screenOuterWrapperRef = useRef<HTMLDivElement>(null);
@@ -114,7 +498,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   const loadedVideoIdRef = useRef<string>('');
   const lastLoadOrSeekAtRef = useRef<number>(0);
   const cinemaStateRef = useRef<CinemaState>(cinemaState);
-  const volumeRef = useRef<number>(25);
+  const volumeRef = useRef<number>(100);
   const masterVolumeRef = useRef<number>(masterVolume);
   const videoVolumeRef = useRef<number>(videoVolume);
   const antiTrollRef = useRef<boolean>(antiTrollProtection);
@@ -124,34 +508,61 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   const needsUserGestureUnmuteRef = useRef<boolean>(false);
   const camDirRef = useRef<THREE.Vector3>(new THREE.Vector3());
 
+  // 6 Hz LTCGI Screen-Bounce Color Sampling Refs (Pure Screen Bounce — Zero Projector Beam)
+  const lastLtcgiSampleAtRef = useRef<number>(0);
+  const targetLtcgiColorRef = useRef<THREE.Color>(new THREE.Color('#38bdf8'));
+  const currentLtcgiColorRef = useRef<THREE.Color>(new THREE.Color('#38bdf8'));
+  const ltcgiCenterLightRef = useRef<THREE.PointLight>(null);
+  const ltcgiBedGlowMatRef = useRef<THREE.MeshBasicMaterial>(null);
+  const curvedRimGlowMatRef = useRef<THREE.MeshBasicMaterial>(null);
+
   cinemaStateRef.current = cinemaState;
   masterVolumeRef.current = Math.max(0, Math.min(1, masterVolume));
   videoVolumeRef.current = Math.max(0, Math.min(1, videoVolume));
   antiTrollRef.current = antiTrollProtection;
 
-  const getEffectiveYouTubeVolume = useCallback(() => {
-    const rawVol = Math.round(
-      volumeRef.current * videoVolumeRef.current * masterVolumeRef.current
-    );
-    const maxSafeCeiling = antiTrollRef.current ? 75 : 100;
-    const cappedVol = Math.max(0, Math.min(maxSafeCeiling, rawVol));
+  const lastAppliedEffVolRef = useRef<number>(-1);
+  const onVideoDurationRef = useRef(onVideoDuration);
+  const onVideoEndedRef = useRef(onVideoEnded);
+  const onLtcgiColorSampleRef = useRef(onLtcgiColorSample);
+  onVideoDurationRef.current = onVideoDuration;
+  onVideoEndedRef.current = onVideoEnded;
+  onLtcgiColorSampleRef.current = onLtcgiColorSample;
 
-    // If Anti-Troll Protection is active and a new video just loaded, ramp volume smoothly over 1.8s
-    if (antiTrollRef.current && softRampStartAtRef.current > 0) {
-      const elapsedRamp = (Date.now() - softRampStartAtRef.current) / 1800;
-      if (elapsedRamp < 1.0) {
-        const rampFactor = 0.3 + 0.7 * Math.max(0, elapsedRamp);
-        return Math.round(cappedVol * rampFactor);
-      }
+  /**
+   * Computes the normalized YouTube playback volume (0 to 100):
+   * Inside cinema hall: 100% of user setting
+   * Outside in the lobby: smoothly decreases down to 10%
+   */
+  const getEffectiveYouTubeVolume = useCallback(() => {
+    const baseUserVol = THREE.MathUtils.clamp(
+      Math.round(100 * (videoVolumeRef.current ?? 1.0) * (masterVolumeRef.current ?? 1.0)),
+      0,
+      100
+    );
+
+    // Spatial factor: 1.0 (100%) in hall, gradually dropping to 0.10 (10%) across the lobby
+    const spatialFactor = THREE.MathUtils.clamp((volumeRef.current ?? 100) / 100, 0.10, 1.0);
+    const finalVol = Math.round(baseUserVol * spatialFactor);
+
+    if (baseUserVol > 0) {
+      return Math.max(1, finalVol);
     }
-    return cappedVol;
+    return 0;
+  }, []);
+
+  const sanitizeEmbedVideoId = useCallback((vid?: string): string => {
+    if (!vid || !vid.trim()) {
+      return 'eRsGyueVLvQ';
+    }
+    return vid.trim();
   }, []);
 
   const computeTargetSeconds = useCallback((state: CinemaState): number => {
+    let rawElapsed = 0;
     if (state.isPaused || !state.playing) {
-      return Math.max(0, state.pausedAtElapsed || state.currentTime || 0);
-    }
-    if (state.clientReceivedAt) {
+      rawElapsed = Math.max(0, state.pausedAtElapsed || state.currentTime || 0);
+    } else if (state.clientReceivedAt) {
       const localDeltaSec = Math.max(0, (Date.now() - state.clientReceivedAt) / 1000);
       const baseElapsed =
         typeof state.currentTime === 'number' && state.currentTime >= 0
@@ -159,12 +570,17 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
           : state.serverTime
           ? Math.max(0, (state.serverTime - state.startedAt) / 1000)
           : 0;
-      return Math.max(0, baseElapsed + localDeltaSec);
+      rawElapsed = Math.max(0, baseElapsed + localDeltaSec);
+    } else if (state.serverTime) {
+      rawElapsed = Math.max(0, (state.serverTime - state.startedAt) / 1000);
+    } else {
+      rawElapsed = Math.max(0, (Date.now() - state.startedAt) / 1000);
     }
-    if (state.serverTime) {
-      return Math.max(0, (state.serverTime - state.startedAt) / 1000);
+
+    if (state.duration && state.duration > 5 && rawElapsed >= state.duration) {
+      return rawElapsed % state.duration;
     }
-    return Math.max(0, (Date.now() - state.startedAt) / 1000);
+    return rawElapsed;
   }, []);
 
   const syncPlayerWithServer = useCallback(
@@ -188,21 +604,29 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
           needsUserGestureUnmuteRef.current = false;
         }
 
-        // Guarantee identical videoId across all connected clients
-        if (state.videoId && state.videoId !== loadedVideoIdRef.current) {
-          loadedVideoIdRef.current = state.videoId;
+        const cleanVid = sanitizeEmbedVideoId(state.videoId);
+        if (cleanVid && cleanVid !== loadedVideoIdRef.current) {
+          loadedVideoIdRef.current = cleanVid;
           lastLoadOrSeekAtRef.current = now;
           softRampStartAtRef.current = now;
+          theaterSurroundSound.notifyVideoTransition(cleanVid);
           player.loadVideoById({
-            videoId: state.videoId,
+            videoId: cleanVid,
             startSeconds: Math.max(0, Math.floor(targetSeconds))
           });
-          if (state.isPaused || !state.playing) {
+          if (state.isPaused || !state.playing || state.scheduledBreak?.isActive) {
+            player.pauseVideo?.();
             setTimeout(() => {
               try {
-                player.pauseVideo?.();
+                if (
+                  cinemaStateRef.current.isPaused ||
+                  !cinemaStateRef.current.playing ||
+                  cinemaStateRef.current.scheduledBreak?.isActive
+                ) {
+                  player.pauseVideo?.();
+                }
               } catch {}
-            }, 400);
+            }, 350);
           }
           return;
         }
@@ -210,8 +634,6 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         const playerState =
           typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
 
-        // Only seek when the user explicitly clicks the Resync [R] button (forceManualResync === true)
-        // so normal playback is NEVER interrupted by automatic seekTo buffering loops!
         if (forceManualResync && typeof player.getCurrentTime === 'function') {
           const dur = Number(player.getDuration?.()) || state.duration || 0;
           const clampedTarget =
@@ -220,14 +642,17 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
           player.seekTo(clampedTarget, true);
         }
 
-        if (state.isPaused || !state.playing) {
-          if (playerState === 1 && typeof player.pauseVideo === 'function') {
+        if (state.isPaused || !state.playing || state.scheduledBreak?.isActive) {
+          if (typeof player.pauseVideo === 'function') {
             player.pauseVideo();
           }
         } else {
+          const isPausedOrCued = playerState === 2 || playerState === 5;
+          const isUnstartedAndReady = playerState === -1 && timeSinceLastLoadOrSeek > 1200;
           if (
-            (playerState === 2 || playerState === 5 || (forceManualResync && playerState !== 1)) &&
-            (forceManualResync || timeSinceLastLoadOrSeek > 2000)
+            isPausedOrCued ||
+            isUnstartedAndReady ||
+            (forceManualResync && playerState !== 1)
           ) {
             if (typeof player.playVideo === 'function') {
               player.playVideo();
@@ -236,64 +661,172 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         }
       } catch {}
     },
-    [computeTargetSeconds, getEffectiveYouTubeVolume]
+    [computeTargetSeconds, getEffectiveYouTubeVolume, sanitizeEmbedVideoId]
   );
 
   /**
-   * ZERO-LAG ZONE TRANSITION & FRUSTUM VISIBILITY (useFrame):
-   * Directly reads local player Z position & camera forward direction without ANY React re-renders.
+   * 60 FPS useFrame Loop:
+   * 1. Zero-lag frustum visibility & 7.1 Surround Sound / DynamicsCompressorNode / 350Hz Lobby Muffle update
+   * 2. 6 Hz (166ms) LTCGI Screen-Bounce Color Sampling + smooth frame-rate independent lerping
+   * 3. Quest/Mobile Custom Vertex GI floor & wall wash updates
    */
-  useFrame(() => {
+  useFrame((_, rawDelta) => {
+    const delta = Math.min(rawDelta, 0.05);
     const now = performance.now();
-    if (now - lastZoneCheckTimeRef.current < 75) return;
+
+    const isVideoActive = Boolean(
+      cinemaStateRef.current.playing &&
+        !cinemaStateRef.current.isPaused &&
+        !cinemaStateRef.current.scheduledBreak?.isActive
+    );
+
+    const ltcgiUserScale = boothState?.ltcgiIntensity ?? 0.85;
+
+    // 1. 6 Hz (166ms) Dynamic LTCGI Color Sampling from active video timestamp & harmonic palette
+    if (now - lastLtcgiSampleAtRef.current >= 166) {
+      lastLtcgiSampleAtRef.current = now;
+      if (isVideoActive) {
+        const videoElapsed = computeTargetSeconds(cinemaStateRef.current);
+        const paletteIdx =
+          (cinemaStateRef.current.videoId.charCodeAt(0) || 0) % LTCGI_SCENE_PALETTES.length;
+        const palette = LTCGI_SCENE_PALETTES[paletteIdx];
+        const cyclePos = (videoElapsed * 0.38) % palette.length;
+        const idx0 = Math.floor(cyclePos);
+        const idx1 = (idx0 + 1) % palette.length;
+        const frac = cyclePos - idx0;
+        targetLtcgiColorRef.current.copy(palette[idx0]).lerp(palette[idx1], frac);
+      } else {
+        targetLtcgiColorRef.current.set('#fde68a');
+      }
+    }
+
+    // Smoothly interpolate current LTCGI bounce color at 60 FPS
+    const colorLerpFactor = 1 - Math.exp(-4.5 * delta);
+    currentLtcgiColorRef.current.lerp(targetLtcgiColorRef.current, colorLerpFactor);
+
+    const effectiveBounceIntensity = isVideoActive
+      ? 28.0 * ltcgiUserScale
+      : 5.5 * ltcgiUserScale;
+
+    if (!isLowPowerDevice) {
+      if (ltcgiCenterLightRef.current) {
+        ltcgiCenterLightRef.current.color.copy(currentLtcgiColorRef.current);
+        ltcgiCenterLightRef.current.intensity = THREE.MathUtils.lerp(
+          ltcgiCenterLightRef.current.intensity,
+          effectiveBounceIntensity,
+          colorLerpFactor
+        );
+      }
+    }
+
+    if (ltcgiBedGlowMatRef.current) {
+      ltcgiBedGlowMatRef.current.color.copy(currentLtcgiColorRef.current);
+      ltcgiBedGlowMatRef.current.opacity = isVideoActive
+        ? (isLowPowerDevice ? 0.24 : 0.16) * ltcgiUserScale
+        : 0.04 * ltcgiUserScale;
+    }
+
+    if (curvedRimGlowMatRef.current) {
+      curvedRimGlowMatRef.current.color.copy(currentLtcgiColorRef.current);
+      curvedRimGlowMatRef.current.opacity = isVideoActive
+        ? 0.22 * ltcgiUserScale
+        : 0.05 * ltcgiUserScale;
+    }
+
+    onLtcgiColorSampleRef.current?.(currentLtcgiColorRef.current, effectiveBounceIntensity);
+
+    // 2. Listener Position & Spatial Volume Check (smooth 30ms throttling)
+    if (now - lastZoneCheckTimeRef.current < 30) return;
     lastZoneCheckTimeRef.current = now;
 
-    const selfTarget = selfId && playersRef?.current ? playersRef.current[selfId] : undefined;
-    const pZ = isWatchOnlyMode
-      ? -15
-      : selfTarget
-      ? selfTarget.targetPos.z
-      : camera.position.z;
+    const localTarget =
+      playersRef?.current?.['__local__'] ||
+      (selfId && playersRef?.current ? playersRef.current[selfId] : undefined);
+    const px = isWatchOnlyMode ? 0 : localTarget ? localTarget.targetPos.x : camera.position.x;
+    const py = isWatchOnlyMode ? 3.0 : localTarget ? localTarget.targetPos.y : camera.position.y;
+    const pz = isWatchOnlyMode ? -15 : localTarget ? localTarget.targetPos.z : camera.position.z;
+    const pPos: [number, number, number] = [px, py, pz];
 
     camera.getWorldDirection(camDirRef.current);
-    const isLookingTowardScreen = camDirRef.current.z < 0.65;
-    const shouldShowScreen = isWatchOnlyMode || isLookingTowardScreen;
+    const isLookingTowardScreen = camDirRef.current.z < 0.75;
+    // Hide screen ONLY when player is in the Grand Lobby behind the solid center wall (Z > 0.65 and |X| < 7.4)
+    const isBehindLobbyCenterWall =
+      !isWatchOnlyMode &&
+      pz > 0.65 &&
+      py < 5.5 &&
+      Math.abs(px) < 7.4;
+    const shouldShowScreen =
+      isWatchOnlyMode || (!isBehindLobbyCenterWall && isLookingTowardScreen);
 
     if (shouldShowScreen !== lastVisibleStateRef.current) {
       lastVisibleStateRef.current = shouldShowScreen;
       if (screenOuterWrapperRef.current) {
+        // Opacity only — never use visibility: hidden so browsers never freeze/suspend postMessage audio commands to the YouTube iframe
         screenOuterWrapperRef.current.style.opacity = shouldShowScreen ? '1' : '0';
-        screenOuterWrapperRef.current.style.visibility = shouldShowScreen ? 'visible' : 'hidden';
       }
     }
 
-    let targetVol = 100;
-    if (isWatchOnlyMode) {
-      targetVol = 100;
-    } else if (pZ >= 0.2) {
-      targetVol = 15;
-    } else if (pZ <= -4.0) {
-      targetVol = 100;
-    } else {
-      const progress = (0.2 - pZ) / (0.2 - -4.0);
-      targetVol = Math.round(15 + progress * 85);
-    }
+    const doorsOpenAmount = doorsOpenAmountRef?.current ?? 0.0;
+    const targetVol = theaterSurroundSound.updateListenerFrame(
+      camera,
+      pPos,
+      isVideoActive,
+      masterVolumeRef.current,
+      videoVolumeRef.current,
+      doorsOpenAmount,
+      isWatchOnlyMode
+    );
 
-    const rampActive =
-      antiTrollRef.current &&
-      softRampStartAtRef.current > 0 &&
-      Date.now() - softRampStartAtRef.current < 2000;
+    volumeRef.current = targetVol;
+    const effVol = getEffectiveYouTubeVolume();
 
-    if (Math.abs(targetVol - volumeRef.current) >= 2 || rampActive) {
-      volumeRef.current = targetVol;
+    if (effVol !== lastAppliedEffVolRef.current) {
+      lastAppliedEffVolRef.current = effVol;
       const player = ytPlayerRef.current;
       if (player && isPlayerReadyRef.current) {
         try {
-          player.setVolume(getEffectiveYouTubeVolume());
+          player.setVolume?.(effVol);
+          if (effVol > 0 && player.isMuted?.()) {
+            player.unMute?.();
+          }
         } catch {}
       }
     }
+
+    // Ensure active video is never stuck muted when effective volume > 0
+    if (isVideoActive && ytPlayerRef.current && isPlayerReadyRef.current) {
+      try {
+        const effVol = getEffectiveYouTubeVolume();
+        if (effVol > 0 && ytPlayerRef.current.isMuted?.()) {
+          ytPlayerRef.current.unMute?.();
+          ytPlayerRef.current.setVolume?.(effVol);
+        }
+      } catch {}
+    }
+
+    // Strict Pause Enforcement: If cinemaState is paused or in a break, prevent YouTube from auto-playing
+    if (!isVideoActive && ytPlayerRef.current && isPlayerReadyRef.current) {
+      try {
+        const pState = ytPlayerRef.current.getPlayerState?.();
+        if (pState === 1 || pState === 3) {
+          ytPlayerRef.current.pauseVideo?.();
+        }
+      } catch {}
+    }
   });
+
+  // Update surround sound mode and DynamicsCompressorNode configuration when boothState changes
+  useEffect(() => {
+    if (boothState?.audioSurroundMode) {
+      theaterSurroundSound.setSurroundMode(boothState.audioSurroundMode);
+    }
+    if (boothState) {
+      theaterSurroundSound.setDrcConfig(
+        boothState.drcEnabled ?? true,
+        boothState.drcPreset ?? 'cinema_reference'
+      );
+    }
+  }, [boothState?.audioSurroundMode, boothState?.drcEnabled, boothState?.drcPreset, boothState]);
 
   // Immediately update YouTube player volume when Master Volume, Video Volume, or Anti-Troll setting changes
   useEffect(() => {
@@ -304,13 +837,13 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       player.setVolume?.(effectiveVol);
       if (effectiveVol === 0) {
         player.mute?.();
-      } else if (!needsUserGestureUnmuteRef.current) {
+      } else {
         player.unMute?.();
       }
     } catch {}
   }, [masterVolume, videoVolume, antiTrollProtection, getEffectiveYouTubeVolume]);
 
-  // Unlock unmuted playback on the user's first mouse click or WASD / key press
+  // Unlock unmuted playback on any user interaction
   useEffect(() => {
     const unlockYouTubeAudio = () => {
       const player = ytPlayerRef.current;
@@ -324,32 +857,22 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         if (typeof player.setVolume === 'function') {
           player.setVolume(targetVol);
         }
-
-        if (needsUserGestureUnmuteRef.current) {
-          needsUserGestureUnmuteRef.current = false;
-          const state = cinemaStateRef.current;
-          if (!state.isPaused && state.playing) {
-            const pState =
-              typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
-            if ((pState === 2 || pState === 5 || pState === -1) && typeof player.playVideo === 'function') {
-              player.playVideo();
-            }
-          }
-        }
+        needsUserGestureUnmuteRef.current = false;
       } catch {}
     };
 
     window.addEventListener('pointerdown', unlockYouTubeAudio, { passive: true });
     window.addEventListener('keydown', unlockYouTubeAudio, { passive: true });
+    window.addEventListener('click', unlockYouTubeAudio, { passive: true });
     return () => {
       window.removeEventListener('pointerdown', unlockYouTubeAudio);
       window.removeEventListener('keydown', unlockYouTubeAudio);
+      window.removeEventListener('click', unlockYouTubeAudio);
     };
   }, [getEffectiveYouTubeVolume]);
 
-  // Load YouTube IFrame API once and instantiate persistent window.YT.Player after server init arrives
+  // Load YouTube IFrame API once and instantiate persistent window.YT.Player immediately on mount
   useEffect(() => {
-    if (!isServerSynced) return;
     let isCancelled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -357,34 +880,43 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       if (isCancelled || ytPlayerRef.current) return;
       const container = playerContainerRef.current;
       if (!container) {
-        pollTimer = setTimeout(() => initPlayerWhenContainerReady(YT), 50);
+        pollTimer = setTimeout(() => initPlayerWhenContainerReady(YT), 40);
         return;
       }
 
-      // Create an imperative mount element inside container so React reconciliation never touches the YT iframe
-      container.innerHTML = '';
-      const mountEl = document.createElement('div');
-      mountEl.style.width = '100%';
-      mountEl.style.height = '100%';
-      container.appendChild(mountEl);
-
       const initialState = cinemaStateRef.current;
+      const initialVid = sanitizeEmbedVideoId(initialState.videoId);
       const initialStart = Math.max(0, Math.floor(computeTargetSeconds(initialState)));
-      loadedVideoIdRef.current = initialState.videoId;
+      loadedVideoIdRef.current = initialVid;
       lastLoadOrSeekAtRef.current = Date.now();
       softRampStartAtRef.current = Date.now();
+      theaterSurroundSound.notifyVideoTransition(initialVid);
+
+      container.innerHTML = '';
+      const mountEl = document.createElement('div');
+      mountEl.style.width = `${SCREEN_CSS_PX_WIDTH}px`;
+      mountEl.style.height = `${SCREEN_CSS_PX_HEIGHT}px`;
+      mountEl.style.margin = '0';
+      mountEl.style.padding = '0';
+      mountEl.style.display = 'block';
+      container.appendChild(mountEl);
 
       ytPlayerRef.current = new YT.Player(mountEl, {
-        width: '100%',
-        height: '100%',
-        videoId: initialState.videoId,
+        width: String(SCREEN_CSS_PX_WIDTH),
+        height: String(SCREEN_CSS_PX_HEIGHT),
+        videoId: initialVid,
         playerVars: {
           autoplay: 1,
+          mute: 0,
           controls: 0,
           rel: 0,
           modestbranding: 1,
+          iv_load_policy: 3,
+          fs: 0,
+          disablekb: 1,
           playsinline: 1,
           enablejsapi: 1,
+          cc_load_policy: 0,
           start: initialStart,
           origin: window.location.origin
         },
@@ -394,12 +926,18 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
             isPlayerReadyRef.current = true;
             lastLoadOrSeekAtRef.current = Date.now();
             const p = event.target;
+            ytPlayerRef.current = p;
+            localYouTubeMediaController.attachPlayer(p);
+
             try {
               const iframeEl = p.getIframe?.();
               if (iframeEl) {
-                iframeEl.style.width = '100%';
-                iframeEl.style.height = '100%';
+                iframeEl.style.width = `${SCREEN_CSS_PX_WIDTH}px`;
+                iframeEl.style.height = `${SCREEN_CSS_PX_HEIGHT}px`;
+                iframeEl.style.margin = '0';
+                iframeEl.style.padding = '0';
                 iframeEl.style.border = '0';
+                iframeEl.style.display = 'block';
                 iframeEl.setAttribute(
                   'allow',
                   'microphone; camera; autoplay; encrypted-media; picture-in-picture'
@@ -408,88 +946,129 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
             } catch {}
 
             const state = cinemaStateRef.current;
+            const cleanTargetVid = sanitizeEmbedVideoId(state.videoId);
             const targetVol = getEffectiveYouTubeVolume();
             const targetSec = Math.max(0, Math.floor(computeTargetSeconds(state)));
 
             try {
-              // If videoId changed while the iframe was booting, load the authoritative videoId
-              if (state.videoId && state.videoId !== loadedVideoIdRef.current) {
-                loadedVideoIdRef.current = state.videoId;
+              if (cleanTargetVid && cleanTargetVid !== loadedVideoIdRef.current) {
+                loadedVideoIdRef.current = cleanTargetVid;
                 lastLoadOrSeekAtRef.current = Date.now();
                 softRampStartAtRef.current = Date.now();
+                theaterSurroundSound.notifyVideoTransition(cleanTargetVid);
                 p.loadVideoById({
-                  videoId: state.videoId,
+                  videoId: cleanTargetVid,
                   startSeconds: targetSec
                 });
               }
 
-              p.setVolume(targetVol);
+              p.setVolume?.(targetVol);
               if (targetVol > 0) {
-                p.unMute();
+                p.unMute?.();
               } else {
                 p.mute?.();
               }
 
-              if (state.isPaused || !state.playing) {
+              if (!state.isPaused && state.playing && !state.scheduledBreak?.isActive) {
+                p.playVideo?.();
+              } else {
                 p.pauseVideo?.();
               }
 
-              // Only fall back to muted play if browser blocked unmuted autoplay (player still in -1 or 5)
               setTimeout(() => {
                 if (isCancelled || !isPlayerReadyRef.current) return;
                 try {
+                  const st = cinemaStateRef.current;
+                  if (st.isPaused || !st.playing || st.scheduledBreak?.isActive) {
+                    p.pauseVideo?.();
+                    return;
+                  }
+                  const effVol = getEffectiveYouTubeVolume();
+                  if (effVol > 0) {
+                    p.unMute?.();
+                    p.setVolume?.(effVol);
+                  }
                   const currentPState = p.getPlayerState?.();
-                  if (
-                    !cinemaStateRef.current.isPaused &&
-                    cinemaStateRef.current.playing &&
-                    (currentPState === -1 || currentPState === 5)
-                  ) {
-                    needsUserGestureUnmuteRef.current = true;
-                    p.mute?.();
+                  const dur = Number(p.getDuration?.()) || 0;
+                  const curTime = Number(p.getCurrentTime?.()) || 0;
+                  if (dur > 5 && (curTime >= dur - 1 || currentPState === 0)) {
+                    const wrappedSec =
+                      Math.floor(computeTargetSeconds(st)) % Math.max(1, Math.floor(dur));
+                    p.seekTo?.(wrappedSec, true);
+                    p.playVideo?.();
+                  } else if (currentPState === -1 || currentPState === 2 || currentPState === 5) {
                     p.playVideo?.();
                   }
                 } catch {}
-              }, 1500);
+              }, 700);
             } catch {}
           },
           onStateChange: (event: any) => {
             if (isCancelled) return;
             const p = event.target;
+            isPlayerReadyRef.current = true;
+            ytPlayerRef.current = p;
+            localYouTubeMediaController.attachPlayer(p);
             const YTState = window.YT?.PlayerState;
 
             if (event.data === (YTState ? YTState.PLAYING : 1)) {
               try {
+                const st = cinemaStateRef.current;
+                if (st.isPaused || !st.playing || st.scheduledBreak?.isActive) {
+                  p.pauseVideo?.();
+                  return;
+                }
+
                 const targetVol = getEffectiveYouTubeVolume();
                 p.setVolume?.(targetVol);
-                if (!needsUserGestureUnmuteRef.current && targetVol > 0) {
+                if (targetVol > 0) {
                   p.unMute?.();
                 }
 
-                const videoData = p.getVideoData?.();
-                const currentPlayingId = videoData?.video_id || loadedVideoIdRef.current;
+                // Refresh available Caption (CC) and Audio/Dubbing tracks for the active video
+                localYouTubeMediaController.refreshAvailableTracks();
+                localYouTubeMediaController.applyAllPreferencesToPlayer();
+
                 const dur = Number(p.getDuration?.()) || 0;
-                if (
-                  dur > 5 &&
-                  onVideoDuration &&
-                  currentPlayingId === cinemaStateRef.current.videoId
-                ) {
-                  onVideoDuration(cinemaStateRef.current.videoId, dur);
+                if (dur > 5 && onVideoDurationRef.current) {
+                  onVideoDurationRef.current(cinemaStateRef.current.videoId, dur);
                 }
               } catch {}
             }
 
             if (event.data === (YTState ? YTState.ENDED : 0)) {
               const timeSinceLoad = Date.now() - lastLoadOrSeekAtRef.current;
-              const videoData = p.getVideoData?.();
-              const endedVideoId = videoData?.video_id || loadedVideoIdRef.current;
-              if (
-                timeSinceLoad > 4000 &&
-                onVideoEnded &&
-                endedVideoId === cinemaStateRef.current.videoId
-              ) {
-                onVideoEnded(cinemaStateRef.current.videoId);
+              const dur = Number(p.getDuration?.()) || 0;
+              // If video ended immediately upon load because startSeconds exceeded duration, wrap to valid timestamp
+              if (timeSinceLoad <= 4000 && dur > 5) {
+                try {
+                  const wrappedSec =
+                    Math.floor(computeTargetSeconds(cinemaStateRef.current)) %
+                    Math.max(1, Math.floor(dur));
+                  lastLoadOrSeekAtRef.current = Date.now();
+                  p.seekTo?.(wrappedSec, true);
+                  if (!cinemaStateRef.current.isPaused && cinemaStateRef.current.playing) {
+                    p.playVideo?.();
+                  }
+                } catch {}
+                return;
+              }
+              if (timeSinceLoad > 4000 && onVideoEndedRef.current) {
+                onVideoEndedRef.current(cinemaStateRef.current.videoId);
               }
             }
+          },
+          onError: () => {
+            if (isCancelled) return;
+            // Automatically recover if a video is age-restricted or embed-disabled (error 101 / 150)
+            try {
+              const p = ytPlayerRef.current;
+              if (p && loadedVideoIdRef.current !== 'eRsGyueVLvQ') {
+                loadedVideoIdRef.current = 'eRsGyueVLvQ';
+                lastLoadOrSeekAtRef.current = Date.now();
+                p.loadVideoById({ videoId: 'eRsGyueVLvQ', startSeconds: 0 });
+              }
+            } catch {}
           }
         }
       });
@@ -503,7 +1082,8 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       isCancelled = true;
       if (pollTimer) clearTimeout(pollTimer);
     };
-  }, [isServerSynced, computeTargetSeconds, getEffectiveYouTubeVolume, onVideoDuration, onVideoEnded]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // Handle videoId changes or play/pause updates without destroying the YT.Player instance
   useEffect(() => {
@@ -511,56 +1091,67 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     if (!player || !isPlayerReadyRef.current) return;
 
     const targetSec = Math.max(0, Math.floor(computeTargetSeconds(cinemaState)));
+    const cleanVid = sanitizeEmbedVideoId(cinemaState.videoId);
 
-    if (cinemaState.videoId && cinemaState.videoId !== loadedVideoIdRef.current) {
-      loadedVideoIdRef.current = cinemaState.videoId;
+    if (cleanVid && cleanVid !== loadedVideoIdRef.current) {
+      loadedVideoIdRef.current = cleanVid;
       lastLoadOrSeekAtRef.current = Date.now();
       softRampStartAtRef.current = Date.now();
+      theaterSurroundSound.notifyVideoTransition(cleanVid);
       try {
         player.loadVideoById({
-          videoId: cinemaState.videoId,
+          videoId: cleanVid,
           startSeconds: targetSec
         });
         const targetVol = getEffectiveYouTubeVolume();
         player.setVolume?.(targetVol);
-        if (!needsUserGestureUnmuteRef.current && targetVol > 0) {
+        if (targetVol > 0) {
           player.unMute?.();
         }
-        if (cinemaState.isPaused || !cinemaState.playing) {
+        if (cinemaState.isPaused || !cinemaState.playing || cinemaState.scheduledBreak?.isActive) {
+          player.pauseVideo?.();
           setTimeout(() => {
             try {
-              player.pauseVideo?.();
+              if (
+                cinemaStateRef.current.isPaused ||
+                !cinemaStateRef.current.playing ||
+                cinemaStateRef.current.scheduledBreak?.isActive
+              ) {
+                player.pauseVideo?.();
+              }
             } catch {}
           }, 400);
         } else {
           setTimeout(() => {
-            if (!isPlayerReadyRef.current || loadedVideoIdRef.current !== cinemaState.videoId) {
+            if (!isPlayerReadyRef.current || loadedVideoIdRef.current !== cleanVid) {
               return;
             }
             try {
+              const effVol = getEffectiveYouTubeVolume();
+              if (effVol > 0) {
+                player.unMute?.();
+                player.setVolume?.(effVol);
+              }
               const pState = player.getPlayerState?.();
               if (
                 !cinemaStateRef.current.isPaused &&
                 cinemaStateRef.current.playing &&
-                (pState === -1 || pState === 5)
+                (pState === -1 || pState === 2 || pState === 5)
               ) {
-                needsUserGestureUnmuteRef.current = true;
-                player.mute?.();
                 player.playVideo?.();
               }
             } catch {}
-          }, 1600);
+          }, 900);
         }
       } catch {}
     } else {
       syncPlayerWithServer(false);
     }
   }, [
-    cinemaState.videoId,
-    cinemaState.playing,
-    cinemaState.isPaused,
+    cinemaState,
     computeTargetSeconds,
     getEffectiveYouTubeVolume,
+    sanitizeEmbedVideoId,
     syncPlayerWithServer
   ]);
 
@@ -572,67 +1163,138 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
 
   return (
     <group>
-      {/* 1. Hardware WebGL Depth-Buffer Cutout Plane at [0, 4.35, -29.2] */}
-      {/* Punches alpha = 0.0 into the WebGL canvas ONLY where the screen is unobstructed by 3D props! */}
+      {/* 1. Matte Black Acoustic Backing Wall Behind Screen Frame at Z = -26.0 */}
       <mesh
-        position={SCREEN_POS}
-        geometry={SCREEN_CUTOUT_GEO}
-        material={SCREEN_CUTOUT_MAT}
-        renderOrder={-1000}
-      />
-
-      {/* 2. Solid Black 3D Mesh Screen Frame Right Behind the Screen at [0, 4.35, -29.32] */}
-      <mesh
-        position={[0, 4.35, -29.32]}
+        position={[0, 7.5, -26.0]}
         geometry={SCREEN_BACKING_GEO}
         material={SCREEN_BACKING_MAT}
       />
 
-      {/* Outer Metallic Cinema Bezel Frame at [0, 4.35, -29.40] */}
+      {/* Concave Upper & Lower Curved IMAX Acoustic Masking Borders (Cleanly framing Y = 1.65..13.35) */}
       <mesh
-        position={[0, 4.35, -29.4]}
-        geometry={SCREEN_BEZEL_GEO}
-        material={SCREEN_BEZEL_MAT}
-      />
-
-      {/* 3. Static 3D Plane YouTube Screen Locked at [0, 4.35, -29.2] in Underlay Portal Behind Canvas */}
-      <Html
-        transform
-        fullScreenMode={isWatchOnlyMode}
-        portal={screenPortalRef as React.MutableRefObject<HTMLElement | null>}
-        position={SCREEN_POS}
-        rotation={[0, 0, 0]}
-        distanceFactor={7.0}
-        style={{
-          width: isWatchOnlyMode ? '100vw' : '640px',
-          height: isWatchOnlyMode ? '100vh' : '360px',
-          backgroundColor: '#000000',
-          overflow: 'hidden',
-          userSelect: 'none',
-          pointerEvents: 'none'
-        }}
+        position={[0, 13.68, 8.0]}
+        geometry={CURVED_BORDER_GEO}
+        material={ACOUSTIC_MATTE_FRAME_MAT}
       >
-        <div
-          ref={screenOuterWrapperRef}
-          className="relative w-full h-full bg-black flex flex-col items-center justify-center select-none"
+        <meshStandardMaterial color="#09090d" roughness={0.9} metalness={0.1} side={THREE.DoubleSide} />
+      </mesh>
+      <mesh
+        position={[0, 1.32, 8.0]}
+        geometry={CURVED_BORDER_GEO}
+        material={ACOUSTIC_MATTE_FRAME_MAT}
+      >
+        <meshStandardMaterial color="#09090d" roughness={0.9} metalness={0.1} side={THREE.DoubleSide} />
+      </mesh>
+
+      {/* Curved IMAX Side Acoustic Wing Baffles */}
+      <mesh
+        position={[-11.15, 7.5, -25.45]}
+        rotation={[0, 0.28, 0]}
+        material={ACOUSTIC_MATTE_FRAME_MAT}
+      >
+        <boxGeometry args={[1.45, 12.6, 0.32]} />
+      </mesh>
+      <mesh
+        position={[11.15, 7.5, -25.45]}
+        rotation={[0, -0.28, 0]}
+        material={ACOUSTIC_MATTE_FRAME_MAT}
+      >
+        <boxGeometry args={[1.45, 12.6, 0.32]} />
+      </mesh>
+
+      {/* Subtle Curved IMAX Rim Glow Strip Along Bottom Stage Lip */}
+      <mesh position={[0, 0.78, -25.55]} rotation={[-Math.PI / 2, 0, 0]}>
+        <planeGeometry args={[20.8, 0.75]} />
+        <meshBasicMaterial
+          ref={curvedRimGlowMatRef}
+          color="#38bdf8"
+          transparent
+          opacity={0.18}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+        />
+      </mesh>
+
+      {/* 2. Custom Vertex-Color GI Floor & Bed Bounce Wash */}
+      <mesh
+        position={[0, 0.03, -15.5]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        geometry={QUEST_CUSTOM_GI_GEO}
+      >
+        <meshBasicMaterial
+          ref={ltcgiBedGlowMatRef}
+          vertexColors
+          color="#38bdf8"
+          transparent
+          opacity={0.16}
+          blending={THREE.AdditiveBlending}
+          depthWrite={false}
+        />
+      </mesh>
+
+      {/* 3. Single Central Screen-Bounce PointLight (Maximum 2 dynamic lights total in auditorium) */}
+      {!isLowPowerDevice && (
+        <pointLight
+          ref={ltcgiCenterLightRef}
+          position={[0, 6.2, -22.0]}
+          intensity={cinemaState.playing ? 24 : 5}
+          distance={26}
+          decay={1.6}
+          color="#38bdf8"
+        />
+      )}
+
+      {/* 4. Hardware Depth-Buffer Alpha Cutout Screen at Z = -25.72 with Coplanar CSS3D SafeHtml */}
+      <group position={[0, 7.5, -25.80]}>
+        <mesh position={[0, 0, 0.08]} renderOrder={9999} material={SCREEN_CUTOUT_MAT}>
+          <planeGeometry args={[SCREEN_WIDTH, SCREEN_HEIGHT]} />
+        </mesh>
+
+        <Html
+          transform
+          fullScreenMode={isWatchOnlyMode}
+          portal={screenPortalRef as React.RefObject<HTMLElement | null>}
+          position={[0, 0, 0.08]}
+          rotation={[0, 0, 0]}
+          distanceFactor={SCREEN_DISTANCE_FACTOR}
+          pointerEvents="none"
           style={{
-            opacity: 1,
-            visibility: 'visible',
-            pointerEvents: 'none',
-            transition: 'opacity 120ms ease-out'
+            width: `${SCREEN_CSS_PX_WIDTH}px`,
+            height: `${SCREEN_CSS_PX_HEIGHT}px`,
+            margin: 0,
+            padding: 0,
+            backgroundColor: '#000000',
+            overflow: 'hidden',
+            pointerEvents: 'none'
           }}
         >
-          <div ref={playerContainerRef} className="w-full h-full border-0 pointer-events-none" />
-        </div>
-      </Html>
-
-      {/* 4. Lightweight Screen Bounce Glow on Stage Floor */}
-      <pointLight
-        position={[0, 3.2, -26.8]}
-        intensity={cinemaState.playing ? 20 : 6}
-        distance={18}
-        color="#93c5fd"
-      />
+          <div
+            ref={screenOuterWrapperRef}
+            style={{
+              width: '100%',
+              height: '100%',
+              margin: 0,
+              padding: 0,
+              backgroundColor: '#000000',
+              overflow: 'hidden',
+              pointerEvents: 'none'
+            }}
+          >
+            <div
+              ref={playerContainerRef}
+              style={{
+                width: '100%',
+                height: '100%',
+                margin: 0,
+                padding: 0,
+                border: 0,
+                pointerEvents: 'none'
+              }}
+            />
+          </div>
+        </Html>
+      </group>
     </group>
   );
 };
+

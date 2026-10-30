@@ -6,6 +6,12 @@ export type AuthAccessMode = 'open_access' | 'strict_whitelist';
 export type QueueControlMode = 'public' | 'staff_only';
 
 export type AvatarArchetype =
+  | 'street_hoodie'
+  | 'varsity_jacket'
+  | 'cinema_suit'
+  | 'cozy_oversized'
+  | 'techwear_vest'
+  // Legacy compatibility
   | 'classic_minimal'
   | 'cinema_pro'
   | 'neo_cyber'
@@ -21,20 +27,61 @@ export type AvatarOutfitStyle =
   | 'casual_hoodie'
   | 'cinema_tuxedo'
   | 'neon_cyber_jacket'
-  | 'varsity_jacket';
+  | 'varsity_jacket'
+  | string;
+
+export type AvatarPresetId =
+  | 'blocky_builder'
+  | 'blocky_explorer'
+  | 'brick_classic'
+  | 'cyber_runner'
+  | 'star_plumber'
+  | 'tomb_adventurer';
+
+export type AvatarHairStyle =
+  | 'none'
+  | 'textured_quiff'
+  | 'soft_bob'
+  | 'long_ponytail'
+  | 'curly_afro_puff'
+  | 'messy_fringe'
+  | 'wavy_curtains'
+  | 'space_buns'
+  // Legacy compatibility
+  | 'short'
+  | 'spiky'
+  | 'long';
 
 export type AvatarHeadwear =
   | 'none'
-  | 'cinema_glasses'
+  | 'baseball_cap'
+  | 'cozy_beanie'
+  | 'forehead_3d_glasses'
+  | 'headphones'
   | 'crown'
+  // Legacy compatibility
+  | 'cinema_glasses'
   | 'wizard_hat'
   | 'gaming_headset'
   | 'cowboy_hat'
-  | 'cap'
-  | 'headphones';
+  | 'cap';
+
+export type AvatarEyewear =
+  | 'none'
+  | 'retro_3d_glasses'
+  | 'wayfarer_sunglasses'
+  | 'round_wire_glasses'
+  | 'cyber_visor'
+  | string;
 
 export type AvatarBackBling =
   | 'none'
+  | 'mini_backpack'
+  | 'popcorn_bucket_pack'
+  | 'cape'
+  | 'guitar_case'
+  | 'angel_cyber_wings'
+  // Legacy compatibility
   | 'neon_wings'
   | 'jetpack'
   | 'katana_blades'
@@ -52,6 +99,36 @@ export type EmoteName =
 
 export type CinemaLightingMode = 'auto' | 'cinema_dim' | 'concert_mode' | 'maintenance';
 
+export type SurroundSoundMode = 'stereo' | 'surround_5_1' | 'surround_7_1';
+
+export type DrcPreset = 'cinema_reference' | 'night_normalize' | 'max_limiter';
+
+export type SideDoorsMode = 'auto' | 'locked_open' | 'locked_closed';
+
+export interface BoothControlState {
+  lightingOverride: 'auto' | 'dim' | 'intermission' | 'bright';
+  ltcgiIntensity: number; // 0.0 to 1.0
+  audioSurroundMode: SurroundSoundMode;
+  drcEnabled: boolean;
+  drcPreset: DrcPreset;
+  projectorBeamIntensity: number; // 0.0 to 1.0 (0 = off for open balcony sightline)
+  doorsLocked: boolean;
+  doorsMode?: SideDoorsMode;
+  autoPlayNext: boolean;
+}
+
+export const DEFAULT_BOOTH_CONTROL_STATE: BoothControlState = {
+  lightingOverride: 'auto',
+  ltcgiIntensity: 0.85,
+  audioSurroundMode: 'surround_7_1',
+  drcEnabled: true,
+  drcPreset: 'cinema_reference',
+  projectorBeamIntensity: 0.0,
+  doorsLocked: false,
+  doorsMode: 'auto',
+  autoPlayNext: true
+};
+
 export interface ServerSettings {
   authMode: AuthAccessMode;
   queueControlMode: QueueControlMode;
@@ -60,15 +137,21 @@ export interface ServerSettings {
 }
 
 export interface AvatarConfig {
+  characterType?: 'custom' | 'preset';
+  gender?: 'male' | 'female';
+  presetId?: AvatarPresetId;
   archetype?: AvatarArchetype;
   outfitStyle?: AvatarOutfitStyle;
+  skinTone?: string;
   skinColor: string;
   outfitColor: string;
-  hairStyle: 'none' | 'short' | 'spiky' | 'long';
+  accentColor?: string;
+  hairStyle: AvatarHairStyle;
   hairColor: string;
   headwear: AvatarHeadwear;
+  eyewear?: AvatarEyewear;
   backBling?: AvatarBackBling;
-  expression: 'happy' | 'cool' | 'robot_visor';
+  expression: 'happy' | 'cool' | 'robot_visor' | string;
   customGlbUrl?: string;
 }
 
@@ -89,21 +172,27 @@ export interface AudioSettings {
 export type MicPermissionState = 'prompt' | 'granted' | 'denied' | 'no_device';
 
 export const DEFAULT_AVATAR_CONFIG: AvatarConfig = {
-  archetype: 'classic_minimal',
-  outfitStyle: 'casual_hoodie',
+  characterType: 'custom',
+  gender: 'male',
+  presetId: undefined,
+  archetype: 'street_hoodie',
+  outfitStyle: '#f4f4f6',
+  skinTone: '#fcd34d',
   skinColor: '#fcd34d',
   outfitColor: '#e50914',
-  hairStyle: 'short',
+  accentColor: '#f4f4f6',
+  hairStyle: 'textured_quiff',
   hairColor: '#1e293b',
-  headwear: 'cinema_glasses',
+  headwear: 'none',
+  eyewear: 'retro_3d_glasses',
   backBling: 'none',
-  expression: 'happy',
+  expression: 'retro_3d_glasses',
   customGlbUrl: ''
 };
 
 export const DEFAULT_AUDIO_SETTINGS: AudioSettings = {
   masterVolume: 1.0,
-  videoVolume: 0.85,
+  videoVolume: 1.0,
   antiTrollProtection: true,
   selectedDeviceId: '',
   inputMode: 'voice_activity',
@@ -124,6 +213,7 @@ export interface MutablePlayerTarget {
   targetRot: number;
   isWalking: boolean;
   isSitting: boolean;
+  isBed?: boolean;
   seatId?: string;
   activeEmote?: EmoteName | null;
 }
@@ -144,6 +234,7 @@ export interface PlayerState {
   rotation: number;
   isWalking?: boolean;
   isSitting: boolean;
+  isBed?: boolean;
   seatId?: string;
   zone?: 'Lobby' | 'Corridor' | 'Theater';
   activeEmote?: EmoteName | null;
@@ -165,6 +256,13 @@ export interface ScheduledBreakState {
   isActive: boolean;
   breakStartedAt?: number;
   breakEndsAt?: number;
+}
+
+export interface TheaterOccupancy {
+  auditoriumSeated: number;
+  auditoriumStanding: number;
+  lobbyWandering: number;
+  total: number;
 }
 
 export interface CinemaState {
@@ -211,6 +309,8 @@ export interface SeatInfo {
   col: number;
   position: [number, number, number];
   rotation: number;
+  isBed?: boolean;
+  label?: string;
   occupiedBy?: string;
 }
 

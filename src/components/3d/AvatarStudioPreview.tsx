@@ -1,8 +1,17 @@
-import React, { useRef, useState } from 'react';
+import React, { useRef, useMemo } from 'react';
 import { Canvas, useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
 import { PlayerAvatar } from './PlayerAvatar';
 import { AvatarConfig, PlayerState } from '../../types/cinema';
+
+const STUDIO_FLOOR_GEO = new THREE.CircleGeometry(1.15, 32);
+const STUDIO_FLOOR_MAT = new THREE.MeshLambertMaterial({ color: '#141417' });
+const STUDIO_RING_GEO = new THREE.RingGeometry(1.13, 1.15, 32);
+const STUDIO_RING_MAT = new THREE.MeshBasicMaterial({
+  color: '#ffffff',
+  transparent: true,
+  opacity: 0.08
+});
 
 interface AvatarStudioPreviewProps {
   avatarConfig: AvatarConfig;
@@ -14,12 +23,12 @@ function StudioScene({
   avatarConfig,
   speakingLevel = 0,
   isSpeaking = false,
-  rotationY
+  rotationYRef
 }: {
   avatarConfig: AvatarConfig;
   speakingLevel?: number;
   isSpeaking?: boolean;
-  rotationY: number;
+  rotationYRef: React.MutableRefObject<number>;
 }) {
   const rootGroup = useRef<THREE.Group>(null);
 
@@ -27,40 +36,46 @@ function StudioScene({
     if (rootGroup.current) {
       rootGroup.current.rotation.y = THREE.MathUtils.damp(
         rootGroup.current.rotation.y,
-        rotationY,
+        rotationYRef.current,
         14,
-        delta
+        Math.min(delta, 0.05)
       );
     }
   });
 
-  const dummyPlayer: PlayerState = {
-    id: 'preview-player',
-    username: 'Preview',
-    color: avatarConfig.outfitColor,
-    avatarConfig,
-    position: [0, 0, 0],
-    rotation: 0,
-    isSitting: false
-  };
+  const dummyPlayer: PlayerState = useMemo(
+    () => ({
+      id: 'preview-player',
+      username: 'Preview',
+      color: avatarConfig.outfitColor,
+      avatarConfig,
+      position: [0, 0, 0],
+      rotation: 0,
+      isSitting: false
+    }),
+    [avatarConfig]
+  );
 
   return (
     <>
-      <ambientLight intensity={0.95} color="#ffffff" />
-      <directionalLight position={[3, 4, 3]} intensity={1.7} color="#fff7ed" />
-      <directionalLight position={[-3, 2, 2]} intensity={0.85} color="#e2e8f0" />
-      <directionalLight position={[0, 4, -4]} intensity={1.9} color="#ffffff" />
+      <ambientLight intensity={1.05} color="#ffffff" />
+      <directionalLight position={[3, 4, 3]} intensity={1.65} color="#fff7ed" />
+      <directionalLight position={[-3, 2, 2]} intensity={0.8} color="#e2e8f0" />
 
       <group ref={rootGroup} position={[0, -0.88, 0]}>
         {/* Neutral Matte Dark Studio Floor Disc */}
-        <mesh position={[0, -0.01, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <circleGeometry args={[1.15, 48]} />
-          <meshStandardMaterial color="#141417" roughness={0.85} metalness={0.05} />
-        </mesh>
-        <mesh position={[0, 0.002, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[1.13, 1.15, 48]} />
-          <meshBasicMaterial color="#ffffff" transparent opacity={0.08} />
-        </mesh>
+        <mesh
+          position={[0, -0.01, 0]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          geometry={STUDIO_FLOOR_GEO}
+          material={STUDIO_FLOOR_MAT}
+        />
+        <mesh
+          position={[0, 0.002, 0]}
+          rotation={[-Math.PI / 2, 0, 0]}
+          geometry={STUDIO_RING_GEO}
+          material={STUDIO_RING_MAT}
+        />
 
         <PlayerAvatar
           player={dummyPlayer}
@@ -75,54 +90,61 @@ function StudioScene({
   );
 }
 
-export const AvatarStudioPreview: React.FC<AvatarStudioPreviewProps> = ({
-  avatarConfig,
-  speakingLevel = 0,
-  isSpeaking = false
-}) => {
-  const [rotationY, setRotationY] = useState(0);
-  const isDragging = useRef(false);
-  const prevMouseX = useRef(0);
+export const AvatarStudioPreview: React.FC<AvatarStudioPreviewProps> = React.memo(
+  ({ avatarConfig, speakingLevel = 0, isSpeaking = false }) => {
+    const rotationYRef = useRef(0);
+    const isDragging = useRef(false);
+    const prevMouseX = useRef(0);
 
-  const handlePointerDown = (e: React.PointerEvent) => {
-    isDragging.current = true;
-    prevMouseX.current = e.clientX;
-    (e.target as HTMLElement).setPointerCapture(e.pointerId);
-  };
+    const handlePointerDown = (e: React.PointerEvent) => {
+      isDragging.current = true;
+      prevMouseX.current = e.clientX;
+      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+    };
 
-  const handlePointerMove = (e: React.PointerEvent) => {
-    if (!isDragging.current) return;
-    const deltaX = e.clientX - prevMouseX.current;
-    prevMouseX.current = e.clientX;
-    setRotationY((prev) => prev + deltaX * 0.015);
-  };
+    const handlePointerMove = (e: React.PointerEvent) => {
+      if (!isDragging.current) return;
+      const deltaX = e.clientX - prevMouseX.current;
+      prevMouseX.current = e.clientX;
+      rotationYRef.current += deltaX * 0.015;
+    };
 
-  const handlePointerUp = (e: React.PointerEvent) => {
-    isDragging.current = false;
-    try {
-      (e.target as HTMLElement).releasePointerCapture(e.pointerId);
-    } catch {}
-  };
+    const handlePointerUp = (e: React.PointerEvent) => {
+      isDragging.current = false;
+      try {
+        (e.target as HTMLElement).releasePointerCapture(e.pointerId);
+      } catch {}
+    };
 
-  return (
-    <div
-      className="relative w-full h-full min-h-[280px] bg-[#0c0c0e] overflow-hidden cursor-grab active:cursor-grabbing select-none"
-      onPointerDown={handlePointerDown}
-      onPointerMove={handlePointerMove}
-      onPointerUp={handlePointerUp}
-      onPointerCancel={handlePointerUp}
-    >
-      <Canvas
-        camera={{ position: [0, 0.8, 2.75], fov: 40 }}
-        className="w-full h-full"
+    return (
+      <div
+        className="relative w-full h-full min-h-[280px] bg-[#0c0c0e] overflow-hidden cursor-grab active:cursor-grabbing select-none"
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerUp}
       >
-        <StudioScene
-          avatarConfig={avatarConfig}
-          speakingLevel={speakingLevel}
-          isSpeaking={isSpeaking}
-          rotationY={rotationY}
-        />
-      </Canvas>
-    </div>
-  );
-};
+        <Canvas
+          dpr={[1, 1.15]}
+          shadows={false}
+          gl={{
+            antialias: false,
+            powerPreference: 'high-performance',
+            stencil: false,
+            depth: true
+          }}
+          camera={{ position: [0, 0.8, 2.75], fov: 40 }}
+          className="w-full h-full"
+        >
+          <StudioScene
+            avatarConfig={avatarConfig}
+            speakingLevel={speakingLevel}
+            isSpeaking={isSpeaking}
+            rotationYRef={rotationYRef}
+          />
+        </Canvas>
+      </div>
+    );
+  }
+);
+

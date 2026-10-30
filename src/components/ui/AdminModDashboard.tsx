@@ -1175,28 +1175,28 @@ export const ScheduledBreakCountdownOverlay: React.FC<{
 
   return (
     <div className="fixed top-16 left-1/2 -translate-x-1/2 z-40 pointer-events-auto select-none">
-      <div className="px-5 py-3 rounded-2xl bg-slate-950/90 border border-amber-400/50 backdrop-blur-xl shadow-2xl flex items-center gap-4 text-white">
-        <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 text-lg shrink-0">
+      <div className="px-5 py-3 rounded-2xl bg-slate-950/95 border border-amber-400/60 backdrop-blur-xl shadow-2xl flex items-center gap-4 text-white">
+        <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 text-xl shrink-0 animate-bounce">
           🍿
         </div>
         <div>
           <div className="flex items-center gap-2">
             <span className="text-xs font-black uppercase tracking-wider text-amber-400">
-              Scheduled Intermission Break
+              Sinema Molası • Intermission
             </span>
-            <span className="px-2 py-0.5 rounded-md bg-amber-500/25 border border-amber-400/40 font-mono text-xs font-black text-amber-200">
+            <span className="px-2 py-0.5 rounded-md bg-amber-500/25 border border-amber-400/50 font-mono text-sm font-black text-amber-200">
               {String(mins).padStart(2, '0')}:{String(secs).padStart(2, '0')}
             </span>
           </div>
-          <p className="text-xs text-slate-300 mt-0.5">{sb.reason}</p>
+          <p className="text-xs text-slate-300 mt-0.5 font-medium">{sb.reason || 'Mısır & İçecek Molası'}</p>
         </div>
-        {isStaff && onEndBreakEarly && (
+        {onEndBreakEarly && (
           <button
             type="button"
             onClick={onEndBreakEarly}
-            className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition cursor-pointer"
+            className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition cursor-pointer shadow-md"
           >
-            Resume Movie Now
+            Arayı Bitir ve Devam Et
           </button>
         )}
       </div>

@@ -1,9 +1,20 @@
 import React, { useEffect, useRef } from 'react';
 import { useFrame, useThree } from '@react-three/fiber';
 import * as THREE from 'three';
-import { checkPlayerCollision, getFloorHeight, SEATS_CONFIG, POPCORN_BUCKET_WORLD_POS } from './CinemaMap';
+import {
+  checkPlayerCollision,
+  getFloorHeight,
+  SEATS_CONFIG,
+  POPCORN_BUCKET_WORLD_POS,
+  BOOTH_CONSOLE_WORLD_POS,
+  BOOTH_ACCESS_LOWER_POS,
+  BOOTH_ACCESS_UPPER_POS,
+  boothConsoleAimController
+} from './CinemaMap';
 import { SeatInfo, MutablePlayerTarget } from '../../types/cinema';
-import { playSitSound } from '../../audio/soundEffects';
+import { playSitSound, playChimeSound } from '../../audio/soundEffects';
+
+export type BoothProximityHint = 'console' | 'enter_booth' | 'exit_booth' | string | null;
 
 interface PlayerControllerProps {
   selfId: string;
@@ -16,6 +27,7 @@ interface PlayerControllerProps {
     rotation: number;
     isWalking: boolean;
     isSitting: boolean;
+    isBed?: boolean;
     seatId?: string;
   }) => void;
   isSeated: boolean;
@@ -23,6 +35,7 @@ interface PlayerControllerProps {
   isWatchOnlyMode?: boolean;
   onSitToggle: (seat?: SeatInfo | null) => void;
   onPopcornInteract?: () => void;
+  onBoothConsoleInteract?: () => void;
   onOpenEmojiRadial?: (open: boolean) => void;
   isEmojiRadialOpen?: boolean;
   onCancelEmote?: () => void;
@@ -35,10 +48,11 @@ interface PlayerControllerProps {
   onToggleFullscreen?: () => void;
   onNearSeatHint?: (nearSeat: SeatInfo | null) => void;
   onNearPopcornHint?: (isNear: boolean) => void;
+  onNearBoothHint?: (hint: BoothProximityHint) => void;
 }
 
 const SEATED_MAX_YAW = THREE.MathUtils.degToRad(85);
-const SEATED_MAX_PITCH = THREE.MathUtils.degToRad(45);
+const SEATED_MAX_PITCH = THREE.MathUtils.degToRad(52);
 
 export const PlayerController: React.FC<PlayerControllerProps> = ({
   selfId,
@@ -52,6 +66,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
   isWatchOnlyMode = false,
   onSitToggle,
   onPopcornInteract,
+  onBoothConsoleInteract,
   onOpenEmojiRadial,
   isEmojiRadialOpen = false,
   onCancelEmote,
@@ -63,7 +78,8 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
   onPointerLockChangeState,
   onToggleFullscreen,
   onNearSeatHint,
-  onNearPopcornHint
+  onNearPopcornHint,
+  onNearBoothHint
 }) => {
   const { camera, gl } = useThree();
 
@@ -93,6 +109,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
   const lastNearSeatId = useRef<string | null>(null);
   const lastNearPopcorn = useRef<boolean>(false);
+  const lastNearBoothHint = useRef<BoothProximityHint>(null);
 
   const wasSeated = useRef(false);
   const lastSeatedId = useRef<string | null>(null);
@@ -109,21 +126,28 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
   isWatchOnlyModeRef.current = isWatchOnlyMode;
   hasActiveEmoteRef.current = hasActiveEmote;
 
-  // Helper to immediately clear all held movement keys & velocity so player never gets stuck moving
   const clearAllMovementKeys = () => {
     keys.current = {};
     isMouseDown.current = false;
     vel.current.set(0, 0, 0);
   };
 
-  // Clear held keys whenever chat, modal, or emote wheel opens
   useEffect(() => {
     if (isChatFocused || isModalOpen || isEmojiRadialOpen) {
       clearAllMovementKeys();
     }
   }, [isChatFocused, isModalOpen, isEmojiRadialOpen]);
 
-  // Keyboard navigation & interaction ([B] for Emote Wheel, [E] single press for Sit / Popcorn, [Space] to stand)
+  // Clean up stale selfId keys in playersRef upon reconnect, while keeping '__local__' alive
+  const prevSelfIdRef = useRef<string>(selfId);
+  useEffect(() => {
+    if (prevSelfIdRef.current && prevSelfIdRef.current !== selfId) {
+      delete playersRef.current[prevSelfIdRef.current];
+    }
+    prevSelfIdRef.current = selfId;
+  }, [selfId, playersRef]);
+
+  // Keyboard navigation & interaction ([B] for Emote Wheel, [E] for Sit / Bed / Booth Console / Popcorn, [Space] to stand)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.code === 'Escape') {
@@ -136,7 +160,6 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
       if (isInputActive || isModalOpen) return;
 
-      // Pressing Space while seated stands up immediately
       if (e.code === 'Space' && !e.repeat && isSeatedRef.current && !isWatchOnlyModeRef.current) {
         e.preventDefault();
         clearAllMovementKeys();
@@ -144,7 +167,6 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         return;
       }
 
-      // [B] opens / toggles the Radial Emote & Dance Wheel
       if (e.code === 'KeyB' && !e.repeat) {
         e.preventDefault();
         clearAllMovementKeys();
@@ -153,10 +175,74 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         return;
       }
 
-      // Single press [E] to sit on nearest chair or grab popcorn
+      // Single press [E]:
+      // 1. Master Projection Balcony Console (releases pointer lock to click 3D switches/screen directly in-world)
+      // 2. Quick-Teleport Balcony Access Door (Side Concourse <-> Open-Front Control Balcony Y = 7.8)
+      // 3. Concession Popcorn Bucket
+      // 4. Nearest VIP Cinema Bed or Stadium Recliner
       if (e.code === 'KeyE' && !e.repeat) {
         if (isSeatedRef.current) {
           return;
+        }
+
+        // Check Master Control Desk on Open-Front Balcony (Y = 7.8)
+        if (pos.current.y >= 6.2) {
+          const distToConsole = Math.hypot(
+            pos.current.x - BOOTH_CONSOLE_WORLD_POS[0],
+            pos.current.z - BOOTH_CONSOLE_WORLD_POS[2]
+          );
+          if (distToConsole < 2.6) {
+            e.preventDefault();
+            clearAllMovementKeys();
+            if (!boothConsoleAimController.triggerAimedButton()) {
+              document.exitPointerLock?.();
+              onBoothConsoleInteract?.();
+            }
+            return;
+          }
+
+          // Check Balcony Quick-Exit Point (returns player to Auditorium Side Concourse)
+          const distToUpperExit = Math.hypot(
+            pos.current.x - BOOTH_ACCESS_UPPER_POS[0],
+            pos.current.z - BOOTH_ACCESS_UPPER_POS[2]
+          );
+          if (distToUpperExit < 2.4) {
+            e.preventDefault();
+            clearAllMovementKeys();
+            pos.current.set(10.0, 0.0, -1.6);
+            yaw.current = 0;
+            bodyYaw.current = 0;
+            onMoveEmit({
+              position: [pos.current.x, pos.current.y, pos.current.z],
+              rotation: 0,
+              isWalking: false,
+              isSitting: false
+            });
+            playChimeSound();
+            return;
+          }
+        } else {
+          // Check Balcony Quick-Access Point in Auditorium Concourse (teleports player to Open-Front Control Balcony Y = 7.8)
+          const distToLowerBoothDoor = Math.hypot(
+            pos.current.x - BOOTH_ACCESS_LOWER_POS[0],
+            pos.current.z - BOOTH_ACCESS_LOWER_POS[2]
+          );
+          if (distToLowerBoothDoor < 2.4 && pos.current.y < 3.5) {
+            e.preventDefault();
+            clearAllMovementKeys();
+            pos.current.set(0.0, 7.8, -1.3);
+            yaw.current = 0;
+            bodyYaw.current = 0;
+            pitch.current = -0.05;
+            onMoveEmit({
+              position: [pos.current.x, pos.current.y, pos.current.z],
+              rotation: 0,
+              isWalking: false,
+              isSitting: false
+            });
+            playChimeSound();
+            return;
+          }
         }
 
         const distToPopcorn = Math.hypot(
@@ -169,8 +255,10 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         }
 
         let closestSeat: SeatInfo | null = null;
-        let minDist = 1.8;
+        let minDist = 1.95;
         for (const s of SEATS_CONFIG) {
+          const dy = Math.abs(pos.current.y - s.position[1]);
+          if (dy > 1.35) continue;
           const dist = Math.hypot(pos.current.x - s.position[0], pos.current.z - s.position[2]);
           if (dist < minDist) {
             minDist = dist;
@@ -235,6 +323,8 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
     onCameraModeChange,
     onSitToggle,
     onPopcornInteract,
+    onBoothConsoleInteract,
+    onMoveEmit,
     onOpenEmojiRadial,
     onToggleFullscreen
   ]);
@@ -245,8 +335,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
     const onPointerLockChange = () => {
       const locked = !!document.pointerLockElement;
       isPointerLocked.current = locked;
-      // Exiting pointer lock (e.g. pressing ESC while holding WASD) often swallows keyup in browsers.
-      // Always clear movement keys & velocity on pointer lock state change so player never gets stuck!
+      // Exiting pointer lock (e.g. pressing ESC) swallows keyup in browsers; clear only when unlocking
       if (!locked) {
         clearAllMovementKeys();
       }
@@ -277,8 +366,22 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       } catch {}
     };
 
+    // Prevent browser right-click context menu from stealing focus and swallowing WASD keyup events while walking
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      e.preventDefault();
+    };
+
     const onMouseDown = (e: MouseEvent) => {
-      if (e.button === 0) {
+      if (e.button === 0 || e.button === 2) {
         // Clicking the 3D canvas blurs any active chat input so WASD works immediately
         const activeEl = document.activeElement as HTMLElement | null;
         if (
@@ -305,8 +408,10 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       }
     };
 
-    const onMouseUp = () => {
-      isMouseDown.current = false;
+    const onMouseUp = (e: MouseEvent) => {
+      if ((e.buttons & 1) === 0 && (e.buttons & 2) === 0) {
+        isMouseDown.current = false;
+      }
     };
 
     const applyLookDelta = (dx: number, dy: number, sens: number) => {
@@ -336,6 +441,11 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       if (document.pointerLockElement) {
         applyLookDelta(e.movementX || 0, e.movementY || 0, 0.0022);
       } else if (isMouseDown.current) {
+        // Ensure mouse button is actually still held down so look state never gets stuck
+        if (typeof e.buttons === 'number' && (e.buttons & 1) === 0 && (e.buttons & 2) === 0) {
+          isMouseDown.current = false;
+          return;
+        }
         const deltaX = e.clientX - prevMouse.current.x;
         const deltaY = e.clientY - prevMouse.current.y;
         prevMouse.current = { x: e.clientX, y: e.clientY };
@@ -345,6 +455,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     document.addEventListener('pointerlockchange', onPointerLockChange);
     document.addEventListener('fullscreenchange', onFullscreenChange);
+    window.addEventListener('contextmenu', onContextMenu);
     canvas.addEventListener('mousedown', onMouseDown);
     canvas.addEventListener('click', onCanvasClick);
     window.addEventListener('mouseup', onMouseUp);
@@ -353,6 +464,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
     return () => {
       document.removeEventListener('pointerlockchange', onPointerLockChange);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
+      window.removeEventListener('contextmenu', onContextMenu);
       canvas.removeEventListener('mousedown', onMouseDown);
       canvas.removeEventListener('click', onCanvasClick);
       window.removeEventListener('mouseup', onMouseUp);
@@ -385,11 +497,15 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     if (isSeated && currentSeat) {
       const seatPos = currentSeat.position;
+      const isBed = !!currentSeat.isBed;
 
-      // Immediately clear nearSeat hint while seated
       if (lastNearSeatId.current !== null) {
         lastNearSeatId.current = null;
         onNearSeatHint?.(null);
+      }
+      if (lastNearBoothHint.current !== null) {
+        lastNearBoothHint.current = null;
+        onNearBoothHint?.(null);
       }
 
       if (!wasSeated.current || lastSeatedId.current !== currentSeat.id) {
@@ -398,7 +514,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         seatEntryLerpTimer.current = 0.45;
       }
 
-      pos.current.set(seatPos[0], seatPos[1] + 0.45, seatPos[2]);
+      pos.current.set(seatPos[0], seatPos[1] + (isBed ? 0.28 : 0.42), seatPos[2]);
       bodyYaw.current = 0;
 
       if (!isWatchOnlyMode) {
@@ -422,35 +538,55 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         }
       }
 
+      // Angle default seated camera pitch +6° upward toward the center of the giant IMAX screen (Y = 7.5)
+      const defaultSeatedPitch = isBed ? 0.26 : THREE.MathUtils.degToRad(6);
       if (seatEntryLerpTimer.current > 0) {
         seatEntryLerpTimer.current = Math.max(0, seatEntryLerpTimer.current - delta);
         while (yaw.current > Math.PI) yaw.current -= Math.PI * 2;
         while (yaw.current < -Math.PI) yaw.current += Math.PI * 2;
         yaw.current = THREE.MathUtils.damp(yaw.current, 0, 14, delta);
-        pitch.current = THREE.MathUtils.damp(pitch.current, 0, 14, delta);
+        pitch.current = THREE.MathUtils.damp(pitch.current, defaultSeatedPitch, 14, delta);
       }
 
       if (cameraMode === 'first') {
         yaw.current = THREE.MathUtils.clamp(yaw.current, -SEATED_MAX_YAW, SEATED_MAX_YAW);
-        pitch.current = THREE.MathUtils.clamp(pitch.current, -SEATED_MAX_PITCH, SEATED_MAX_PITCH);
+        pitch.current = THREE.MathUtils.clamp(
+          pitch.current,
+          -SEATED_MAX_PITCH,
+          isBed ? THREE.MathUtils.degToRad(65) : SEATED_MAX_PITCH
+        );
 
-        desiredCamPos.current.set(seatPos[0], seatPos[1] + 1.15, seatPos[2] - 0.15);
-        camera.position.lerp(desiredCamPos.current, 1 - Math.exp(-20 * delta));
+        // Keep 1st-person seated eye height at seatCushionY + 0.75 (seatPos[1] + 0.42 + 0.75 = seatPos[1] + 1.17),
+        // slightly higher than the seated 3D avatar head mesh (seatCushionY + 0.65) for 100% unobstructed back-row sightlines
+        if (isBed) {
+          desiredCamPos.current.set(seatPos[0], seatPos[1] + 0.94, seatPos[2] + 0.16);
+        } else {
+          desiredCamPos.current.set(seatPos[0], seatPos[1] + 1.17, seatPos[2] - 0.12);
+        }
+        if (seatEntryLerpTimer.current > 0) {
+          camera.position.lerp(desiredCamPos.current, 1 - Math.exp(-20 * delta));
+        } else {
+          camera.position.copy(desiredCamPos.current);
+        }
 
         camEuler.current.set(pitch.current, yaw.current, 0, 'YXZ');
         camQuat.current.setFromEuler(camEuler.current);
-        camera.quaternion.slerp(camQuat.current, 1 - Math.exp(-22 * delta));
+        camera.quaternion.copy(camQuat.current);
       } else {
-        const orbitDist = 2.4;
+        const orbitDist = isBed ? 2.65 : 2.4;
         const cosPitch = Math.cos(pitch.current);
         desiredCamPos.current.set(
           seatPos[0] + Math.sin(yaw.current) * cosPitch * orbitDist,
-          seatPos[1] + 1.45 - Math.sin(pitch.current) * 1.1,
+          seatPos[1] + (isBed ? 1.18 : 1.38) - Math.sin(pitch.current) * 1.1,
           seatPos[2] + Math.cos(yaw.current) * cosPitch * orbitDist
         );
         camera.position.lerp(desiredCamPos.current, 1 - Math.exp(-16 * delta));
 
-        orbitLookTarget.current.set(seatPos[0], seatPos[1] + 1.1, seatPos[2] - 0.1);
+        orbitLookTarget.current.set(
+          seatPos[0],
+          seatPos[1] + (isBed ? 0.68 : 1.05),
+          seatPos[2] - 0.1
+        );
         orbitLookMatrix.current.lookAt(
           camera.position,
           orbitLookTarget.current,
@@ -459,23 +595,31 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         camQuat.current.setFromRotationMatrix(orbitLookMatrix.current);
         camera.quaternion.slerp(camQuat.current, 1 - Math.exp(-20 * delta));
       }
+      camera.updateMatrixWorld(true);
 
-      if (selfId) {
-        if (!playersRef.current[selfId]) {
-          playersRef.current[selfId] = {
+      const syncTarget = (key: string) => {
+        if (!playersRef.current[key]) {
+          playersRef.current[key] = {
             targetPos: pos.current.clone(),
             targetRot: 0,
             isWalking: false,
             isSitting: true,
+            isBed,
             seatId: currentSeat.id
           };
         } else {
-          playersRef.current[selfId].targetPos.copy(pos.current);
-          playersRef.current[selfId].targetRot = 0;
-          playersRef.current[selfId].isWalking = false;
-          playersRef.current[selfId].isSitting = true;
-          playersRef.current[selfId].seatId = currentSeat.id;
+          playersRef.current[key].targetPos.copy(pos.current);
+          playersRef.current[key].targetRot = 0;
+          playersRef.current[key].isWalking = false;
+          playersRef.current[key].isSitting = true;
+          playersRef.current[key].isBed = isBed;
+          playersRef.current[key].seatId = currentSeat.id;
         }
+      };
+
+      syncTarget('__local__');
+      if (selfId) {
+        syncTarget(selfId);
       }
 
       const now = performance.now();
@@ -493,6 +637,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
             rotation: 0,
             isWalking: false,
             isSitting: true,
+            isBed,
             seatId: currentSeat.id
           });
         }
@@ -504,6 +649,12 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       wasSeated.current = false;
       lastSeatedId.current = null;
       pos.current.z -= 0.55;
+      onMoveEmit({
+        position: [pos.current.x, pos.current.y, pos.current.z],
+        rotation: bodyYaw.current,
+        isWalking: false,
+        isSitting: false
+      });
     }
 
     let moveZ = 0;
@@ -525,7 +676,6 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     const hasMovementInput = moveX * moveX + moveZ * moveZ > 0.01;
     if (hasMovementInput) {
-      // Moving with WASD or joystick immediately cancels active dance emote and restores camera
       if (hasActiveEmoteRef.current) {
         onCancelEmote?.();
       }
@@ -558,20 +708,21 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     const nextX = pos.current.x + vel.current.x * delta;
     const nextZ = pos.current.z + vel.current.z * delta;
+    const curY = pos.current.y;
 
-    if (checkPlayerCollision(nextX, nextZ)) {
+    if (checkPlayerCollision(nextX, nextZ, curY)) {
       pos.current.x = nextX;
       pos.current.z = nextZ;
     } else {
-      if (checkPlayerCollision(nextX, pos.current.z)) {
+      if (checkPlayerCollision(nextX, pos.current.z, curY)) {
         pos.current.x = nextX;
       }
-      if (checkPlayerCollision(pos.current.x, nextZ)) {
+      if (checkPlayerCollision(pos.current.x, nextZ, curY)) {
         pos.current.z = nextZ;
       }
     }
 
-    const targetFloorY = getFloorHeight(pos.current.x, pos.current.z);
+    const targetFloorY = getFloorHeight(pos.current.x, pos.current.z, pos.current.y);
     if (keys.current.Space && isGrounded.current && !isChatFocused && !isModalOpen && !isEmojiRadialOpen) {
       verticalVel.current = 5.4;
       isGrounded.current = false;
@@ -592,13 +743,48 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       pos.current.y = THREE.MathUtils.lerp(pos.current.y, targetFloorY, 1 - Math.exp(-16 * delta));
     }
 
+    // Check Open-Front Balcony Control Desk & Quick-Access proximity hints
+    let nextBoothHint: BoothProximityHint = null;
+    if (pos.current.y >= 6.2) {
+      const distConsole = Math.hypot(
+        pos.current.x - BOOTH_CONSOLE_WORLD_POS[0],
+        pos.current.z - BOOTH_CONSOLE_WORLD_POS[2]
+      );
+      const distUpperExit = Math.hypot(
+        pos.current.x - BOOTH_ACCESS_UPPER_POS[0],
+        pos.current.z - BOOTH_ACCESS_UPPER_POS[2]
+      );
+      if (distConsole < 2.6) {
+        const aimed = boothConsoleAimController.getAimedButton();
+        nextBoothHint = aimed ? aimed.label : 'console';
+      } else if (distUpperExit < 2.4) {
+        nextBoothHint = 'exit_booth';
+      }
+    } else if (pos.current.y < 3.5) {
+      const distLowerDoor = Math.hypot(
+        pos.current.x - BOOTH_ACCESS_LOWER_POS[0],
+        pos.current.z - BOOTH_ACCESS_LOWER_POS[2]
+      );
+      if (distLowerDoor < 2.4) {
+        nextBoothHint = 'enter_booth';
+      }
+    }
+
+    if (nextBoothHint !== lastNearBoothHint.current) {
+      lastNearBoothHint.current = nextBoothHint;
+      onNearBoothHint?.(nextBoothHint);
+    }
+
     let nearestSeat: SeatInfo | null = null;
-    let minSeatDist = 1.8;
-    for (const s of SEATS_CONFIG) {
-      const dist = Math.hypot(pos.current.x - s.position[0], pos.current.z - s.position[2]);
-      if (dist < minSeatDist) {
-        minSeatDist = dist;
-        nearestSeat = s;
+    let minSeatDist = 1.95;
+    if (!nextBoothHint) {
+      for (const s of SEATS_CONFIG) {
+        if (Math.abs(pos.current.y - s.position[1]) > 1.35) continue;
+        const dist = Math.hypot(pos.current.x - s.position[0], pos.current.z - s.position[2]);
+        if (dist < minSeatDist) {
+          minSeatDist = dist;
+          nearestSeat = s;
+        }
       }
     }
     const nextSeatId = nearestSeat ? nearestSeat.id : null;
@@ -619,8 +805,10 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     const eyeHeight = pos.current.y + 1.6;
     if (cameraMode === 'first') {
-      desiredCamPos.current.set(pos.current.x, eyeHeight, pos.current.z);
-      camera.position.lerp(desiredCamPos.current, 1 - Math.exp(-32 * delta));
+      camera.position.set(pos.current.x, eyeHeight, pos.current.z);
+      camEuler.current.set(pitch.current, yaw.current, 0, 'YXZ');
+      camQuat.current.setFromEuler(camEuler.current);
+      camera.quaternion.copy(camQuat.current);
     } else {
       const camDist = 2.9;
       desiredCamPos.current.set(
@@ -629,30 +817,38 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         pos.current.z + Math.cos(yaw.current) * camDist
       );
       camera.position.lerp(desiredCamPos.current, 1 - Math.exp(-15 * delta));
+      camEuler.current.set(pitch.current, yaw.current, 0, 'YXZ');
+      camQuat.current.setFromEuler(camEuler.current);
+      camera.quaternion.slerp(camQuat.current, 1 - Math.exp(-28 * delta));
     }
-
-    camEuler.current.set(pitch.current, yaw.current, 0, 'YXZ');
-    camQuat.current.setFromEuler(camEuler.current);
-    camera.quaternion.slerp(camQuat.current, 1 - Math.exp(-28 * delta));
+    camera.updateMatrixWorld(true);
 
     const speedMag = Math.hypot(vel.current.x, vel.current.z);
     const isWalking = speedMag > 0.05;
 
-    if (selfId) {
-      if (!playersRef.current[selfId]) {
-        playersRef.current[selfId] = {
+    const syncStandingTarget = (key: string) => {
+      if (!playersRef.current[key]) {
+        playersRef.current[key] = {
           targetPos: pos.current.clone(),
           targetRot: bodyYaw.current,
           isWalking,
-          isSitting: false
+          isSitting: isSeated,
+          isBed: currentSeat?.isBed,
+          seatId: currentSeat?.id
         };
       } else {
-        playersRef.current[selfId].targetPos.copy(pos.current);
-        playersRef.current[selfId].targetRot = bodyYaw.current;
-        playersRef.current[selfId].isWalking = isWalking;
-        playersRef.current[selfId].isSitting = false;
-        playersRef.current[selfId].seatId = undefined;
+        playersRef.current[key].targetPos.copy(pos.current);
+        playersRef.current[key].targetRot = bodyYaw.current;
+        playersRef.current[key].isWalking = isWalking;
+        playersRef.current[key].isSitting = isSeated;
+        playersRef.current[key].isBed = currentSeat?.isBed;
+        playersRef.current[key].seatId = currentSeat?.id;
       }
+    };
+
+    syncStandingTarget('__local__');
+    if (selfId) {
+      syncStandingTarget(selfId);
     }
 
     const now = performance.now();
@@ -660,20 +856,22 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       const posDelta = pos.current.distanceTo(lastEmittedPos.current);
       const rotDelta = Math.abs(bodyYaw.current - lastEmittedRot.current);
       const stateChanged =
-        isWalking !== lastEmittedWalking.current || lastEmittedSitting.current !== false;
+        isWalking !== lastEmittedWalking.current || isSeated !== lastEmittedSitting.current;
 
       if (posDelta > 0.01 || rotDelta > 0.01 || stateChanged) {
         lastEmitTime.current = now;
         lastEmittedPos.current.copy(pos.current);
         lastEmittedRot.current = bodyYaw.current;
         lastEmittedWalking.current = isWalking;
-        lastEmittedSitting.current = false;
+        lastEmittedSitting.current = isSeated;
 
         onMoveEmit({
           position: [pos.current.x, pos.current.y, pos.current.z],
           rotation: bodyYaw.current,
           isWalking,
-          isSitting: false
+          isSitting: isSeated,
+          isBed: currentSeat?.isBed,
+          seatId: currentSeat?.id
         });
       }
     }

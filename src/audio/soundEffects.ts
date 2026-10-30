@@ -449,133 +449,22 @@ export const playPopcornCrunchSound = () => {
 };
 
 /**
- * 9. Theater Area Subtle Background Sound Effect Loop
+ * 9. Theater Area Ambience Manager (Background noise disabled for clean cinema audio)
  */
 class TheaterAmbienceManager {
-  private loopSource: AudioBufferSourceNode | null = null;
-  private masterGain: GainNode | null = null;
-  private isRunning = false;
-  private currentGain = 0;
-
-  private ensureLoopStarted(ctx: AudioContext) {
-    if (this.isRunning && this.loopSource && this.masterGain) return;
-
-    const duration = 6.0;
-    const length = Math.floor(ctx.sampleRate * duration);
-    const buffer = ctx.createBuffer(2, length, ctx.sampleRate);
-
-    for (let ch = 0; ch < 2; ch++) {
-      const data = buffer.getChannelData(ch);
-      let pink0 = 0;
-      let pink1 = 0;
-      let pink2 = 0;
-      for (let i = 0; i < length; i++) {
-        const sec = i / ctx.sampleRate;
-        const loopFade =
-          sec < 0.15
-            ? sec / 0.15
-            : sec > duration - 0.15
-            ? (duration - sec) / 0.15
-            : 1.0;
-
-        const projectorHum =
-          Math.sin(2 * Math.PI * 48 * sec) * 0.08 +
-          Math.sin(2 * Math.PI * 96 * sec + 0.4) * 0.04;
-
-        const white = Math.random() * 2 - 1;
-        pink0 = 0.997 * pink0 + white * 0.025;
-        pink1 = 0.985 * pink1 + white * 0.028;
-        pink2 = 0.95 * pink2 + white * 0.040;
-        const murmurMod = 0.8 + 0.2 * Math.sin(2 * Math.PI * 0.33 * sec + ch * 1.2);
-        const roomMurmur = (pink0 + pink1 + pink2) * 0.10 * murmurMod;
-
-        data[i] = (projectorHum + roomMurmur) * loopFade;
-      }
-    }
-
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.loop = true;
-
-    const lowpass = ctx.createBiquadFilter();
-    lowpass.type = 'lowpass';
-    lowpass.frequency.setValueAtTime(360, ctx.currentTime);
-
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.0001, ctx.currentTime);
-
-    source.connect(lowpass);
-    lowpass.connect(gain);
-    gain.connect(getMasterGainNode(ctx));
-    source.start(0);
-
-    this.loopSource = source;
-    this.masterGain = gain;
-    this.isRunning = true;
-  }
-
   public start() {
-    const ctx = getAudioContext();
-    if (ctx) {
-      this.ensureLoopStarted(ctx);
-    }
+    // Intentionally silent — no background static or projector hum noise
   }
 
   public updateProximity(
-    playerPos: [number, number, number],
-    isWatchOnlyMode = false
+    _playerPos: [number, number, number],
+    _isWatchOnlyMode = false
   ) {
-    if (soundEffectsMuted || isWatchOnlyMode) {
-      this.setTargetGain(0);
-      return;
-    }
-
-    const [px, py, pz] = playerPos;
-    if (pz > 1.5) {
-      this.setTargetGain(0);
-      return;
-    }
-
-    const ctx = getAudioContext();
-    if (!ctx || ctx.state !== 'running') return;
-
-    this.ensureLoopStarted(ctx);
-
-    const dx = px - 0;
-    const dy = py - 4.35;
-    const dz = pz - -29.2;
-    const distToScreen = Math.sqrt(dx * dx + dy * dy + dz * dz);
-
-    const maxDist = 30.0;
-    const proximityFactor = Math.max(0, Math.min(1, 1 - distToScreen / maxDist));
-    const targetGain = proximityFactor * 0.035;
-    this.setTargetGain(targetGain);
-  }
-
-  private setTargetGain(target: number) {
-    if (!this.masterGain || !audioCtx) return;
-    if (Math.abs(target - this.currentGain) < 0.001) return;
-    this.currentGain = target;
-    try {
-      this.masterGain.gain.setTargetAtTime(
-        Math.max(0.0001, target),
-        audioCtx.currentTime,
-        0.25
-      );
-    } catch {}
+    // Intentionally silent — no background static or projector hum noise
   }
 
   public stop() {
-    if (this.loopSource) {
-      try {
-        this.loopSource.stop();
-        this.loopSource.disconnect();
-      } catch {}
-      this.loopSource = null;
-    }
-    this.masterGain = null;
-    this.isRunning = false;
-    this.currentGain = 0;
+    // Intentionally silent
   }
 }
 

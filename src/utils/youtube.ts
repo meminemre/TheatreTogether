@@ -10,12 +10,28 @@ export interface PresetVideo {
 
 export const PRESET_VIDEOS: PresetVideo[] = [
   {
+    id: 'preset-sintel',
+    title: 'Sintel - Third Open Movie by Blender Foundation',
+    category: 'Cinema Feature',
+    videoId: 'eRsGyueVLvQ',
+    url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
+    duration: 888
+  },
+  {
     id: 'preset-bbb',
     title: 'Big Buck Bunny (4K 60fps Blender Open Movie)',
     category: 'Cinema Feature',
     videoId: 'aqz-KE-bpKQ',
     url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
     duration: 635
+  },
+  {
+    id: 'preset-tos',
+    title: 'Tears of Steel - Blender Open Sci-Fi Short Film (4K)',
+    category: 'Sci-Fi Feature',
+    videoId: 'R6MlUcmOul8',
+    url: 'https://www.youtube.com/watch?v=R6MlUcmOul8',
+    duration: 734
   },
   {
     id: 'preset-lofi',
@@ -34,28 +50,12 @@ export const PRESET_VIDEOS: PresetVideo[] = [
     duration: 0
   },
   {
-    id: 'preset-cp2077',
-    title: 'Cyberpunk 2077 - Official Cinematic E3 Trailer',
-    category: 'Gaming Trailers',
-    videoId: 'qIcTM8WXFjk',
-    url: 'https://www.youtube.com/watch?v=qIcTM8WXFjk',
-    duration: 254
-  },
-  {
     id: 'preset-retro-intro',
     title: '1980s Retro Drive-In Movie Theater Intro & Countdowns',
     category: 'Vintage Cinema',
     videoId: 'cWGEvYd8y_c',
     url: 'https://www.youtube.com/watch?v=cWGEvYd8y_c',
     duration: 602
-  },
-  {
-    id: 'preset-sintel',
-    title: 'Sintel - Third Open Movie by Blender Foundation',
-    category: 'Cinema Feature',
-    videoId: 'eRsGyueVLvQ',
-    url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
-    duration: 888
   },
   {
     id: 'preset-gmod',

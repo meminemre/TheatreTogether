@@ -15,27 +15,39 @@ const PORT = Number(process.env.PORT) || 3000;
 function sanitizeAvatarConfig(raw: any, fallbackColor: string) {
   if (!raw || typeof raw !== 'object') {
     return {
-      archetype: 'classic_minimal',
-      outfitStyle: 'casual_hoodie',
+      characterType: 'custom',
+      gender: 'male',
+      presetId: undefined,
+      archetype: 'street_hoodie',
+      outfitStyle: '#f4f4f6',
+      skinTone: '#fcd34d',
       skinColor: '#fcd34d',
       outfitColor: fallbackColor,
-      hairStyle: 'short',
+      accentColor: '#f4f4f6',
+      hairStyle: 'textured_quiff',
       hairColor: '#1e293b',
-      headwear: 'cinema_glasses',
+      headwear: 'none',
+      eyewear: 'retro_3d_glasses',
       backBling: 'none',
-      expression: 'happy'
+      expression: 'retro_3d_glasses'
     };
   }
   return {
-    archetype: String(raw.archetype || 'classic_minimal').slice(0, 24),
-    outfitStyle: String(raw.outfitStyle || 'casual_hoodie').slice(0, 24),
-    skinColor: String(raw.skinColor || '#fcd34d').slice(0, 12),
+    characterType: raw.characterType === 'preset' ? 'preset' : 'custom',
+    gender: raw.gender === 'female' ? 'female' : 'male',
+    presetId: raw.presetId ? String(raw.presetId).slice(0, 24) : undefined,
+    archetype: String(raw.archetype || 'street_hoodie').slice(0, 24),
+    outfitStyle: String(raw.outfitStyle || raw.accentColor || '#f4f4f6').slice(0, 24),
+    skinTone: String(raw.skinTone || raw.skinColor || '#fcd34d').slice(0, 12),
+    skinColor: String(raw.skinColor || raw.skinTone || '#fcd34d').slice(0, 12),
     outfitColor: String(raw.outfitColor || fallbackColor).slice(0, 12),
-    hairStyle: String(raw.hairStyle || 'short').slice(0, 16),
+    accentColor: String(raw.accentColor || raw.outfitStyle || '#f4f4f6').slice(0, 12),
+    hairStyle: String(raw.hairStyle || 'textured_quiff').slice(0, 24),
     hairColor: String(raw.hairColor || '#1e293b').slice(0, 12),
-    headwear: String(raw.headwear || 'cinema_glasses').slice(0, 24),
+    headwear: String(raw.headwear || 'none').slice(0, 24),
+    eyewear: String(raw.eyewear || raw.expression || 'none').slice(0, 24),
     backBling: String(raw.backBling || 'none').slice(0, 24),
-    expression: String(raw.expression || 'happy').slice(0, 16)
+    expression: String(raw.expression || raw.eyewear || 'happy').slice(0, 24)
   };
 }
 
@@ -77,6 +89,7 @@ interface PlayerState {
   rotation: number;
   isWalking?: boolean;
   isSitting: boolean;
+  isBed?: boolean;
   seatId?: string;
   activeEmote?: string | null;
   zone: 'Lobby' | 'Corridor' | 'Theater';
@@ -734,12 +747,12 @@ async function startServer() {
     res.json({ success: true, message: 'Yasak başarıyla kaldırıldı.' });
   });
 
-  // Default initial video: Sintel / Cyberpunk 1080p Open Cinema
+  // Default initial video: Sintel (matches CinemaScreen & Control Menu 100%)
   let cinemaState: CinemaState = {
-    videoId: 'qIcTM8WXFjk',
-    title: 'Cyberpunk 2077 - Official Cinematic E3 Trailer',
-    url: 'https://www.youtube.com/watch?v=qIcTM8WXFjk',
-    duration: 254,
+    videoId: 'eRsGyueVLvQ',
+    title: 'Sintel - Third Open Movie by Blender Foundation',
+    url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
+    duration: 888,
     playing: true,
     isPaused: false,
     currentTime: 0,
@@ -753,10 +766,10 @@ async function startServer() {
   const videoQueue: QueueItem[] = [
     {
       id: 'q-default-1',
-      videoId: 'eRsGyueVLvQ',
-      title: 'Sintel - Third Open Movie by Blender Foundation',
-      url: 'https://www.youtube.com/watch?v=eRsGyueVLvQ',
-      duration: 888,
+      videoId: 'aqz-KE-bpKQ',
+      title: 'Big Buck Bunny (4K 60fps Blender Open Movie)',
+      url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
+      duration: 635,
       addedBy: 'Cinema Bot',
       addedByColor: '#ec4899'
     },
@@ -914,6 +927,27 @@ async function startServer() {
     }
   }, 1000);
 
+  // Ghost Avatar Sweeper: Periodically purge any dead or duplicate sockets (newest connection wins)
+  setInterval(() => {
+    const seenUids = new Set<string>();
+
+    for (const [pId, p] of Array.from(players.entries()).reverse()) {
+      const sock = io.sockets.sockets.get(pId);
+      const isDead = !sock || !sock.connected;
+      const isDuplicate = Boolean(p.uid) && seenUids.has(p.uid!);
+
+      if (isDead || isDuplicate) {
+        players.delete(pId);
+        io.emit('player:left', { id: pId });
+        if (sock && sock.connected) {
+          sock.disconnect(true);
+        }
+      } else {
+        if (p.uid) seenUids.add(p.uid);
+      }
+    }
+  }, 5000);
+
   function getZone(z: number): 'Lobby' | 'Corridor' | 'Theater' {
     if (z >= 0.2) return 'Lobby';
     if (z <= -4.0) return 'Theater';
@@ -947,13 +981,14 @@ async function startServer() {
         position?: [number, number, number];
         rotation?: number;
         isSitting?: boolean;
+        isBed?: boolean;
         seatId?: string;
         isSelfMuted?: boolean;
         isReconnect?: boolean;
       }) => {
         const username = (data.username || `Player_${socket.id.slice(0, 4)}`).trim().slice(0, 24);
-        const matchedAcc = findAccountByIdentifier(username) || (data.uid ? findAccountByIdentifier(data.uid) : undefined);
-        const uid = (matchedAcc?.uid || data.uid || `guest_${socket.id}`).trim().slice(0, 128);
+        const matchedAcc = data.uid ? findAccountByIdentifier(data.uid) : undefined;
+        const uid = (data.uid || matchedAcc?.uid || `guest_${socket.id}`).trim().slice(0, 128);
         const cleanEmail = (data.email || matchedAcc?.email || '').trim().toLowerCase();
         const color = data.color || '#3b82f6';
         const emailDomain = (data.universityDomain || extractDomain(cleanEmail || username)).slice(0, 64);
@@ -1012,20 +1047,59 @@ async function startServer() {
 
         const avatarConfig = sanitizeAvatarConfig(data.avatarConfig, color);
 
+        // Anti-Duplication: Purge any existing session with the same socket ID or same UID
+        let stalePlayerPos: [number, number, number] | null = null;
+        let stalePlayerRot: number | null = null;
+        let stalePlayerSitting = false;
+        let stalePlayerSeatId: string | undefined = undefined;
+
+        for (const [existingSockId, existingPlayer] of Array.from(players.entries())) {
+          const isSameSocket = existingSockId === socket.id;
+          const isSameUid = Boolean(uid && existingPlayer.uid && existingPlayer.uid === uid);
+
+          if (isSameSocket || isSameUid) {
+            stalePlayerPos = existingPlayer.position;
+            stalePlayerRot = existingPlayer.rotation;
+            stalePlayerSitting = existingPlayer.isSitting;
+            stalePlayerSeatId = existingPlayer.seatId;
+
+            players.delete(existingSockId);
+            socket.broadcast.emit('player:left', { id: existingSockId });
+
+            if (existingSockId !== socket.id) {
+              const oldSock = io.sockets.sockets.get(existingSockId);
+              if (oldSock) {
+                oldSock.disconnect(true);
+              }
+            }
+          }
+        }
+
         const hasValidCachedPos =
           Array.isArray(data.position) &&
           data.position.length === 3 &&
           data.position.every((n) => typeof n === 'number' && Number.isFinite(n));
 
-        // Spawn on the unobstructed central red velvet runner in front of the main entrance
+        // Spawn on the unobstructed central red velvet runner in front of the main entrance (or resume stale position)
         const spawnPos: [number, number, number] = hasValidCachedPos
           ? [data.position![0], data.position![1], data.position![2]]
+          : stalePlayerPos
+          ? [stalePlayerPos[0], stalePlayerPos[1], stalePlayerPos[2]]
           : [(Math.random() - 0.5) * 1.8, 0, 18.5 + (Math.random() - 0.5) * 1.5];
 
         const spawnRot =
-          typeof data.rotation === 'number' && Number.isFinite(data.rotation) ? data.rotation : 0;
-        const isSitting = !!data.isSitting && !!data.seatId;
-        const seatId = isSitting ? data.seatId : undefined;
+          typeof data.rotation === 'number' && Number.isFinite(data.rotation)
+            ? data.rotation
+            : stalePlayerRot !== null
+            ? stalePlayerRot
+            : 0;
+        const isSitting = !!data.isSitting && !!data.seatId
+          ? true
+          : stalePlayerSitting && stalePlayerSeatId
+          ? true
+          : false;
+        const seatId = isSitting ? (data.seatId || stalePlayerSeatId) : undefined;
+        const isBed = isSitting && seatId ? seatId.startsWith('bed-') : false;
 
         const newPlayer: PlayerState = {
           id: socket.id,
@@ -1043,6 +1117,7 @@ async function startServer() {
           rotation: spawnRot,
           isWalking: false,
           isSitting,
+          isBed,
           seatId,
           activeEmote: null,
           zone: getZone(spawnPos[2]),
@@ -1091,6 +1166,10 @@ async function startServer() {
             player.username = cleanName;
             const reg = registeredUsers.get(player.uid);
             if (reg) reg.username = cleanName;
+            io.emit('player:username_updated', {
+              id: socket.id,
+              username: player.username
+            });
           }
         }
 
@@ -1113,6 +1192,22 @@ async function startServer() {
       }
     );
 
+    socket.on('player:update_username', (data: { username?: string }) => {
+      const player = players.get(socket.id);
+      if (!player || !data?.username) return;
+      const cleanName = String(data.username).trim().slice(0, 24);
+      if (cleanName.length >= 2) {
+        player.username = cleanName;
+        const reg = registeredUsers.get(player.uid);
+        if (reg) reg.username = cleanName;
+        io.emit('player:username_updated', {
+          id: socket.id,
+          username: player.username
+        });
+        broadcastAdminSync();
+      }
+    });
+
     // 1c. Real-time self-microphone mute state synchronization
     socket.on('player:voice_state', (data: { isSelfMuted?: boolean }) => {
       const player = players.get(socket.id);
@@ -1132,6 +1227,7 @@ async function startServer() {
         rotation: number;
         isWalking?: boolean;
         isSitting: boolean;
+        isBed?: boolean;
         seatId?: string;
       }) => {
         const player = players.get(socket.id);
@@ -1141,6 +1237,7 @@ async function startServer() {
         player.rotation = data.rotation;
         player.isWalking = !!data.isWalking;
         player.isSitting = data.isSitting;
+        player.isBed = data.isSitting ? (!!data.isBed || Boolean(data.seatId?.startsWith('bed-'))) : false;
         player.seatId = data.seatId;
         player.zone = getZone(data.position[2]);
         player.lastActionTime = Date.now();
@@ -1156,6 +1253,7 @@ async function startServer() {
           rotation: player.rotation,
           isWalking: player.isWalking,
           isSitting: player.isSitting,
+          isBed: player.isBed,
           seatId: player.seatId,
           activeEmote: player.activeEmote,
           zone: player.zone
@@ -1484,78 +1582,85 @@ async function startServer() {
       io.emit('chat:new_message', sysMsg);
     });
 
-    // Tab 1: Scheduled Break Planner (Mod + Admin)
-    socket.on(
-      'mod:set_break',
-      (data: {
-        mode: 'video_timestamp' | 'clock_time' | 'immediate';
-        targetVideoSeconds?: number;
-        targetClockTime?: string;
-        durationMinutes: number;
-        reason?: string;
-      }) => {
-        const caller = players.get(socket.id);
-        if (!isStaff(caller)) return;
-
-        const durMins = Math.max(1, Math.min(60, Number(data.durationMinutes) || 5));
-        const reason = (data.reason || 'Popcorn & Refreshment Intermission').trim().slice(0, 120);
-        const now = Date.now();
-        const isImmediate = data.mode === 'immediate';
-
-        cinemaState.scheduledBreak = {
-          id: `brk-${now}`,
-          mode: data.mode,
-          targetVideoSeconds: data.targetVideoSeconds,
-          targetClockTime: data.targetClockTime,
-          durationMinutes: durMins,
-          reason,
-          scheduledBy: caller!.username,
-          isActive: isImmediate,
-          breakStartedAt: isImmediate ? now : undefined,
-          breakEndsAt: isImmediate ? now + durMins * 60 * 1000 : undefined
-        };
-
-        if (isImmediate) {
-          pauseCinemaVideoForBreak();
-        }
-
-        io.emit('video:updated', { cinemaState });
-
-        addAuditLog({
-          actorUid: caller!.uid,
-          actorUsername: caller!.username,
-          actorRole: caller!.role,
-          actionType: 'scheduled_break',
-          targetUsername: 'All Players',
-          details: isImmediate
-            ? `Started immediate ${durMins}m break: "${reason}"`
-            : data.mode === 'clock_time'
-            ? `Scheduled ${durMins}m break at ${data.targetClockTime}: "${reason}"`
-            : `Scheduled ${durMins}m break at video minute ${Math.round((data.targetVideoSeconds || 0) / 60)}m`
-        });
-
-        const sysMsg: ChatMessage = {
-          id: `brk-plan-${now}`,
-          senderId: 'system',
-          username: 'Staff Notice',
-          color: '#f59e0b',
-          text: isImmediate
-            ? `🍿 ${caller!.username} started a ${durMins}-minute intermission break: ${reason}`
-            : `⏰ ${caller!.username} scheduled a ${durMins}-minute intermission break (${
-                data.mode === 'clock_time'
-                  ? `at ${data.targetClockTime}`
-                  : `at ${Math.floor((data.targetVideoSeconds || 0) / 60)}m ${Math.floor((data.targetVideoSeconds || 0) % 60)}s`
-              }).`,
-          timestamp: now
-        };
-        chatMessages.push(sysMsg);
-        io.emit('chat:new_message', sysMsg);
-      }
-    );
-
-    socket.on('mod:clear_break', () => {
+    // Scheduled Intermission Break Handlers (Accessible via Media Modal [U], Staff Dashboard [P] & Projection Booth)
+    const handleSetBreakSocket = (data: {
+      mode: 'video_timestamp' | 'clock_time' | 'immediate';
+      targetVideoSeconds?: number;
+      targetClockTime?: string;
+      durationMinutes: number;
+      reason?: string;
+    }) => {
       const caller = players.get(socket.id);
-      if (!isStaff(caller)) return;
+      if (!caller || !canControlMedia(caller)) {
+        socket.emit('permission:denied', {
+          message: 'Queue Control Mode is set to Staff Only. Ask staff to trigger an intermission.'
+        });
+        return;
+      }
+
+      const durMins = Math.max(1, Math.min(60, Number(data.durationMinutes) || 5));
+      const reason = (data.reason || 'Sinema Molası & Mısır Arası (Popcorn Intermission)').trim().slice(0, 120);
+      const now = Date.now();
+      const isImmediate = data.mode === 'immediate';
+
+      cinemaState.scheduledBreak = {
+        id: `brk-${now}`,
+        mode: data.mode,
+        targetVideoSeconds: data.targetVideoSeconds,
+        targetClockTime: data.targetClockTime,
+        durationMinutes: durMins,
+        reason,
+        scheduledBy: caller.username,
+        isActive: isImmediate,
+        breakStartedAt: isImmediate ? now : undefined,
+        breakEndsAt: isImmediate ? now + durMins * 60 * 1000 : undefined
+      };
+
+      if (isImmediate) {
+        pauseCinemaVideoForBreak();
+      }
+
+      io.emit('video:updated', { cinemaState });
+
+      addAuditLog({
+        actorUid: caller.uid,
+        actorUsername: caller.username,
+        actorRole: caller.role,
+        actionType: 'scheduled_break',
+        targetUsername: 'All Players',
+        details: isImmediate
+          ? `Started immediate ${durMins}m break: "${reason}"`
+          : data.mode === 'clock_time'
+          ? `Scheduled ${durMins}m break at ${data.targetClockTime}: "${reason}"`
+          : `Scheduled ${durMins}m break at video minute ${Math.round((data.targetVideoSeconds || 0) / 60)}m`
+      });
+
+      const sysMsg: ChatMessage = {
+        id: `brk-plan-${now}`,
+        senderId: 'system',
+        username: 'Intermission Bell',
+        color: '#f59e0b',
+        text: isImmediate
+          ? `🍿 ${caller.username} ${durMins} dakikalık sinema molası başlattı: ${reason}`
+          : `⏰ ${caller.username} ${durMins} dakikalık sinema molası planladı (${
+              data.mode === 'clock_time'
+                ? `Saat: ${data.targetClockTime}`
+                : `Video Dakikası: ${Math.floor((data.targetVideoSeconds || 0) / 60)}dk ${Math.floor((data.targetVideoSeconds || 0) % 60)}sn`
+            }).`,
+        timestamp: now
+      };
+      chatMessages.push(sysMsg);
+      io.emit('chat:new_message', sysMsg);
+    };
+
+    const handleClearBreakSocket = () => {
+      const caller = players.get(socket.id);
+      if (!caller || !canControlMedia(caller)) {
+        socket.emit('permission:denied', {
+          message: 'Queue Control Mode is set to Staff Only.'
+        });
+        return;
+      }
 
       const wasActive = cinemaState.scheduledBreak?.isActive;
       cinemaState.scheduledBreak = null;
@@ -1565,14 +1670,30 @@ async function startServer() {
       io.emit('video:updated', { cinemaState });
 
       addAuditLog({
-        actorUid: caller!.uid,
-        actorUsername: caller!.username,
-        actorRole: caller!.role,
+        actorUid: caller.uid,
+        actorUsername: caller.username,
+        actorRole: caller.role,
         actionType: 'scheduled_break',
         targetUsername: 'All Players',
         details: 'Cancelled scheduled/active intermission break and resumed movie'
       });
-    });
+
+      const resumeMsg: ChatMessage = {
+        id: `brk-resumed-${Date.now()}`,
+        senderId: 'system',
+        username: 'Intermission Bell',
+        color: '#10b981',
+        text: `🎬 ${caller.username} arayı sonlandırdı, film devam ediyor!`,
+        timestamp: Date.now()
+      };
+      chatMessages.push(resumeMsg);
+      io.emit('chat:new_message', resumeMsg);
+    };
+
+    socket.on('mod:set_break', handleSetBreakSocket);
+    socket.on('media:set_break', handleSetBreakSocket);
+    socket.on('mod:clear_break', handleClearBreakSocket);
+    socket.on('media:clear_break', handleClearBreakSocket);
 
     // Tab 2: User Moderation - Mute Chat / Mute Voice (Mod + Admin, with strict hierarchy protection)
     socket.on(
@@ -2013,7 +2134,7 @@ async function startServer() {
       const player = players.get(socket.id);
       if (player) {
         players.delete(socket.id);
-        socket.broadcast.emit('player:left', { id: socket.id });
+        socket.broadcast.emit('player:left', { id: socket.id, uid: player.uid });
 
         const reg = registeredUsers.get(player.uid);
         if (reg) reg.lastSeenAt = Date.now();

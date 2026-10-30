@@ -12,11 +12,33 @@ import {
   ShieldAlert,
   RefreshCw,
   Volume2,
-  VolumeX
+  VolumeX,
+  Subtitles,
+  Languages,
+  Sparkles,
+  Activity,
+  Sun,
+  Speaker,
+  Sliders,
+  DoorOpen
 } from 'lucide-react';
-import { CinemaState, QueueItem, QueueControlMode } from '../../types/cinema';
+import {
+  CinemaState,
+  QueueItem,
+  QueueControlMode,
+  BoothControlState,
+  DrcPreset,
+  SurroundSoundMode
+} from '../../types/cinema';
+import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
 import { PRESET_VIDEOS, extractYouTubeId } from '../../utils/youtube';
 import { RADIAL_EMOJI_OPTIONS } from './EmojiReactionRadialMenu';
+import {
+  localYouTubeMediaController,
+  CaptionTrackOption,
+  AudioTrackOption,
+  PlaybackQualityOption
+} from '../3d/CinemaScreen';
 
 interface MediaQueueModalProps {
   isOpen: boolean;
@@ -27,12 +49,22 @@ interface MediaQueueModalProps {
   isStaff?: boolean;
   videoVolume?: number;
   onChangeVideoVolume?: (volume: number) => void;
+  boothState?: BoothControlState;
+  onUpdateBoothState?: (updates: Partial<BoothControlState>) => void;
   onResyncVideo?: () => void;
   onPlayVideo: (videoId: string, title: string, url: string) => void;
   onAddToQueue: (videoId: string, title: string, url: string) => void;
   onSkipVideo: () => void;
   onTogglePlayback: () => void;
   onSendReaction: (emoji: string) => void;
+  onSetBreak?: (payload: {
+    mode: 'video_timestamp' | 'clock_time' | 'immediate';
+    targetVideoSeconds?: number;
+    targetClockTime?: string;
+    durationMinutes: number;
+    reason?: string;
+  }) => void;
+  onClearBreak?: () => void;
 }
 
 export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
@@ -42,30 +74,80 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   queue,
   queueControlMode = 'public',
   isStaff = false,
-  videoVolume = 0.85,
+  videoVolume = 1.0,
   onChangeVideoVolume,
+  boothState,
+  onUpdateBoothState,
   onResyncVideo,
   onPlayVideo,
   onAddToQueue,
   onSkipVideo,
   onTogglePlayback,
-  onSendReaction
+  onSendReaction,
+  onSetBreak,
+  onClearBreak
 }) => {
   const [urlInput, setUrlInput] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
 
+  // Intermission (Ara Verme) State
+  const [breakMins, setBreakMins] = useState<number>(5);
+  const [breakReason, setBreakReason] = useState<string>('Sinema Molası & Mısır Arası');
+  const [breakMode, setBreakMode] = useState<'immediate' | 'video_timestamp' | 'clock_time'>('immediate');
+  const [targetMinute, setTargetMinute] = useState<number>(10);
+  const [targetClock, setTargetClock] = useState<string>('16:00');
+  const [showIntermissionSection, setShowIntermissionSection] = useState<boolean>(false);
+
+  // Local Playback Preferences (Client-Side Only via localYouTubeMediaController)
+  const initialLocalPrefs = localYouTubeMediaController.getState();
+  const [ccEnabled, setCcEnabled] = useState<boolean>(initialLocalPrefs.ccEnabled);
+  const [ccLang, setCcLang] = useState<string>(initialLocalPrefs.ccLanguage);
+  const [captionTracks, setCaptionTracks] = useState<CaptionTrackOption[]>(
+    initialLocalPrefs.availableCaptions
+  );
+  const [audioTrackId, setAudioTrackId] = useState<string>(
+    initialLocalPrefs.selectedAudioTrackId
+  );
+  const [audioTracks, setAudioTracks] = useState<AudioTrackOption[]>(
+    initialLocalPrefs.availableAudioTracks
+  );
+  const [quality, setQuality] = useState<PlaybackQualityOption>(
+    initialLocalPrefs.playbackQuality
+  );
+
   const canModifyQueue = queueControlMode === 'public' || isStaff;
 
   useEffect(() => {
     if (isOpen) {
       setErrorMsg('');
+      localYouTubeMediaController.refreshAvailableTracks();
+      const st = localYouTubeMediaController.getState();
+      setCcEnabled(st.ccEnabled);
+      setCcLang(st.ccLanguage);
+      setCaptionTracks([...st.availableCaptions]);
+      setAudioTrackId(st.selectedAudioTrackId);
+      setAudioTracks([...st.availableAudioTracks]);
+      setQuality(st.playbackQuality);
       setTimeout(() => {
         inputRef.current?.focus();
       }, 80);
     }
-  }, [isOpen]);
+  }, [isOpen, cinemaState.videoId]);
+
+  useEffect(() => {
+    const unsubscribe = localYouTubeMediaController.subscribe(() => {
+      const st = localYouTubeMediaController.getState();
+      setCcEnabled(st.ccEnabled);
+      setCcLang(st.ccLanguage);
+      setCaptionTracks([...st.availableCaptions]);
+      setAudioTrackId(st.selectedAudioTrackId);
+      setAudioTracks([...st.availableAudioTracks]);
+      setQuality(st.playbackQuality);
+    });
+    return unsubscribe;
+  }, []);
 
   if (!isOpen) return null;
 
@@ -122,7 +204,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
     setTimeout(() => setSuccessMsg(''), 2500);
   };
 
-  const handleSelectPreset = (preset: typeof PRESET_VIDEOS[0]) => {
+  const handleSelectPreset = (preset: (typeof PRESET_VIDEOS)[0]) => {
     if (!canModifyQueue) {
       triggerStaffOnlyBanner();
       return;
@@ -151,6 +233,44 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
     onSkipVideo();
   };
 
+  const handleToggleSubtitles = () => {
+    const nextEnabled = !ccEnabled;
+    localYouTubeMediaController.setCaptionsConfig(nextEnabled, ccLang);
+    setSuccessMsg(
+      nextEnabled
+        ? `Subtitles (CC) enabled (${ccLang.toUpperCase()})`
+        : 'Subtitles (CC) disabled'
+    );
+    setTimeout(() => setSuccessMsg(''), 1800);
+  };
+
+  const handleSubtitleLangChange = (newLang: string) => {
+    localYouTubeMediaController.setCaptionsConfig(true, newLang);
+    setSuccessMsg(`Subtitle language set to ${newLang.toUpperCase()}`);
+    setTimeout(() => setSuccessMsg(''), 1800);
+  };
+
+  const handleAudioTrackChange = (trackId: string) => {
+    localYouTubeMediaController.setAudioTrack(trackId);
+    const found = audioTracks.find((t) => t.id === trackId);
+    setSuccessMsg(`Audio track: ${found ? found.name : trackId}`);
+    setTimeout(() => setSuccessMsg(''), 1800);
+  };
+
+  const handleQualityChange = (nextQuality: PlaybackQualityOption) => {
+    localYouTubeMediaController.setPlaybackQuality(nextQuality);
+    setSuccessMsg(
+      `Video quality: ${
+        nextQuality === 'hd1080'
+          ? '1080p HD'
+          : nextQuality === 'hd720'
+          ? '720p HD'
+          : 'Auto'
+      }`
+    );
+    setTimeout(() => setSuccessMsg(''), 1800);
+  };
+
   return (
     <div
       onClick={onClose}
@@ -163,8 +283,10 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/[0.08] bg-[#141417]">
           <div className="flex items-center gap-2.5">
-            <Tv className="w-4 h-4 text-[#f4f4f6]" />
-            <h2 className="text-sm font-semibold tracking-tight text-[#f4f4f6]">Video Queue</h2>
+            <Tv className="w-4 h-4 text-[#38bdf8]" />
+            <h2 className="text-sm font-semibold tracking-tight text-[#f4f4f6]">
+              Medya, Projeksiyon & Salon Kontrol Menüsü
+            </h2>
             <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/[0.06] text-[#8e8e93]">
               [U]
             </span>
@@ -222,7 +344,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
             )}
             {successMsg && (
               <p className="text-xs font-medium text-[#f4f4f6] flex items-center gap-1.5">
-                <CheckCircle2 className="w-3.5 h-3.5 text-white" />
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                 {successMsg}
               </p>
             )}
@@ -245,6 +367,366 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
               </button>
             </div>
           </form>
+
+          {/* ================================================================= */}
+          {/* LOCAL PLAYBACK PREFERENCES (ONLY FOR YOU — ZERO SERVER OVERHEAD)  */}
+          {/* ================================================================= */}
+          <div className="p-3.5 rounded-[8px] bg-[#141417] border border-white/[0.08] space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[#f4f4f6] flex items-center gap-1.5">
+                <Subtitles className="w-3.5 h-3.5 text-[#38bdf8]" />
+                <span>Local Playback Preferences (Only For You)</span>
+              </span>
+              <span className="text-[10px] font-mono text-[#8e8e93]">
+                Client-Side IMAX Controls
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              {/* 1. Subtitles (CC) Toggle & Language Selector */}
+              <div className="p-2.5 rounded-[8px] bg-[#0c0c0e] border border-white/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium text-[#8e8e93] flex items-center gap-1">
+                    <Subtitles className="w-3 h-3 text-[#38bdf8]" />
+                    <span>Subtitles (CC)</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleToggleSubtitles}
+                    className={`px-2 py-0.5 rounded text-[10px] font-semibold transition cursor-pointer ${
+                      ccEnabled
+                        ? 'bg-[#e50914] text-white'
+                        : 'bg-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                    }`}
+                  >
+                    {ccEnabled ? 'CC: ON' : 'CC: OFF'}
+                  </button>
+                </div>
+                <select
+                  value={ccLang}
+                  onChange={(e) => handleSubtitleLangChange(e.target.value)}
+                  className="w-full h-[28px] px-2 rounded bg-[#141417] border border-white/[0.08] text-[11px] text-[#f4f4f6] focus:outline-none focus:border-white/25 cursor-pointer"
+                >
+                  {captionTracks.map((track) => (
+                    <option key={track.languageCode} value={track.languageCode}>
+                      {track.languageName} ({track.languageCode.toUpperCase()})
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {/* 2. Multi-Language Audio Track / Dubbing Selector */}
+              <div className="p-2.5 rounded-[8px] bg-[#0c0c0e] border border-white/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium text-[#8e8e93] flex items-center gap-1">
+                    <Languages className="w-3 h-3 text-emerald-400" />
+                    <span>Audio / Dubbing</span>
+                  </span>
+                  <span className="text-[9px] font-mono text-emerald-400">
+                    {audioTracks.length > 1 ? `${audioTracks.length} Tracks` : 'Original'}
+                  </span>
+                </div>
+                {audioTracks.length > 1 ? (
+                  <select
+                    value={audioTrackId}
+                    onChange={(e) => handleAudioTrackChange(e.target.value)}
+                    className="w-full h-[28px] px-2 rounded bg-[#141417] border border-white/[0.08] text-[11px] text-[#f4f4f6] focus:outline-none focus:border-white/25 cursor-pointer"
+                  >
+                    {audioTracks.map((track) => (
+                      <option key={track.id} value={track.id}>
+                        {track.name}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <div
+                    className="h-[28px] px-2 rounded bg-[#141417]/70 border border-white/[0.05] text-[11px] text-[#8e8e93] flex items-center justify-between"
+                    title="This YouTube video only provides a single original audio stream"
+                  >
+                    <span className="truncate">Original Audio</span>
+                    <span className="text-[9px] font-mono text-zinc-500">Single</span>
+                  </div>
+                )}
+              </div>
+
+              {/* 3. Video Quality Selector */}
+              <div className="p-2.5 rounded-[8px] bg-[#0c0c0e] border border-white/[0.06] space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-medium text-[#8e8e93] flex items-center gap-1">
+                    <Sparkles className="w-3 h-3 text-amber-400" />
+                    <span>Video Quality</span>
+                  </span>
+                  <span className="text-[9px] font-mono text-amber-400">IMAX 16:9</span>
+                </div>
+                <div className="grid grid-cols-3 gap-1">
+                  {(
+                    [
+                      { id: 'default', label: 'Auto' },
+                      { id: 'hd1080', label: '1080p' },
+                      { id: 'hd720', label: '720p' }
+                    ] as const
+                  ).map((q) => (
+                    <button
+                      key={q.id}
+                      type="button"
+                      onClick={() => handleQualityChange(q.id)}
+                      className={`h-[28px] rounded text-[10px] font-medium transition cursor-pointer ${
+                        quality === q.id
+                          ? 'bg-[#38bdf8] text-[#08070c] font-semibold'
+                          : 'bg-[#141417] text-[#8e8e93] hover:text-[#f4f4f6] border border-white/[0.06]'
+                      }`}
+                    >
+                      {q.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            {/* 4. 7.1 Surround Sound Dynamic Range Compressor (DRC Volume Normalizer) */}
+            {boothState && onUpdateBoothState && (
+              <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-xs text-[#8e8e93]">
+                  <Activity className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>7.1 Loudness Normalizer (Anti-Spike DRC)</span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onUpdateBoothState({ drcEnabled: !boothState.drcEnabled })
+                    }
+                    className={`h-[26px] px-2.5 rounded text-[10px] font-semibold transition cursor-pointer ${
+                      boothState.drcEnabled
+                        ? 'bg-emerald-500 text-black'
+                        : 'bg-[#0c0c0e] text-[#8e8e93] border border-white/[0.08]'
+                    }`}
+                  >
+                    {boothState.drcEnabled ? 'DRC ON' : 'DRC OFF'}
+                  </button>
+                  <select
+                    value={boothState.drcPreset}
+                    onChange={(e) =>
+                      onUpdateBoothState({
+                        drcEnabled: true,
+                        drcPreset: e.target.value as DrcPreset
+                      })
+                    }
+                    className="h-[26px] px-2 rounded bg-[#0c0c0e] border border-white/[0.08] text-[10px] text-[#f4f4f6] focus:outline-none cursor-pointer"
+                  >
+                    <option value="cinema_reference">Cinema Reference (-22dB)</option>
+                    <option value="night_normalize">Night Leveler (-28dB)</option>
+                    <option value="max_limiter">Peak Brickwall (-15dB)</option>
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* ================================================================= */}
+          {/* PROJEKSİYON & SALON KONTROL PANELİ (ALL BOOTH CONTROLS IN [U])    */}
+          {/* ================================================================= */}
+          {boothState && onUpdateBoothState && (
+            <div className="p-3.5 rounded-[8px] bg-[#141417] border border-sky-500/25 space-y-3.5">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-[#f4f4f6] flex items-center gap-1.5">
+                  <Sliders className="w-3.5 h-3.5 text-[#38bdf8]" />
+                  <span>Projeksiyon & Salon Kontrol Paneli</span>
+                </span>
+                <span className="text-[10px] font-mono text-[#38bdf8]">
+                  IMAX Booth Controls
+                </span>
+              </div>
+
+              {/* 1. Salon Işık Modu (Auditorium Lighting Mode) */}
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#8e8e93] flex items-center gap-1.5 font-medium">
+                    <Sun className="w-3.5 h-3.5 text-amber-400" />
+                    <span>Salon Işık Modu</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-[#38bdf8] uppercase">
+                    {boothState.lightingOverride === 'auto'
+                      ? 'Otomatik'
+                      : boothState.lightingOverride === 'dim'
+                      ? 'Film (Karart)'
+                      : boothState.lightingOverride === 'intermission'
+                      ? 'Loş (Mola)'
+                      : 'Tam Aydınlık'}
+                  </span>
+                </div>
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5">
+                  {(
+                    [
+                      { id: 'auto', label: 'OTO', sub: 'Otomatik' },
+                      { id: 'dim', label: 'FİLM', sub: 'Karart' },
+                      { id: 'intermission', label: 'LOŞ', sub: 'Mola Işığı' },
+                      { id: 'bright', label: 'TAM', sub: 'Aydınlık' }
+                    ] as const
+                  ).map((mode) => {
+                    const active = boothState.lightingOverride === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => onUpdateBoothState({ lightingOverride: mode.id })}
+                        className={`py-2 px-2.5 rounded-[6px] border text-left transition cursor-pointer ${
+                          active
+                            ? 'bg-[#38bdf8]/20 border-[#38bdf8] text-[#f4f4f6]'
+                            : 'bg-[#0c0c0e] border-white/[0.06] text-[#8e8e93] hover:text-[#f4f4f6]'
+                        }`}
+                      >
+                        <div className="text-xs font-semibold leading-none">{mode.label}</div>
+                        <div className="text-[10px] text-[#8e8e93] mt-1">{mode.sub}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 2. LTCGI Ekran Yansıma Işığı (Screen Bounce GI) */}
+              <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#8e8e93] flex items-center gap-1.5 font-medium">
+                    <Sparkles className="w-3.5 h-3.5 text-purple-400" />
+                    <span>LTCGI Ekran Işığı Yansıması</span>
+                  </span>
+                  <span className="font-mono text-[11px] text-purple-300">
+                    %{Math.round((boothState.ltcgiIntensity ?? 0.85) * 100)}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="grid grid-cols-4 gap-1 flex-1">
+                    {[
+                      { val: 0.0, label: '%0' },
+                      { val: 0.5, label: '%50' },
+                      { val: 0.85, label: '%85' },
+                      { val: 1.0, label: '%100' }
+                    ].map((preset) => {
+                      const isSelected =
+                        Math.abs((boothState.ltcgiIntensity ?? 0.85) - preset.val) < 0.06;
+                      return (
+                        <button
+                          key={preset.label}
+                          type="button"
+                          onClick={() => onUpdateBoothState({ ltcgiIntensity: preset.val })}
+                          className={`h-[28px] rounded-[6px] text-[11px] font-medium border transition cursor-pointer ${
+                            isSelected
+                              ? 'bg-purple-500/25 border-purple-400 text-[#f4f4f6]'
+                              : 'bg-[#0c0c0e] border-white/[0.06] text-[#8e8e93] hover:text-[#f4f4f6]'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <input
+                    type="range"
+                    min="0"
+                    max="1"
+                    step="0.05"
+                    value={boothState.ltcgiIntensity ?? 0.85}
+                    onChange={(e) =>
+                      onUpdateBoothState({ ltcgiIntensity: parseFloat(e.target.value) })
+                    }
+                    className="w-28 h-1.5 bg-[#0c0c0e] rounded-lg appearance-none cursor-pointer accent-purple-400"
+                  />
+                </div>
+              </div>
+
+              {/* 3. IMAX Surround Ses Modu (2.0 / 5.1 / 7.1) & Hoparlör Testi */}
+              <div className="space-y-1.5 pt-2 border-t border-white/[0.06]">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="text-[#8e8e93] flex items-center gap-1.5 font-medium">
+                    <Speaker className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>IMAX Surround Ses Sistemi</span>
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      theaterSurroundSound.playChannelTestTone();
+                      setSuccessMsg('7.1 Surround hoparlör kalibrasyon testi başlatıldı');
+                      setTimeout(() => setSuccessMsg(''), 2000);
+                    }}
+                    className="px-2 py-0.5 rounded bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/30 text-[10px] font-medium text-[#38bdf8] transition cursor-pointer"
+                  >
+                    Hoparlör Testi
+                  </button>
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'stereo' as SurroundSoundMode, label: '2.0 Stereo' },
+                      { id: 'surround_5_1' as SurroundSoundMode, label: '5.1 Surround' },
+                      { id: 'surround_7_1' as SurroundSoundMode, label: '7.1 IMAX' }
+                    ]
+                  ).map((aud) => {
+                    const active = boothState.audioSurroundMode === aud.id;
+                    return (
+                      <button
+                        key={aud.id}
+                        type="button"
+                        onClick={() => {
+                          onUpdateBoothState({ audioSurroundMode: aud.id });
+                          theaterSurroundSound.setSurroundMode(aud.id);
+                        }}
+                        className={`h-[30px] rounded-[6px] text-xs font-medium border transition cursor-pointer ${
+                          active
+                            ? 'bg-emerald-500/20 border-emerald-400 text-[#f4f4f6]'
+                            : 'bg-[#0c0c0e] border-white/[0.06] text-[#8e8e93] hover:text-[#f4f4f6]'
+                        }`}
+                      >
+                        {aud.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* 4. Otomatik Video Geçişi & Salon Kapıları Modu */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-white/[0.06]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    onUpdateBoothState({ autoPlayNext: !(boothState.autoPlayNext ?? true) })
+                  }
+                  className={`h-[34px] px-3 rounded-[6px] border text-xs font-medium flex items-center justify-between transition cursor-pointer ${
+                    boothState.autoPlayNext ?? true
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93]'
+                  }`}
+                >
+                  <span>Kuyruk Oto-Geçiş</span>
+                  <span className="font-mono text-[10px] font-bold">
+                    {boothState.autoPlayNext ?? true ? 'AÇIK' : 'KAPALI'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextDoors =
+                      boothState.doorsMode === 'locked_open' ? 'auto' : 'locked_open';
+                    onUpdateBoothState({ doorsMode: nextDoors, doorsLocked: false });
+                  }}
+                  className={`h-[34px] px-3 rounded-[6px] border text-xs font-medium flex items-center justify-between transition cursor-pointer ${
+                    boothState.doorsMode === 'locked_open'
+                      ? 'bg-sky-500/15 border-sky-500/40 text-sky-300'
+                      : 'bg-[#0c0c0e] border-white/[0.08] text-[#f4f4f6]'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <DoorOpen className="w-3.5 h-3.5 text-[#38bdf8]" />
+                    <span>Salon Kapıları</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-[#38bdf8]">
+                    {boothState.doorsMode === 'locked_open' ? 'SÜREKLİ AÇIK' : 'OTO SENSÖR'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Presets */}
           <div>
@@ -357,6 +839,163 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                   <span className="text-[11px] font-mono text-[#f4f4f6] w-9 text-right">
                     {Math.round(videoVolume * 100)}%
                   </span>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Intermission & Break Section (Ara Verme / Mola Ekle) */}
+          <div className="p-3 rounded-[8px] bg-[#141417] border border-white/[0.08] space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <span className="text-base">🍿</span>
+                <div>
+                  <span className="text-xs font-semibold text-[#f4f4f6]">
+                    Sinema Molası & Ara Verme (Intermission)
+                  </span>
+                  <p className="text-[10px] text-[#8e8e93]">
+                    {cinemaState.scheduledBreak?.isActive
+                      ? 'Şu anda mola devrede! Video duraklatıldı.'
+                      : 'Salona ara ver, video duraklasın ve geri sayım başlasın.'}
+                  </p>
+                </div>
+              </div>
+              {cinemaState.scheduledBreak?.isActive ? (
+                <button
+                  type="button"
+                  onClick={() => onClearBreak?.()}
+                  className="px-3 py-1.5 rounded-[6px] bg-emerald-600 hover:bg-emerald-500 text-white font-medium text-xs transition cursor-pointer"
+                >
+                  Arayı Bitir ve Devam Et
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setShowIntermissionSection((prev) => !prev)}
+                  className="px-2.5 py-1 rounded-[6px] bg-white/[0.08] hover:bg-white/[0.14] text-[#f4f4f6] text-xs font-medium transition cursor-pointer"
+                >
+                  {showIntermissionSection ? 'Kapat' : '+ Mola Ekle / Başlat'}
+                </button>
+              )}
+            </div>
+
+            {/* If break is active, show status badge */}
+            {cinemaState.scheduledBreak?.isActive && (
+              <div className="p-2.5 rounded-[6px] bg-amber-500/15 border border-amber-500/30 flex items-center justify-between text-xs text-amber-200">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold">{cinemaState.scheduledBreak.reason}</span>
+                  <span className="text-[11px] text-amber-300 font-mono">
+                    ({cinemaState.scheduledBreak.durationMinutes} dk)
+                  </span>
+                </div>
+                <span className="text-[10px] font-mono text-amber-300">Başlatan: {cinemaState.scheduledBreak.scheduledBy}</span>
+              </div>
+            )}
+
+            {/* Intermission config form when open and not currently active */}
+            {!cinemaState.scheduledBreak?.isActive && showIntermissionSection && (
+              <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                {/* Quick preset minute buttons */}
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[1, 3, 5, 10, 15].map((mins) => (
+                    <button
+                      key={mins}
+                      type="button"
+                      onClick={() => setBreakMins(mins)}
+                      className={`px-2.5 py-1 rounded-[6px] text-xs font-medium transition cursor-pointer ${
+                        breakMins === mins
+                          ? 'bg-[#e50914] text-white'
+                          : 'bg-[#0c0c0e] border border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                      }`}
+                    >
+                      {mins} Dakika
+                    </button>
+                  ))}
+                  <div className="flex items-center gap-1 ml-auto">
+                    <span className="text-[10px] text-[#8e8e93]">Özel dk:</span>
+                    <input
+                      type="number"
+                      min="1"
+                      max="60"
+                      value={breakMins}
+                      onChange={(e) => setBreakMins(Math.max(1, Math.min(60, Number(e.target.value) || 1)))}
+                      className="w-12 h-6 px-1.5 rounded bg-[#0c0c0e] border border-white/[0.08] text-xs text-[#f4f4f6] text-center"
+                    />
+                  </div>
+                </div>
+
+                {/* Reason & Mode */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div>
+                    <span className="block text-[10px] text-[#8e8e93] mb-1">Mola Açıklaması / Sebep</span>
+                    <input
+                      type="text"
+                      value={breakReason}
+                      onChange={(e) => setBreakReason(e.target.value)}
+                      placeholder="Mısır & İçecek Molası"
+                      className="w-full h-[32px] px-2.5 rounded-[6px] bg-[#0c0c0e] border border-white/[0.08] text-xs text-[#f4f4f6] placeholder-[#8e8e93]/50 focus:outline-none focus:border-white/20"
+                    />
+                  </div>
+                  <div>
+                    <span className="block text-[10px] text-[#8e8e93] mb-1">Zamanlama Türü</span>
+                    <select
+                      value={breakMode}
+                      onChange={(e: any) => setBreakMode(e.target.value)}
+                      className="w-full h-[32px] px-2.5 rounded-[6px] bg-[#0c0c0e] border border-white/[0.08] text-xs text-[#f4f4f6] focus:outline-none focus:border-white/20"
+                    >
+                      <option value="immediate">Hemen Şimdi Başlat</option>
+                      <option value="video_timestamp">Video Dakikasında Başlat</option>
+                      <option value="clock_time">Saat Belirle (HH:MM)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {breakMode === 'video_timestamp' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#8e8e93]">Video Hangi Dakikada Dursun?</span>
+                    <input
+                      type="number"
+                      min="1"
+                      value={targetMinute}
+                      onChange={(e) => setTargetMinute(Math.max(1, Number(e.target.value) || 1))}
+                      className="w-16 h-7 px-2 rounded bg-[#0c0c0e] border border-white/[0.08] text-xs text-[#f4f4f6]"
+                    />
+                    <span className="text-[11px] text-[#8e8e93]">. dakikada</span>
+                  </div>
+                )}
+
+                {breakMode === 'clock_time' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] text-[#8e8e93]">Saat Kaçta Başlasın?</span>
+                    <input
+                      type="time"
+                      value={targetClock}
+                      onChange={(e) => setTargetClock(e.target.value)}
+                      className="h-7 px-2 rounded bg-[#0c0c0e] border border-white/[0.08] text-xs text-[#f4f4f6]"
+                    />
+                  </div>
+                )}
+
+                <div className="pt-1 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!onSetBreak) return;
+                      onSetBreak({
+                        mode: breakMode,
+                        durationMinutes: breakMins,
+                        reason: breakReason,
+                        targetVideoSeconds: breakMode === 'video_timestamp' ? targetMinute * 60 : undefined,
+                        targetClockTime: breakMode === 'clock_time' ? targetClock : undefined
+                      });
+                      setShowIntermissionSection(false);
+                      setSuccessMsg(`Ara verme ayarlandı (${breakMins} dk)`);
+                      setTimeout(() => setSuccessMsg(''), 3000);
+                    }}
+                    className="px-4 py-1.5 rounded-[6px] bg-[#e50914] hover:bg-[#b80710] text-white font-medium text-xs transition cursor-pointer flex items-center gap-1.5"
+                  >
+                    <span>🍿 Molayı Başlat / Planla ({breakMins} dk)</span>
+                  </button>
                 </div>
               </div>
             )}

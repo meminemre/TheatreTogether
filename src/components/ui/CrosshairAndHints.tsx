@@ -1,10 +1,12 @@
 import React, { useState, useEffect } from 'react';
 import { SeatInfo } from '../../types/cinema';
-import { Armchair, CupSoda } from 'lucide-react';
+import { Armchair, BedDouble, CupSoda, Sliders, DoorOpen } from 'lucide-react';
+import { BoothProximityHint } from '../3d/PlayerController';
 
 interface CrosshairAndHintsProps {
   nearSeat: SeatInfo | null;
   nearPopcorn?: boolean;
+  nearBoothHint?: BoothProximityHint;
   popcornMunchUntil?: number | null;
   isSeated: boolean;
   isPointerLocked: boolean;
@@ -14,6 +16,7 @@ interface CrosshairAndHintsProps {
 export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
   nearSeat,
   nearPopcorn = false,
+  nearBoothHint = null,
   popcornMunchUntil = null,
   isSeated,
   isPointerLocked,
@@ -60,9 +63,18 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
   return (
     <>
       {/* Center Reticle Dot */}
-      {isPointerLocked && !isSeated && !isWatchOnlyMode && (
+      {!isSeated && !isWatchOnlyMode && (
         <div className="fixed inset-0 pointer-events-none flex items-center justify-center z-20">
-          <div className="w-1.5 h-1.5 rounded-full bg-white/75 ring-1 ring-black/50" />
+          <div
+            className={`rounded-full transition-transform ${
+              nearBoothHint &&
+              nearBoothHint !== 'console' &&
+              nearBoothHint !== 'enter_booth' &&
+              nearBoothHint !== 'exit_booth'
+                ? 'w-2.5 h-2.5 bg-[#38bdf8] ring-2 ring-white/90 scale-110'
+                : 'w-1.5 h-1.5 bg-white/80 ring-1 ring-black/50'
+            }`}
+          />
         </div>
       )}
 
@@ -76,8 +88,49 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
         </div>
       )}
 
+      {/* Near Open-Front Balcony 3D Control Desk or Quick-Access Point Hint */}
+      {!isSeated && !isWatchOnlyMode && nearBoothHint && (
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
+          <div className="px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/95 border border-sky-500/40 text-[#f4f4f6] flex items-center gap-2 text-xs font-medium shadow-lg">
+            {nearBoothHint === 'enter_booth' || nearBoothHint === 'exit_booth' ? (
+              <DoorOpen className="w-3.5 h-3.5 text-[#38bdf8]" />
+            ) : (
+              <Sliders className="w-3.5 h-3.5 text-[#38bdf8]" />
+            )}
+            <span>
+              {nearBoothHint === 'console' ? (
+                <>
+                  Paneldeki İstediğin Tuşa Bakıp{' '}
+                  <kbd className="px-1.5 py-0.5 bg-white/[0.12] text-[#38bdf8] rounded font-mono text-[11px]">
+                    E
+                  </kbd>{' '}
+                  Tuşuna Bas
+                </>
+              ) : nearBoothHint === 'enter_booth' || nearBoothHint === 'exit_booth' ? (
+                <>
+                  Press{' '}
+                  <kbd className="px-1.5 py-0.5 bg-white/[0.1] text-[#38bdf8] rounded font-mono text-[11px]">
+                    E
+                  </kbd>{' '}
+                  {nearBoothHint === 'enter_booth'
+                    ? 'to Enter Open-Front Control Balcony'
+                    : 'to Return to Auditorium Floor'}
+                </>
+              ) : (
+                <>
+                  <kbd className="px-1.5 py-0.5 bg-[#38bdf8]/20 text-[#38bdf8] border border-[#38bdf8]/40 rounded font-mono text-[11px] font-bold">
+                    E
+                  </kbd>{' '}
+                  Tuşuna Bas → <span className="text-[#38bdf8] font-semibold">{nearBoothHint}</span>
+                </>
+              )}
+            </span>
+          </div>
+        </div>
+      )}
+
       {/* Near Popcorn Bucket Hint */}
-      {!isSeated && !isWatchOnlyMode && nearPopcorn && (
+      {!isSeated && !isWatchOnlyMode && !nearBoothHint && nearPopcorn && (
         <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
           <div className="px-3 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-[#f4f4f6] flex items-center gap-2 text-xs font-medium">
             <CupSoda className="w-3.5 h-3.5 text-[#8e8e93]" />
@@ -92,17 +145,23 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
         </div>
       )}
 
-      {/* Near Seat Hint (Disappears immediately when seated) */}
-      {!isSeated && !isWatchOnlyMode && !nearPopcorn && nearSeat && (
+      {/* Near VIP Cinema Bed or Stadium Recliner Hint */}
+      {!isSeated && !isWatchOnlyMode && !nearBoothHint && !nearPopcorn && nearSeat && (
         <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
-          <div className="px-3 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-[#f4f4f6] flex items-center gap-2 text-xs font-medium">
-            <Armchair className="w-3.5 h-3.5 text-[#8e8e93]" />
+          <div className="px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-[#f4f4f6] flex items-center gap-2 text-xs font-medium">
+            {nearSeat.isBed ? (
+              <BedDouble className="w-3.5 h-3.5 text-[#f59e0b]" />
+            ) : (
+              <Armchair className="w-3.5 h-3.5 text-[#8e8e93]" />
+            )}
             <span>
               Press{' '}
               <kbd className="px-1.5 py-0.5 bg-white/[0.08] text-[#f4f4f6] rounded font-mono text-[11px]">
                 E
               </kbd>{' '}
-              to Sit
+              {nearSeat.isBed
+                ? `to Lounge on ${nearSeat.label || 'VIP Cinema Bed'}`
+                : `to Sit (${nearSeat.label || `Row ${nearSeat.row}`})`}
             </span>
           </div>
         </div>

@@ -3,8 +3,9 @@ import { X, Check, Volume2, VolumeX, Tv, ShieldCheck, Sparkles } from 'lucide-re
 import {
   AvatarConfig,
   AvatarArchetype,
-  AvatarOutfitStyle,
+  AvatarHairStyle,
   AvatarHeadwear,
+  AvatarEyewear,
   AvatarBackBling,
   AudioSettings,
   DEFAULT_AVATAR_CONFIG
@@ -13,6 +14,7 @@ import { AvatarStudioPreview } from '../3d/AvatarStudioPreview';
 import { AdvancedVoiceSettingsModal } from './AdvancedVoiceSettingsModal';
 import { spatialVoice } from '../../audio/spatialVoiceEngine';
 import { setMasterAudioVolume } from '../../audio/soundEffects';
+import { ICONIC_PRESETS } from './OnboardingWizard';
 
 interface InGameSettingsModalProps {
   isOpen: boolean;
@@ -28,54 +30,86 @@ interface InGameSettingsModalProps {
 }
 
 const ARCHETYPES: { id: AvatarArchetype; label: string }[] = [
-  { id: 'classic_minimal', label: 'Classic Minimal' },
-  { id: 'cinema_pro', label: 'Cinema Pro' },
-  { id: 'neo_cyber', label: 'Neo-Cyber' },
-  { id: 'cozy_knitted', label: 'Cozy Knitted' },
-  { id: 'urban_street', label: 'Urban Street' }
+  { id: 'street_hoodie', label: 'Street Hoodie' },
+  { id: 'varsity_jacket', label: 'Varsity Jacket' },
+  { id: 'cinema_suit', label: 'Cinema Suit' },
+  { id: 'cozy_oversized', label: 'Cozy Oversized' },
+  { id: 'techwear_vest', label: 'Techwear Vest' }
 ];
 
-const OUTFIT_STYLES: { id: AvatarOutfitStyle; label: string }[] = [
-  { id: 'casual_hoodie', label: 'Casual Hoodie' },
-  { id: 'cinema_tuxedo', label: 'Cinema Tuxedo' },
-  { id: 'neon_cyber_jacket', label: 'Cyber Jacket' },
-  { id: 'varsity_jacket', label: 'Varsity Jacket' }
+const HAIR_STYLE_OPTIONS: { id: AvatarHairStyle; label: string }[] = [
+  { id: 'none', label: 'None' },
+  { id: 'textured_quiff', label: 'Textured Quiff' },
+  { id: 'soft_bob', label: 'Soft Bob' },
+  { id: 'long_ponytail', label: 'Long Ponytail' },
+  { id: 'wavy_curtains', label: 'Wavy Curtains' },
+  { id: 'space_buns', label: 'Space Buns' },
+  { id: 'curly_afro_puff', label: 'Curly Afro' },
+  { id: 'messy_fringe', label: 'Messy Fringe' }
 ];
 
 const HEADWEAR_OPTIONS: { id: AvatarHeadwear; label: string }[] = [
   { id: 'none', label: 'None' },
-  { id: 'cinema_glasses', label: '3D Glasses' },
-  { id: 'crown', label: 'Crown' },
-  { id: 'wizard_hat', label: 'Wizard Hat' },
-  { id: 'gaming_headset', label: 'Gaming Headset' },
-  { id: 'cowboy_hat', label: 'Cowboy Hat' }
+  { id: 'baseball_cap', label: 'Baseball Cap' },
+  { id: 'cozy_beanie', label: 'Cozy Beanie' },
+  { id: 'forehead_3d_glasses', label: '3D Glasses (Forehead)' },
+  { id: 'headphones', label: 'Headphones' },
+  { id: 'crown', label: 'Crown' }
+];
+
+const EYEWEAR_OPTIONS: { id: AvatarEyewear; label: string }[] = [
+  { id: 'none', label: 'None' },
+  { id: 'retro_3d_glasses', label: 'Retro Red/Cyan 3D' },
+  { id: 'wayfarer_sunglasses', label: 'Wayfarer Sunglasses' },
+  { id: 'round_wire_glasses', label: 'Round Wire Glasses' },
+  { id: 'cyber_visor', label: 'Cyber Visor' }
 ];
 
 const BACK_BLING_OPTIONS: { id: AvatarBackBling; label: string }[] = [
   { id: 'none', label: 'None' },
-  { id: 'neon_wings', label: 'Cyber Wings' },
-  { id: 'jetpack', label: 'Jetpack' },
-  { id: 'katana_blades', label: 'Katana Blades' },
-  { id: 'classic_backpack', label: 'Backpack' }
+  { id: 'mini_backpack', label: 'Mini Backpack' },
+  { id: 'popcorn_bucket_pack', label: 'Popcorn Bucket Pack' },
+  { id: 'cape', label: 'Cape' },
+  { id: 'guitar_case', label: 'Guitar Case' },
+  { id: 'angel_cyber_wings', label: 'Angel/Cyber Wings' }
 ];
 
 const SKIN_TONES = [
-  { name: 'Pale', hex: '#fed7aa' },
-  { name: 'Tan', hex: '#fcd34d' },
-  { name: 'Bronze', hex: '#d97706' },
-  { name: 'Mocha', hex: '#78350f' },
-  { name: 'Slate', hex: '#94a3b8' },
-  { name: 'Ivory', hex: '#f8fafc' }
+  { name: 'Porcelain', hex: '#fde6d8' },
+  { name: 'Peach', hex: '#fed7aa' },
+  { name: 'Warm Tan', hex: '#fcd34d' },
+  { name: 'Golden Bronze', hex: '#d97706' },
+  { name: 'Rich Mocha', hex: '#92400e' },
+  { name: 'Deep Espresso', hex: '#451a03' }
+];
+
+const HAIR_COLORS = [
+  { name: 'Espresso Black', hex: '#1e293b' },
+  { name: 'Chestnut Brown', hex: '#78350f' },
+  { name: 'Honey Blonde', hex: '#fbbf24' },
+  { name: 'Copper Auburn', hex: '#ea580c' },
+  { name: 'Crimson Rose', hex: '#e11d48' },
+  { name: 'Frost Silver', hex: '#e2e8f0' },
+  { name: 'Cyber Cyan', hex: '#06b6d4' }
 ];
 
 const OUTFIT_COLORS = [
   { name: 'Cinema Red', hex: '#e50914' },
   { name: 'Royal Blue', hex: '#2563eb' },
   { name: 'Emerald', hex: '#10b981' },
-  { name: 'Amber', hex: '#f59e0b' },
-  { name: 'Crimson', hex: '#be123c' },
-  { name: 'Charcoal', hex: '#334155' },
+  { name: 'Amber Gold', hex: '#f59e0b' },
+  { name: 'Violet', hex: '#7c3aed' },
+  { name: 'Rose Pink', hex: '#ec4899' },
   { name: 'Pure White', hex: '#f4f4f6' },
+  { name: 'Onyx Black', hex: '#18181b' }
+];
+
+const ACCENT_COLORS = [
+  { name: 'Crisp White', hex: '#f4f4f6' },
+  { name: 'Cyber Cyan', hex: '#38bdf8' },
+  { name: 'Gold Trim', hex: '#fbbf24' },
+  { name: 'Neon Emerald', hex: '#34d399' },
+  { name: 'Hot Rose', hex: '#fb7185' },
   { name: 'Onyx', hex: '#18181b' }
 ];
 
@@ -92,8 +126,8 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
 }) => {
   const [activeTab, setActiveTab] = useState<'avatar' | 'audio'>('avatar');
   const [activeCategory, setActiveCategory] = useState<
-    'body' | 'outfit' | 'headwear' | 'accessory'
-  >('body');
+    'outfit' | 'hair' | 'headwear' | 'eyewear' | 'backbling'
+  >('outfit');
   const [localAvatar, setLocalAvatar] = useState<AvatarConfig>({
     ...DEFAULT_AVATAR_CONFIG,
     ...avatarConfig
@@ -353,177 +387,393 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                 />
               </div>
 
-              {/* Category Selector */}
-              <div className="flex items-center gap-1 p-1 bg-[#141417] border border-white/[0.08] rounded-[8px]">
-                {(
-                  [
-                    { id: 'body', label: 'Body' },
-                    { id: 'outfit', label: 'Outfit' },
-                    { id: 'headwear', label: 'Headwear' },
-                    { id: 'accessory', label: 'Accessory' }
-                  ] as const
-                ).map((tab) => (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    onClick={() => setActiveCategory(tab.id)}
-                    className={`flex-1 h-[30px] px-2.5 rounded-[6px] text-xs font-medium transition cursor-pointer ${
-                      activeCategory === tab.id
-                        ? 'bg-[#f4f4f6] text-[#0c0c0e]'
-                        : 'text-[#8e8e93] hover:text-[#f4f4f6]'
-                    }`}
-                  >
-                    {tab.label}
-                  </button>
-                ))}
+              {/* Mode Selector: Custom Avatar vs Iconic Presets */}
+              <div className="flex items-center gap-1.5 p-1 bg-[#141417] border border-white/[0.08] rounded-[8px]">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalAvatar((prev) => ({
+                      ...prev,
+                      characterType: 'custom',
+                      presetId: undefined,
+                      archetype: [
+                        'blocky_builder',
+                        'blocky_explorer',
+                        'brick_classic',
+                        'cyber_runner',
+                        'star_plumber',
+                        'tomb_adventurer'
+                      ].includes(prev.archetype as any)
+                        ? 'street_hoodie'
+                        : prev.archetype
+                    }));
+                  }}
+                  className={`flex-1 h-[30px] px-2 rounded-[6px] text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                    localAvatar.characterType !== 'preset'
+                      ? 'bg-[#f4f4f6] text-[#0c0c0e] shadow-sm'
+                      : 'text-[#8e8e93] hover:text-[#f4f4f6]'
+                  }`}
+                >
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Custom Avatar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const defaultPreset = localAvatar.presetId || 'blocky_builder';
+                    const found =
+                      ICONIC_PRESETS.find((p) => p.id === defaultPreset) || ICONIC_PRESETS[0];
+                    setLocalAvatar((prev) => ({
+                      ...prev,
+                      characterType: 'preset',
+                      presetId: found.id,
+                      archetype: found.id as any,
+                      gender: found.gender
+                    }));
+                  }}
+                  className={`flex-1 h-[30px] px-2 rounded-[6px] text-xs font-semibold transition cursor-pointer flex items-center justify-center gap-1.5 ${
+                    localAvatar.characterType === 'preset'
+                      ? 'bg-[#f4f4f6] text-[#0c0c0e] shadow-sm'
+                      : 'text-[#8e8e93] hover:text-[#f4f4f6]'
+                  }`}
+                >
+                  <span>⭐</span>
+                  Iconic Presets
+                </button>
               </div>
 
-              {/* Category Options */}
-              <div className="min-h-[120px] space-y-3">
-                {activeCategory === 'body' && (
-                  <>
-                    <div className="flex flex-wrap gap-1.5">
-                      {ARCHETYPES.map((arch) => (
+              {localAvatar.characterType === 'preset' ? (
+                <div className="space-y-2.5">
+                  {/* 6 Iconic Preset Cards Grid */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {ICONIC_PRESETS.map((preset) => {
+                      const isSelected =
+                        (localAvatar.presetId || 'blocky_builder') === preset.id;
+                      return (
                         <button
-                          key={arch.id}
+                          key={preset.id}
                           type="button"
-                          onClick={() =>
-                            setLocalAvatar((prev) => ({ ...prev, archetype: arch.id }))
-                          }
-                          className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
-                            (localAvatar.archetype || 'classic_minimal') === arch.id
-                              ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
-                              : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                          onClick={() => {
+                            setLocalAvatar((prev) => ({
+                              ...prev,
+                              characterType: 'preset',
+                              presetId: preset.id,
+                              archetype: preset.id as any,
+                              gender: preset.gender
+                            }));
+                          }}
+                          className={`p-2.5 rounded-[8px] border text-left transition cursor-pointer flex flex-col justify-between min-h-[74px] ${
+                            isSelected
+                              ? 'bg-[#1e1e24] border-white text-[#f4f4f6] ring-1 ring-white/50'
+                              : 'bg-[#141417] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6] hover:border-white/20'
                           }`}
                         >
-                          {arch.label}
+                          <div className="flex items-center justify-between w-full">
+                            <span className="text-base">{preset.icon}</span>
+                            <span
+                              className={`text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                                preset.gender === 'female'
+                                  ? 'bg-pink-500/15 text-pink-300 border border-pink-500/30'
+                                  : 'bg-blue-500/15 text-blue-300 border border-blue-500/30'
+                              }`}
+                            >
+                              {preset.gender === 'female' ? '♀ Female' : '♂ Male'}
+                            </span>
+                          </div>
+                          <div className="mt-1">
+                            <span className="text-xs font-semibold text-[#f4f4f6] block leading-tight">
+                              {preset.label}
+                            </span>
+                            <span className="text-[10px] text-[#8e8e93] block truncate">
+                              {preset.sublabel}
+                            </span>
+                          </div>
                         </button>
-                      ))}
+                      );
+                    })}
+                  </div>
+
+                  {/* Locked Customization Banner */}
+                  <div className="p-2.5 bg-[#18181b] border border-amber-500/30 rounded-[8px] flex items-center gap-2.5">
+                    <span className="text-base">🔒</span>
+                    <div className="min-w-0">
+                      <span className="text-xs font-semibold text-amber-300 block">
+                        Iconic Preset — Customization Locked
+                      </span>
+                      <span className="text-[11px] text-[#8e8e93] block truncate">
+                        This legendary character model uses optimized classic geometry and locked signature colors.
+                      </span>
                     </div>
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5">
-                        {SKIN_TONES.map((s) => (
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {/* Gender / Body Style Selector */}
+                  <div className="flex items-center justify-between p-2 rounded-[8px] bg-[#141417] border border-white/[0.06]">
+                    <span className="text-xs font-medium text-[#8e8e93]">
+                      Gender / Body Style:
+                    </span>
+                    <div className="flex items-center gap-1 bg-[#0c0c0e] p-0.5 rounded-[6px] border border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLocalAvatar((prev) => ({ ...prev, gender: 'male' }))
+                        }
+                        className={`h-[26px] px-3 rounded-[5px] text-xs font-semibold transition cursor-pointer ${
+                          (localAvatar.gender || 'male') === 'male'
+                            ? 'bg-[#f4f4f6] text-[#0c0c0e]'
+                            : 'text-[#8e8e93] hover:text-[#f4f4f6]'
+                        }`}
+                      >
+                        ♂ Male
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setLocalAvatar((prev) => ({ ...prev, gender: 'female' }))
+                        }
+                        className={`h-[26px] px-3 rounded-[5px] text-xs font-semibold transition cursor-pointer ${
+                          localAvatar.gender === 'female'
+                            ? 'bg-[#f4f4f6] text-[#0c0c0e]'
+                            : 'text-[#8e8e93] hover:text-[#f4f4f6]'
+                        }`}
+                      >
+                        ♀ Female
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Category Selector */}
+                  <div className="flex items-center gap-1 p-1 bg-[#141417] border border-white/[0.08] rounded-[8px]">
+                    {(
+                      [
+                        { id: 'outfit', label: 'Outfit' },
+                        { id: 'hair', label: 'Hair & Skin' },
+                        { id: 'headwear', label: 'Headwear' },
+                        { id: 'eyewear', label: 'Eyewear' },
+                        { id: 'backbling', label: 'Back Bling' }
+                      ] as const
+                    ).map((tab) => (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        onClick={() => setActiveCategory(tab.id)}
+                        className={`flex-1 h-[30px] px-2 rounded-[6px] text-xs font-medium transition cursor-pointer ${
+                          activeCategory === tab.id
+                            ? 'bg-[#f4f4f6] text-[#0c0c0e]'
+                            : 'text-[#8e8e93] hover:text-[#f4f4f6]'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Category Options */}
+                  <div className="min-h-[120px] space-y-3">
+                    {activeCategory === 'outfit' && (
+                      <>
+                        <div className="flex flex-wrap gap-1.5">
+                          {ARCHETYPES.map((arch) => (
+                            <button
+                              key={arch.id}
+                              type="button"
+                              onClick={() =>
+                                setLocalAvatar((prev) => ({ ...prev, archetype: arch.id }))
+                              }
+                              className={`h-[30px] px-2.5 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
+                                (localAvatar.archetype || 'street_hoodie') === arch.id
+                                  ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
+                                  : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                              }`}
+                            >
+                              {arch.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-[#8e8e93] mr-0.5">Primary:</span>
+                            {OUTFIT_COLORS.map((c) => (
+                              <button
+                                key={c.hex}
+                                type="button"
+                                onClick={() =>
+                                  setLocalAvatar((prev) => ({ ...prev, outfitColor: c.hex }))
+                                }
+                                title={c.name}
+                                className={`w-5 h-5 rounded-[5px] border transition cursor-pointer ${
+                                  localAvatar.outfitColor === c.hex
+                                    ? 'border-white scale-110'
+                                    : 'border-white/[0.12] opacity-75 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: c.hex }}
+                              />
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-[#8e8e93] mr-0.5">Accent:</span>
+                            {ACCENT_COLORS.map((c) => (
+                              <button
+                                key={c.hex}
+                                type="button"
+                                onClick={() =>
+                                  setLocalAvatar((prev) => ({
+                                    ...prev,
+                                    accentColor: c.hex,
+                                    outfitStyle: c.hex
+                                  }))
+                                }
+                                title={c.name}
+                                className={`w-5 h-5 rounded-[5px] border transition cursor-pointer ${
+                                  (localAvatar.accentColor || '#f4f4f6') === c.hex
+                                    ? 'border-white scale-110'
+                                    : 'border-white/[0.12] opacity-75 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: c.hex }}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {activeCategory === 'hair' && (
+                      <>
+                        <div className="flex flex-wrap gap-1.5">
+                          {HAIR_STYLE_OPTIONS.map((h) => (
+                            <button
+                              key={h.id}
+                              type="button"
+                              onClick={() =>
+                                setLocalAvatar((prev) => ({ ...prev, hairStyle: h.id }))
+                              }
+                              className={`h-[30px] px-2.5 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
+                                localAvatar.hairStyle === h.id
+                                  ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
+                                  : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                              }`}
+                            >
+                              {h.label}
+                            </button>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-[#8e8e93] mr-0.5">Skin:</span>
+                            {SKIN_TONES.map((s) => (
+                              <button
+                                key={s.hex}
+                                type="button"
+                                onClick={() =>
+                                  setLocalAvatar((prev) => ({
+                                    ...prev,
+                                    skinTone: s.hex,
+                                    skinColor: s.hex
+                                  }))
+                                }
+                                title={s.name}
+                                className={`w-5 h-5 rounded-[5px] border transition cursor-pointer ${
+                                  (localAvatar.skinTone || localAvatar.skinColor) === s.hex
+                                    ? 'border-white scale-110'
+                                    : 'border-white/[0.12] opacity-75 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: s.hex }}
+                              />
+                            ))}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-[#8e8e93] mr-0.5">Hair:</span>
+                            {HAIR_COLORS.map((hc) => (
+                              <button
+                                key={hc.hex}
+                                type="button"
+                                onClick={() =>
+                                  setLocalAvatar((prev) => ({ ...prev, hairColor: hc.hex }))
+                                }
+                                title={hc.name}
+                                className={`w-5 h-5 rounded-[5px] border transition cursor-pointer ${
+                                  localAvatar.hairColor === hc.hex
+                                    ? 'border-white scale-110'
+                                    : 'border-white/[0.12] opacity-75 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: hc.hex }}
+                              />
+                            ))}
+                          </div>
+                        </div>
+                      </>
+                    )}
+
+                    {activeCategory === 'headwear' && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {HEADWEAR_OPTIONS.map((hw) => (
                           <button
-                            key={s.hex}
+                            key={hw.id}
                             type="button"
                             onClick={() =>
-                              setLocalAvatar((prev) => ({ ...prev, skinColor: s.hex }))
+                              setLocalAvatar((prev) => ({ ...prev, headwear: hw.id }))
                             }
-                            title={s.name}
-                            className={`w-6 h-6 rounded-[6px] border transition cursor-pointer ${
-                              localAvatar.skinColor === s.hex
-                                ? 'border-white scale-105'
-                                : 'border-white/[0.12] opacity-75 hover:opacity-100'
-                            }`}
-                            style={{ backgroundColor: s.hex }}
-                          />
-                        ))}
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {(['none', 'short', 'spiky', 'long'] as const).map((h) => (
-                          <button
-                            key={h}
-                            type="button"
-                            onClick={() =>
-                              setLocalAvatar((prev) => ({ ...prev, hairStyle: h }))
-                            }
-                            className={`h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium capitalize border transition cursor-pointer ${
-                              localAvatar.hairStyle === h
+                            className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
+                              localAvatar.headwear === hw.id
                                 ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
                                 : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
                             }`}
                           >
-                            {h}
+                            {hw.label}
                           </button>
                         ))}
                       </div>
-                    </div>
-                  </>
-                )}
+                    )}
 
-                {activeCategory === 'outfit' && (
-                  <>
-                    <div className="flex flex-wrap gap-1.5">
-                      {OUTFIT_STYLES.map((st) => (
-                        <button
-                          key={st.id}
-                          type="button"
-                          onClick={() =>
-                            setLocalAvatar((prev) => ({ ...prev, outfitStyle: st.id }))
-                          }
-                          className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
-                            (localAvatar.outfitStyle || 'casual_hoodie') === st.id
-                              ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
-                              : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
-                          }`}
-                        >
-                          {st.label}
-                        </button>
-                      ))}
-                    </div>
-                    <div className="flex items-center gap-1.5">
-                      {OUTFIT_COLORS.map((c) => (
-                        <button
-                          key={c.hex}
-                          type="button"
-                          onClick={() =>
-                            setLocalAvatar((prev) => ({ ...prev, outfitColor: c.hex }))
-                          }
-                          title={c.name}
-                          className={`w-6 h-6 rounded-[6px] border transition cursor-pointer ${
-                            localAvatar.outfitColor === c.hex
-                              ? 'border-white scale-105'
-                              : 'border-white/[0.12] opacity-75 hover:opacity-100'
-                          }`}
-                          style={{ backgroundColor: c.hex }}
-                        />
-                      ))}
-                    </div>
-                  </>
-                )}
+                    {activeCategory === 'eyewear' && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {EYEWEAR_OPTIONS.map((ew) => (
+                          <button
+                            key={ew.id}
+                            type="button"
+                            onClick={() =>
+                              setLocalAvatar((prev) => ({
+                                ...prev,
+                                eyewear: ew.id,
+                                expression: ew.id
+                              }))
+                            }
+                            className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
+                              (localAvatar.eyewear || 'none') === ew.id
+                                ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
+                                : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                            }`}
+                          >
+                            {ew.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
 
-                {activeCategory === 'headwear' && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {HEADWEAR_OPTIONS.map((hw) => (
-                      <button
-                        key={hw.id}
-                        type="button"
-                        onClick={() =>
-                          setLocalAvatar((prev) => ({ ...prev, headwear: hw.id }))
-                        }
-                        className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
-                          localAvatar.headwear === hw.id
-                            ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
-                            : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
-                        }`}
-                      >
-                        {hw.label}
-                      </button>
-                    ))}
+                    {activeCategory === 'backbling' && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {BACK_BLING_OPTIONS.map((bb) => (
+                          <button
+                            key={bb.id}
+                            type="button"
+                            onClick={() =>
+                              setLocalAvatar((prev) => ({ ...prev, backBling: bb.id }))
+                            }
+                            className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
+                              (localAvatar.backBling || 'none') === bb.id
+                                ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
+                                : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                            }`}
+                          >
+                            {bb.label}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
-                )}
-
-                {activeCategory === 'accessory' && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {BACK_BLING_OPTIONS.map((bb) => (
-                      <button
-                        key={bb.id}
-                        type="button"
-                        onClick={() =>
-                          setLocalAvatar((prev) => ({ ...prev, backBling: bb.id }))
-                        }
-                        className={`h-[32px] px-3 rounded-[6px] text-xs font-medium border transition cursor-pointer ${
-                          (localAvatar.backBling || 'none') === bb.id
-                            ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
-                            : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
-                        }`}
-                      >
-                        {bb.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
+                </div>
+              )}
 
               <div className="pt-2">
                 <button

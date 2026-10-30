@@ -1,5 +1,6 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import * as THREE from 'three';
+import { useFrame, useThree } from '@react-three/fiber';
 import { Instances, Instance } from '@react-three/drei';
 import {
   createLobbyCarpetTexture,
@@ -10,29 +11,137 @@ import {
   createTilesTexture,
   createMoviePosterTexture
 } from '../../utils/proceduralTextures';
-import { SeatInfo } from '../../types/cinema';
+import {
+  BoothControlState,
+  CinemaState,
+  MutablePlayerTarget,
+  QueueItem,
+  SeatInfo,
+  SideDoorsMode,
+  SurroundSoundMode,
+  TheaterOccupancy
+} from '../../types/cinema';
+import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
+import { playSitSound } from '../../audio/soundEffects';
 
-// Interactive popcorn bucket position on the U-shaped Concession & Ticket Stand on the left lobby side
-export const POPCORN_BUCKET_WORLD_POS: [number, number, number] = [-8.1, 1.3, 13.75];
+// Interactive popcorn bucket position on the Concession & Ticket Stand on the left lobby side (facing +X inward toward center walkway)
+export const POPCORN_BUCKET_WORLD_POS: [number, number, number] = [-10.1, 1.3, 12.25];
+
+// Kept exported for backwards-compatibility if referenced elsewhere
+export const BOOTH_CONSOLE_WORLD_POS: [number, number, number] = [0.0, 7.8, -2.55];
+export const BOOTH_ACCESS_LOWER_POS: [number, number, number] = [-8.2, 5.1, -2.6];
+export const BOOTH_ACCESS_UPPER_POS: [number, number, number] = [-5.8, 7.8, -1.8];
+
+export interface BoothAimedButtonInfo {
+  id: string;
+  label: string;
+  localX: number;
+  localZ: number;
+  w: number;
+  h: number;
+}
+
+class BoothConsoleAimController {
+  private aimedButton: BoothAimedButtonInfo | null = null;
+  private handlers: Record<string, () => void> = {};
+
+  public setHandlers(handlers: Record<string, () => void>) {
+    this.handlers = handlers;
+  }
+
+  public setAimedButton(btn: BoothAimedButtonInfo | null) {
+    this.aimedButton = btn;
+  }
+
+  public getAimedButton(): BoothAimedButtonInfo | null {
+    return this.aimedButton;
+  }
+
+  public triggerAimedButton(): boolean {
+    if (!this.aimedButton) return false;
+    const fn = this.handlers[this.aimedButton.id];
+    if (fn) {
+      playSitSound();
+      fn();
+      return true;
+    }
+    return false;
+  }
+}
+
+export const boothConsoleAimController = new BoothConsoleAimController();
+
+const BOOTH_BUTTON_LAYOUT: BoothAimedButtonInfo[] = [
+  // Left Wing Panel (panel center X = -1.64)
+  { id: 'left_light_auto', label: 'IŞIK: OTO MOD', localX: -1.64 - 0.375, localZ: -0.1, w: 0.22, h: 0.21 },
+  { id: 'left_light_dim', label: 'IŞIK: FİLM (KARART)', localX: -1.64 - 0.125, localZ: -0.1, w: 0.22, h: 0.21 },
+  { id: 'left_light_intermission', label: 'IŞIK: LOŞ (MOLA IŞIĞI)', localX: -1.64 + 0.125, localZ: -0.1, w: 0.22, h: 0.21 },
+  { id: 'left_light_bright', label: 'IŞIK: TAM AYDINLIK', localX: -1.64 + 0.375, localZ: -0.1, w: 0.22, h: 0.21 },
+  { id: 'left_ltcgi_0', label: 'LTCGI EKRAN IŞIĞI: %0 (KAPALI)', localX: -1.64 - 0.375, localZ: 0.2, w: 0.22, h: 0.21 },
+  { id: 'left_ltcgi_50', label: 'LTCGI EKRAN IŞIĞI: %50', localX: -1.64 - 0.125, localZ: 0.2, w: 0.22, h: 0.21 },
+  { id: 'left_ltcgi_85', label: 'LTCGI EKRAN IŞIĞI: %85', localX: -1.64 + 0.125, localZ: 0.2, w: 0.22, h: 0.21 },
+  { id: 'left_ltcgi_100', label: 'LTCGI EKRAN IŞIĞI: %100', localX: -1.64 + 0.375, localZ: 0.2, w: 0.22, h: 0.21 },
+
+  // Center Master Touch-Deck Panel (panel center X = 0.0)
+  { id: 'center_top_play', label: 'OYNAT / DURAKLAT', localX: 0.68, localZ: -0.24, w: 0.64, h: 0.15 },
+  { id: 'center_play_pause', label: '⏸ DURAKLAT / ▶ OYNAT', localX: -0.75, localZ: -0.01, w: 0.47, h: 0.19 },
+  { id: 'center_skip', label: '⏭ VİDEOYU ATLA (SIRADAKİ)', localX: -0.25, localZ: -0.01, w: 0.47, h: 0.19 },
+  { id: 'center_break', label: '🍿 +5 DK MOLA BAŞLAT', localX: 0.25, localZ: -0.01, w: 0.47, h: 0.19 },
+  { id: 'center_autoplay', label: 'OTO-GEÇİŞ: AÇ / KAPAT', localX: 0.75, localZ: -0.01, w: 0.47, h: 0.19 },
+  { id: 'center_sintel', label: '🎬 SINTEL (4K) OYNAT', localX: -0.75, localZ: 0.22, w: 0.47, h: 0.18 },
+  { id: 'center_bbb', label: '🐰 BIG BUCK BUNNY OYNAT', localX: -0.25, localZ: 0.22, w: 0.47, h: 0.18 },
+  { id: 'center_retro', label: '🎞️ RETRO SİNEMA OYNAT', localX: 0.25, localZ: 0.22, w: 0.47, h: 0.18 },
+  { id: 'center_skip_bottom', label: '⏭ SIRADAKİ FİLME GEÇ', localX: 0.75, localZ: 0.22, w: 0.47, h: 0.18 },
+
+  // Right Wing Panel (panel center X = +1.64)
+  { id: 'right_audio_stereo', label: 'SES: 2.0 STEREO', localX: 1.64 - 0.32, localZ: -0.1, w: 0.29, h: 0.21 },
+  { id: 'right_audio_5_1', label: 'SES: 5.1 SURROUND', localX: 1.64 + 0.0, localZ: -0.1, w: 0.29, h: 0.21 },
+  { id: 'right_audio_7_1', label: 'SES: 7.1 IMAX SURROUND', localX: 1.64 + 0.32, localZ: -0.1, w: 0.29, h: 0.21 },
+  { id: 'right_doors_auto', label: 'KAPI: OTOMATİK SENSÖRLÜ', localX: 1.64 - 0.32, localZ: 0.2, w: 0.29, h: 0.21 },
+  { id: 'right_doors_open', label: 'KAPI: SÜREKLİ AÇIK TUT', localX: 1.64 + 0.0, localZ: 0.2, w: 0.29, h: 0.21 },
+  { id: 'right_break_5m', label: '+5 DK MOLA BAŞLAT', localX: 1.64 + 0.32, localZ: 0.2, w: 0.29, h: 0.21 }
+];
 
 // Shared static geometries & lightweight materials for ultra-low CPU/GPU draw calls
-const SEAT_PEDESTAL_GEO = new THREE.CylinderGeometry(0.07, 0.1, 0.45, 8);
-const SEAT_CUSHION_GEO = new THREE.BoxGeometry(0.74, 0.14, 0.66);
-const SEAT_BACKREST_GEO = new THREE.BoxGeometry(0.74, 0.82, 0.15);
-const SEAT_ARMREST_GEO = new THREE.BoxGeometry(0.1, 0.09, 0.6);
+const SEAT_PEDESTAL_GEO = new THREE.CylinderGeometry(0.08, 0.12, 0.36, 8);
+const SEAT_CUSHION_GEO = new THREE.BoxGeometry(0.78, 0.14, 0.68);
+const SEAT_BACKREST_GEO = new THREE.BoxGeometry(0.76, 0.84, 0.16);
+const SEAT_HEADREST_GEO = new THREE.BoxGeometry(0.62, 0.22, 0.18);
+const SEAT_ARMREST_GEO = new THREE.BoxGeometry(0.11, 0.09, 0.62);
+const SEAT_CUPHOLDER_GEO = new THREE.CylinderGeometry(0.055, 0.05, 0.11, 10);
 
-const SEAT_PEDESTAL_MAT = new THREE.MeshLambertMaterial({ color: '#18181b' });
+// VIP Cinema Daybed / Lounge Bed shared geometries
+const BED_BASE_GEO = new THREE.BoxGeometry(2.1, 0.18, 2.15);
+const BED_MATTRESS_GEO = new THREE.BoxGeometry(1.98, 0.18, 2.02);
+const BED_BLANKET_GEO = new THREE.BoxGeometry(2.0, 0.2, 1.18);
+const BED_BOLSTER_GEO = new THREE.BoxGeometry(0.84, 0.26, 0.42);
+const BED_SIDETABLE_GEO = new THREE.CylinderGeometry(0.28, 0.24, 0.46, 12);
+
+const SEAT_PEDESTAL_MAT = new THREE.MeshLambertMaterial({ color: '#141418' });
 const SEAT_CUSHION_MAT = new THREE.MeshLambertMaterial({ color: '#ffffff' });
 const SEAT_BACKREST_MAT = new THREE.MeshLambertMaterial({ color: '#ffffff' });
-const SEAT_ARMREST_MAT = new THREE.MeshLambertMaterial({ color: '#27272a' });
+const SEAT_HEADREST_MAT = new THREE.MeshLambertMaterial({ color: '#18181b' });
+const SEAT_ARMREST_MAT = new THREE.MeshLambertMaterial({ color: '#222228' });
+const SEAT_CUPHOLDER_MAT = new THREE.MeshStandardMaterial({
+  color: '#09090b',
+  roughness: 0.3,
+  metalness: 0.8
+});
+
+const BED_FRAME_MAT = new THREE.MeshStandardMaterial({
+  color: '#1c1917',
+  roughness: 0.55,
+  metalness: 0.15
+});
+const BED_PILLOW_MAT = new THREE.MeshLambertMaterial({ color: '#f8fafc' });
 
 const STEP_BOX_GEO = new THREE.BoxGeometry(1, 1, 1);
 const SCONCE_FRAME_GEO = new THREE.BoxGeometry(0.1, 0.9, 0.35);
 const SCONCE_GLOW_GEO = new THREE.BoxGeometry(0.06, 0.7, 0.25);
 const SCONCE_FRAME_MAT = new THREE.MeshLambertMaterial({ color: '#d97776' });
-const SCONCE_GLOW_MAT = new THREE.MeshBasicMaterial({ color: '#fef08a' });
 const LED_AMBER_MAT = new THREE.MeshBasicMaterial({ color: '#f59e0b' });
 const LED_CYAN_MAT = new THREE.MeshBasicMaterial({ color: '#38bdf8' });
+const LED_EMERALD_MAT = new THREE.MeshBasicMaterial({ color: '#10b981' });
 
 // Retro-Modern Lobby Neon Strip Materials (#ff2a6d hot pink & #05d9e8 electric cyan)
 const NEON_PINK_MAT = new THREE.MeshBasicMaterial({ color: '#ff2a6d' });
@@ -47,6 +156,11 @@ const BRUSHED_METAL_MAT = new THREE.MeshStandardMaterial({
   color: '#cbd5e1',
   metalness: 0.85,
   roughness: 0.22
+});
+const PADDED_LEATHER_DOOR_MAT = new THREE.MeshStandardMaterial({
+  color: '#181216',
+  roughness: 0.62,
+  metalness: 0.12
 });
 const RED_VELVET_ROPE_MAT = new THREE.MeshStandardMaterial({
   color: '#be123c',
@@ -63,8 +177,11 @@ const GOLD_BRASS_MAT = new THREE.MeshStandardMaterial({
   metalness: 0.88,
   roughness: 0.2
 });
+const MATTE_ACOUSTIC_WALL_MAT = new THREE.MeshLambertMaterial({
+  color: '#06080f',
+  side: THREE.DoubleSide
+});
 
-// Helper to build a sagging catenary velvet rope between two 3D stanchion posts
 function createVelvetRopeGeometry(
   start: [number, number, number],
   end: [number, number, number],
@@ -81,38 +198,109 @@ function createVelvetRopeGeometry(
 interface CinemaMapProps {
   onSeatSelect?: (seat: SeatInfo) => void;
   onPopcornInteract?: () => void;
-  occupiedSeats?: Record<string, string>; // seatId -> username
+  onBoothConsoleInteract?: () => void;
+  occupiedSeats?: Record<string, string>;
   currentSeatId?: string | null;
+  selfId?: string;
+  playersRef?: React.MutableRefObject<Record<string, MutablePlayerTarget>>;
+  isVideoPlaying?: boolean;
+  boothState?: BoothControlState;
+  onUpdateBoothState?: (updates: Partial<BoothControlState>) => void;
+  cinemaState?: CinemaState;
+  queue?: QueueItem[];
+  onPlayVideo?: (videoId: string, title: string, url: string) => void;
+  onAddToQueue?: (videoId: string, title: string, url: string) => void;
+  onSkipVideo?: () => void;
+  onTogglePlayback?: () => void;
+  onTriggerBreak5m?: () => void;
+  doorsOpenAmountRef?: React.MutableRefObject<number>;
+  occupancy?: TheaterOccupancy;
 }
 
-// 6 Tiered Amphitheater Rows (Left & Right Seating Banks flanking a flat Central Aisle):
+/**
+ * 6 Steep IMAX Stadium Risers (+0.85m vertical elevation per row) behind the Front-Row VIP Cinema Beds:
+ * Guarantees 100% unobstructed sightlines over the heads of seated players in front!
+ */
 export const TIERS = [
-  { tier: 1, z: -18.0, y: 0.0, zMin: -19.2, zMax: -16.8 },
-  { tier: 2, z: -15.6, y: 0.25, zMin: -16.8, zMax: -14.4 },
-  { tier: 3, z: -13.2, y: 0.5, zMin: -14.4, zMax: -12.0 },
-  { tier: 4, z: -10.8, y: 0.75, zMin: -12.0, zMax: -9.6 },
-  { tier: 5, z: -8.4, y: 1.0, zMin: -9.6, zMax: -7.2 },
-  { tier: 6, z: -6.0, y: 1.25, zMin: -7.2, zMax: -4.6 }
+  { tier: 1, z: -13.6, y: 0.85, zMin: -14.7, zMax: -12.5 },
+  { tier: 2, z: -11.4, y: 1.70, zMin: -12.5, zMax: -10.3 },
+  { tier: 3, z: -9.2, y: 2.55, zMin: -10.3, zMax: -8.1 },
+  { tier: 4, z: -7.0, y: 3.40, zMin: -8.1, zMax: -5.9 },
+  { tier: 5, z: -4.8, y: 4.25, zMin: -5.9, zMax: -3.7 },
+  { tier: 6, z: -2.6, y: 5.10, zMin: -3.7, zMax: -1.5 }
 ];
 
-// Map elevation & riser calculation (Grounded at Y=0)
-export function getFloorHeight(x: number, z: number): number {
-  // 1. Grand Lobby: Z >= 0
+// Double VIP Cinema Bed Loungers in the Front Lounge Tier (Z = -17.2, Y = 0.0)
+export const VIP_BED_UNITS = [
+  { id: 'bed-unit-1', centerX: -7.2, z: -17.2 },
+  { id: 'bed-unit-2', centerX: -2.5, z: -17.2 },
+  { id: 'bed-unit-3', centerX: 2.5, z: -17.2 },
+  { id: 'bed-unit-4', centerX: 7.2, z: -17.2 }
+];
+
+/**
+ * Map elevation & stadium riser calculation:
+ * Supports:
+ * - Grand Lobby (Z >= 0 -> Y = 0)
+ * - Open-Front VIP Control Balcony at Top-Rear of Auditorium (Y = 7.80, Z in [-3.3, -0.15], X in [-5.8, 5.8])
+ * - Left & Right Balcony Access Stairs connecting Tier 6 (Y = 5.10) up into the Control Balcony (Y = 7.80)
+ * - Left & Right Side-Aisle Entrances & Stepped Stadium Aisles (X in [-12.2, -7.8] and [7.8, 12.2])
+ * - 6 Steep IMAX Stadium Risers (+0.85m per row)
+ * - Front VIP Cinema Bed Lounge Floor (Z in [-24.2, -14.7] -> Y = 0)
+ * - Deep Recessed IMAX Stage Platform (Z < -24.2 -> Y = 0.75)
+ */
+export function getFloorHeight(x: number, z: number, currentY = 0): number {
+  // 1. Grand Lobby: Z >= 0 (Floor strictly at Y = 0)
   if (z >= 0) {
     return 0;
   }
 
-  // 2. Raised Stage at Front of Auditorium (Z < -26.2)
-  if (z < -26.2) {
-    return 1.0;
+  // 2. Open-Front VIP Control Balcony at Top-Rear of Auditorium (Y = 7.80)
+  if (currentY >= 5.8 && z >= -3.35 && z <= -0.15 && Math.abs(x) <= 6.2) {
+    return 7.8;
   }
 
-  // 3. Central Entrance Aisle (X in [-1.65, 1.65]), Back Concourse (Z > -4.6), & Side Walkways
-  if (z > -4.6 || (x >= -1.65 && x <= 1.65) || x > 6.4 || x < -13.2) {
+  // 3. Balcony Access Stairs connecting Tier 6 (Y = 5.10 at |X| = 7.8) up to Control Balcony (Y = 7.80 at |X| = 5.8)
+  if (z >= -3.4 && z <= -0.8 && Math.abs(x) >= 5.6 && Math.abs(x) <= 8.2 && currentY >= 4.2) {
+    const stairProgress = Math.max(0, Math.min(1, (7.8 - Math.abs(x)) / 2.0));
+    return 5.1 + stairProgress * 2.7;
+  }
+
+  // 4. Deep Recessed IMAX Stage Platform (Z < -24.2)
+  if (z < -24.2) {
+    return 0.75;
+  }
+
+  // 5. Front VIP Cinema Bed Lounge & Front Cross-Aisle (Z <= -14.7 -> Floor strictly at Y = 0)
+  if (z <= -14.7) {
     return 0;
   }
 
-  // 4. 6 Tiered Amphitheater Seating Banks (Left Bank X in [-13.2, -1.65], Right Bank X in [1.65, 6.4])
+  // 6. Side Entrance Aisles from Left Door (X = -10) and Right Door (X = +10):
+  // Completely flat at Y = 0 all the way from Z = 0 into the Front Lounge area (Z = -15)!
+  // No rising ramps or elevated platforms at the entrance doors!
+  if (Math.abs(x) >= 8.4) {
+    return 0;
+  }
+
+  // 7. Top-Rear Riser Deck Behind Seats (Z in [-1.5, 0], |X| <= 7.0)
+  if (z > -1.5) {
+    if (Math.abs(x) <= 7.0) {
+      return 5.1;
+    }
+    return 0;
+  }
+
+  // 8. Continuous Stair Ramp Collider for Center Stairs (|X| <= 1.0) and Side Stairs (|X| in [7.0, 8.4]):
+  // Smoothly slopes from VIP floor (Y = 0 at Z = -14.7) all the way up to Tier 6 deck (Y = 5.10 at Z = -1.5)
+  // Guarantees player walks up and down smoothly without micro-stutters or snagging on step edges!
+  const isCenterAisle = Math.abs(x) <= 1.0;
+  const isSideAisle = Math.abs(x) >= 7.0 && Math.abs(x) <= 8.4;
+  if ((isCenterAisle || isSideAisle) && z >= -14.7 && z <= -1.5) {
+    return ((z - -14.7) / 13.2) * 5.10;
+  }
+
+  // 9. 6 Steep IMAX Stadium Seating Risers (Flat platforms for rows at +0.85m elevation per tier)
   for (const t of TIERS) {
     if (z <= t.zMax && z >= t.zMin) {
       return t.y;
@@ -122,145 +310,305 @@ export function getFloorHeight(x: number, z: number): number {
   return 0;
 }
 
-// Accurate bounding-box collision logic for TheatreTogether layout
-export function checkPlayerCollision(x: number, z: number): boolean {
-  // Exterior walls boundary: X is [-14.4, 14.4]
-  if (x < -14.4 || x > 14.4) return false;
+// Bounding-box collision logic for TheatreTogether layout (Doors NEVER lock; always passable)
+let globalSideDoorsMode: SideDoorsMode = 'auto';
+export function setGlobalDoorsLocked(_locked: boolean, _mode?: SideDoorsMode) {
+  // Doors are permanently unlocked per user request: "kapı kilitlenmesin hiçbir şekilde"
+  globalSideDoorsMode = 'auto';
+}
+
+export function checkPlayerCollision(x: number, z: number, currentY = 0): boolean {
+  // Exterior walls boundary: X is [-14.3, 14.3]
+  if (x < -14.3 || x > 14.3) return false;
+
+  // If player is on the Elevated Open-Front Control Balcony or its Side Stairs (Y >= 5.6)
+  if (currentY >= 5.6) {
+    const inBalcony = Math.abs(x) <= 6.0 && z >= -3.15 && z <= -0.3;
+    const onBalconyStairs = Math.abs(x) >= 5.5 && Math.abs(x) <= 8.8 && z >= -3.5 && z <= -0.6;
+    return inBalcony || onBalconyStairs;
+  }
 
   // 1. Grand Lobby bounds: Z from 0.4 to 24.5
   if (z > 0.4 && z <= 24.5) {
-    // Detailed U-Shaped Concession & Ticket Stand on Left Lobby Side (X in [-11.5, -7.2], Z in [9.2, 15.8])
-    if (x >= -11.5 && x <= -7.2 && z >= 9.2 && z <= 15.8) {
+    // Collide with Left-Side Popcorn & Drink Concession Stand (X in [-13.8, -9.8], Z in [10.0, 17.0])
+    if (x >= -13.8 && x <= -9.8 && z >= 10.0 && z <= 17.0) {
       return false;
     }
     return true;
   }
 
-  // 2. Open Doorway at Z = 0:
-  if (z >= -0.4 && z <= 0.4) {
-    if (x >= -2.35 && x <= 2.35) {
-      return true;
-    }
-    return false;
+  // 2. Automated Side-Aisle Acoustic Double Doorways at Z = 0 (Left Door at X = -10.0, Right Door at X = +10.0)
+  // Per user request, doors are NEVER locked and always passable!
+  if (z >= -0.42 && z <= 0.42) {
+    const inLeftDoorway = x >= -11.85 && x <= -8.15;
+    const inRightDoorway = x >= 8.15 && x <= 11.85;
+    return inLeftDoorway || inRightDoorway;
   }
 
-  // 3. Main Theater Room bounds: Z from -26.2 to -0.4
-  if (z < -0.4 && z >= -26.2) {
+  // 3. Main IMAX Auditorium bounds: Z from -25.0 to -0.42
+  if (z < -0.42 && z >= -25.0) {
     return true;
   }
 
   return false;
 }
 
-// Seat configuration sitting flush on top of the 6 solid amphitheater risers
+// Complete Seating Configuration:
+// - 8 VIP Front-Row Cinema Bed Loungers (Row 0, Z = -17.2, Y = 0.0, isBed = true)
+// - 48 Steep Stadium VIP Recliners across 6 Risers (Flanking the Center Staircase)
+// - 2 Open-Front VIP Control Balcony Director's Seats (Row 7, Y = 7.80, Z = -1.65)
 export const SEATS_CONFIG: SeatInfo[] = [];
 
-const LEFT_BANK_X = [-11.2, -9.4, -7.6, -5.8, -4.0, -2.4];
-const CENTER_RIGHT_BANK_X = [2.4, 4.1, 5.4];
+// 1. Populate VIP Front-Row Cinema Beds (isBed: true)
+VIP_BED_UNITS.forEach((unit, unitIdx) => {
+  SEATS_CONFIG.push({
+    id: `bed-${unitIdx + 1}-L`,
+    tier: 0,
+    row: 0,
+    col: unitIdx * 2 + 1,
+    position: [unit.centerX - 0.48, 0.0, unit.z],
+    rotation: 0,
+    isBed: true,
+    label: `VIP Cinema Bed ${unitIdx + 1}A`
+  });
+  SEATS_CONFIG.push({
+    id: `bed-${unitIdx + 1}-R`,
+    tier: 0,
+    row: 0,
+    col: unitIdx * 2 + 2,
+    position: [unit.centerX + 0.48, 0.0, unit.z],
+    rotation: 0,
+    isBed: true,
+    label: `VIP Cinema Bed ${unitIdx + 1}B`
+  });
+});
+
+// 2. Populate 6 Steep Stadium Risers (+0.85m per row) with Center Stairs (|X| <= 0.95) and Side Stairs
+const LEFT_SEATS_X = [-5.8, -4.4, -3.0, -1.6];
+const RIGHT_SEATS_X = [1.6, 3.0, 4.4, 5.8];
 
 TIERS.forEach((t) => {
-  LEFT_BANK_X.forEach((x, col) => {
+  const rowOffset = t.tier % 2 === 0 ? 0.12 : -0.12;
+
+  LEFT_SEATS_X.forEach((baseX, colIdx) => {
+    const x = baseX + rowOffset;
     SEATS_CONFIG.push({
-      id: `seat-r${t.tier}-L${col + 1}`,
+      id: `seat-r${t.tier}-L${colIdx + 1}`,
       tier: t.tier,
       row: t.tier,
-      col: col + 1,
+      col: colIdx + 1,
       position: [x, t.y, t.z],
-      rotation: 0
+      rotation: 0,
+      isBed: false,
+      label: `Row ${t.tier} • Seat L${colIdx + 1}`
     });
   });
-  CENTER_RIGHT_BANK_X.forEach((x, col) => {
+
+  RIGHT_SEATS_X.forEach((baseX, colIdx) => {
+    const x = baseX + rowOffset;
     SEATS_CONFIG.push({
-      id: `seat-r${t.tier}-R${col + 1}`,
+      id: `seat-r${t.tier}-R${colIdx + 1}`,
       tier: t.tier,
       row: t.tier,
-      col: col + 7,
+      col: colIdx + 5,
       position: [x, t.y, t.z],
-      rotation: 0
+      rotation: 0,
+      isBed: false,
+      label: `Row ${t.tier} • Seat R${colIdx + 1}`
     });
   });
 });
 
+// 3. Populate 2 VIP Director's Chairs inside the Open-Front Control Balcony (Y = 7.80, Z = -1.65)
+[
+  { id: 'balcony-vip-L', x: -2.35, label: 'VIP Balcony Director Seat L' },
+  { id: 'balcony-vip-R', x: 2.35, label: 'VIP Balcony Director Seat R' }
+].forEach((bSeat, idx) => {
+  SEATS_CONFIG.push({
+    id: bSeat.id,
+    tier: 7,
+    row: 7,
+    col: idx + 1,
+    position: [bSeat.x, 7.8, -1.65],
+    rotation: 0,
+    isBed: false,
+    label: bSeat.label
+  });
+});
+
+const STADIUM_RECLINER_SEATS = SEATS_CONFIG.filter((s) => !s.isBed);
+const CINEMA_BED_SEATS = SEATS_CONFIG.filter((s) => s.isBed);
+
 // Recessed Ceiling Spotlight Grid Coordinates in the Grand Lobby (Z > 0)
 const LOBBY_SPOTLIGHT_GRID: [number, number][] = [
-  [-8.5, 4.0],
-  [0.0, 4.0],
-  [8.5, 4.0],
+  [-10.0, 3.5],
+  [0.0, 3.5],
+  [10.0, 3.5],
   [-8.5, 9.5],
   [0.0, 9.5],
   [8.5, 9.5],
-  [-8.5, 15.0],
+  [0.0, 15.0],
   [8.5, 15.0],
   [-8.5, 20.5],
   [0.0, 20.5],
   [8.5, 20.5]
 ];
 
-// Chrome Stanchion Post Positions Guiding Players Along the Unobstructed Central Red Carpet
+// Velvet Stanchion Posts guiding the T-shaped Lobby Red Carpet to the Left (X=-10) and Right (X=+10) Auditorium Entrances
 const STANCHION_POSTS: [number, number][] = [
-  // Left Queue Line (with open gap between Z=15.5 and Z=9.5 leading to the Left-Side Concession Stand)
   [-2.85, 22.0],
-  [-2.85, 18.8],
-  [-2.85, 15.5],
-  [-2.85, 9.5],
-  [-2.85, 6.0],
-  [-2.85, 2.4],
-  // Right Queue Line (straight from Entrance Z=22 to Auditorium Doorway Z=2.4)
+  [-2.85, 17.5],
+  [-2.85, 13.0],
+  [-2.85, 8.5],
+  [-2.85, 5.2],
+  [-6.8, 5.2],
   [2.85, 22.0],
-  [2.85, 18.0],
-  [2.85, 14.0],
-  [2.85, 10.0],
-  [2.85, 6.0],
-  [2.85, 2.4]
+  [2.85, 17.5],
+  [2.85, 13.0],
+  [2.85, 8.5],
+  [2.85, 5.2],
+  [6.8, 5.2]
 ];
 
 const STANCHION_ROPE_PAIRS: [[number, number, number], [number, number, number]][] = [
-  // Left side ropes (gap between 15.5 and 9.5 left open for Concession Stand access)
   [
     [-2.85, 0.88, 22.0],
-    [-2.85, 0.88, 18.8]
+    [-2.85, 0.88, 17.5]
   ],
   [
-    [-2.85, 0.88, 18.8],
-    [-2.85, 0.88, 15.5]
+    [-2.85, 0.88, 17.5],
+    [-2.85, 0.88, 13.0]
   ],
   [
-    [-2.85, 0.88, 9.5],
-    [-2.85, 0.88, 6.0]
+    [-2.85, 0.88, 8.5],
+    [-2.85, 0.88, 5.2]
   ],
   [
-    [-2.85, 0.88, 6.0],
-    [-2.85, 0.88, 2.4]
+    [-2.85, 0.88, 5.2],
+    [-6.8, 0.88, 5.2]
   ],
-  // Right side ropes
   [
     [2.85, 0.88, 22.0],
-    [2.85, 0.88, 18.0]
+    [2.85, 0.88, 17.5]
   ],
   [
-    [2.85, 0.88, 18.0],
-    [2.85, 0.88, 14.0]
+    [2.85, 0.88, 17.5],
+    [2.85, 0.88, 13.0]
   ],
   [
-    [2.85, 0.88, 14.0],
-    [2.85, 0.88, 10.0]
+    [2.85, 0.88, 13.0],
+    [2.85, 0.88, 8.5]
   ],
   [
-    [2.85, 0.88, 10.0],
-    [2.85, 0.88, 6.0]
+    [2.85, 0.88, 8.5],
+    [2.85, 0.88, 5.2]
   ],
   [
-    [2.85, 0.88, 6.0],
-    [2.85, 0.88, 2.4]
+    [2.85, 0.88, 5.2],
+    [6.8, 0.88, 5.2]
   ]
 ];
 
 export const CinemaMap: React.FC<CinemaMapProps> = ({
   onSeatSelect,
   onPopcornInteract,
+  onBoothConsoleInteract,
   occupiedSeats = {},
-  currentSeatId
+  currentSeatId,
+  playersRef,
+  isVideoPlaying = false,
+  boothState,
+  onUpdateBoothState,
+  cinemaState,
+  queue = [],
+  onPlayVideo,
+  onAddToQueue,
+  onSkipVideo,
+  onTogglePlayback,
+  onTriggerBreak5m,
+  doorsOpenAmountRef,
+  occupancy
 }) => {
+  const { camera, gl } = useThree();
+
+  // Refs for Left (X = -10, Z = 0) and Right (X = +10, Z = 0) Automated Acoustic Double Doors
+  const leftEntranceLeftLeafRef = useRef<THREE.Group>(null);
+  const leftEntranceRightLeafRef = useRef<THREE.Group>(null);
+  const rightEntranceLeftLeafRef = useRef<THREE.Group>(null);
+  const rightEntranceRightLeafRef = useRef<THREE.Group>(null);
+  const leftDoorOpenAngleRef = useRef<number>(0);
+  const rightDoorOpenAngleRef = useRef<number>(0);
+
+  // Emissive Wall Sconce material reference (Zero dynamic light overhead)
+  const sconceGlowMatRef = useRef<THREE.MeshBasicMaterial>(null);
+
+  // 3D Crosshair Aim Highlight Ring on the Sloped Projection Booth Console
+  const aimHighlightMeshRef = useRef<THREE.Mesh>(null);
+  const camRayDirRef = useRef<THREE.Vector3>(new THREE.Vector3());
+
+  useEffect(() => {
+    boothConsoleAimController.setHandlers({
+      left_light_auto: () => onUpdateBoothState?.({ lightingOverride: 'auto' }),
+      left_light_dim: () => onUpdateBoothState?.({ lightingOverride: 'dim' }),
+      left_light_intermission: () => onUpdateBoothState?.({ lightingOverride: 'intermission' }),
+      left_light_bright: () => onUpdateBoothState?.({ lightingOverride: 'bright' }),
+      left_ltcgi_0: () => onUpdateBoothState?.({ ltcgiIntensity: 0.0 }),
+      left_ltcgi_50: () => onUpdateBoothState?.({ ltcgiIntensity: 0.5 }),
+      left_ltcgi_85: () => onUpdateBoothState?.({ ltcgiIntensity: 0.85 }),
+      left_ltcgi_100: () => onUpdateBoothState?.({ ltcgiIntensity: 1.0 }),
+
+      center_top_play: () => onTogglePlayback?.(),
+      center_play_pause: () => onTogglePlayback?.(),
+      center_skip: () => onSkipVideo?.(),
+      center_break: () => onTriggerBreak5m?.(),
+      center_autoplay: () =>
+        onUpdateBoothState?.({ autoPlayNext: !(boothState?.autoPlayNext ?? true) }),
+      center_sintel: () =>
+        onPlayVideo?.(
+          'eRsGyueVLvQ',
+          'Sintel — Third Open Movie by Blender Foundation',
+          'https://www.youtube.com/watch?v=eRsGyueVLvQ'
+        ),
+      center_bbb: () =>
+        onPlayVideo?.(
+          'aqz-KE-bpKQ',
+          'Big Buck Bunny 60fps 4K — Blender Open Movie',
+          'https://www.youtube.com/watch?v=aqz-KE-bpKQ'
+        ),
+      center_retro: () =>
+        onPlayVideo?.(
+          'cWGEvYd8y_c',
+          '1980s Retro Drive-In Movie Theater Intro & Countdowns',
+          'https://www.youtube.com/watch?v=cWGEvYd8y_c'
+        ),
+      center_skip_bottom: () => onSkipVideo?.(),
+
+      right_audio_stereo: () => {
+        onUpdateBoothState?.({ audioSurroundMode: 'stereo' });
+        theaterSurroundSound.setSurroundMode('stereo');
+      },
+      right_audio_5_1: () => {
+        onUpdateBoothState?.({ audioSurroundMode: 'surround_5_1' });
+        theaterSurroundSound.setSurroundMode('surround_5_1');
+      },
+      right_audio_7_1: () => {
+        onUpdateBoothState?.({ audioSurroundMode: 'surround_7_1' });
+        theaterSurroundSound.setSurroundMode('surround_7_1');
+      },
+      right_doors_auto: () => onUpdateBoothState?.({ doorsMode: 'auto', doorsLocked: false }),
+      right_doors_open: () =>
+        onUpdateBoothState?.({ doorsMode: 'locked_open', doorsLocked: false }),
+      right_break_5m: () => onTriggerBreak5m?.()
+    });
+  }, [
+    boothState?.autoPlayNext,
+    onUpdateBoothState,
+    onTogglePlayback,
+    onSkipVideo,
+    onTriggerBreak5m,
+    onPlayVideo
+  ]);
+
   // Procedural textures
   const lobbyCarpetTex = useMemo(() => createLobbyCarpetTexture(), []);
   const polishedMarbleTex = useMemo(() => createPolishedMarbleFloorTexture(), []);
@@ -272,8 +620,8 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
   const concessionsSignTex = useMemo(
     () =>
       createGlowingSignTexture(
-        'CONCESSIONS & TICKETS',
-        'FRESH POPCORN • ICE COLD DRINKS • VIP ADMISSION',
+        'POPCORN & DRINKS',
+        'FRESH HOT POPCORN • ICE COLD SODA • VIP SNACKS',
         {
           bgColor: '#160d08',
           borderColor: '#fbbf24',
@@ -284,14 +632,40 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
     []
   );
 
-  const auditoriumSignTex = useMemo(
+  const auditoriumLeftSignTex = useMemo(
     () =>
-      createGlowingSignTexture('AUDITORIUM 1', 'NOW SHOWING • DOLBY ATMOS 3D CINEMA', {
+      createGlowingSignTexture('AUDITORIUM L', 'LEFT AISLE • IMAX 7.1 • VIP BEDS', {
         bgColor: '#14050c',
         borderColor: '#ff2a6d',
         textColor: '#fffaed',
         glowColor: '#ff2a6d'
       }),
+    []
+  );
+
+  const auditoriumRightSignTex = useMemo(
+    () =>
+      createGlowingSignTexture('AUDITORIUM R', 'RIGHT AISLE • IMAX 7.1 • VIP BEDS', {
+        bgColor: '#06121e',
+        borderColor: '#05d9e8',
+        textColor: '#fffaed',
+        glowColor: '#05d9e8'
+      }),
+    []
+  );
+
+  const centerLobbyMuralsTex = useMemo(
+    () =>
+      createGlowingSignTexture(
+        'GRAND IMAX THEATRE',
+        'ENTER VIA LEFT OR RIGHT SIDE AISLE DOORS',
+        {
+          bgColor: '#0f0c1b',
+          borderColor: '#fbbf24',
+          textColor: '#fffaed',
+          glowColor: '#f59e0b'
+        }
+      ),
     []
   );
 
@@ -335,16 +709,14 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
     [tilesTex]
   );
 
-  // Pre-compute catenary velvet rope geometries
   const ropeGeometries = useMemo(
     () => STANCHION_ROPE_PAIRS.map(([a, b]) => createVelvetRopeGeometry(a, b, 0.17)),
     []
   );
 
-  // 4 Backlit Movie Posters for Lobby Lightboxes
   const poster1 = useMemo(
     () =>
-      createMoviePosterTexture('THEATRE TOGETHER', 'Social 3D Cinema', 'Watch With Friends', {
+      createMoviePosterTexture('THEATRE TOGETHER', 'IMAX 7.1 Surround', 'Watch With Friends', {
         bg1: '#0f172a',
         bg2: '#1e1b4b',
         accent: '#05d9e8',
@@ -377,7 +749,7 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
 
   const poster4 = useMemo(
     () =>
-      createMoviePosterTexture('SPATIAL ACOUSTICS', 'Dolby Atmos Experience', 'Grab The Popcorn', {
+      createMoviePosterTexture('SPATIAL ACOUSTICS', 'VIP Cinema Beds', 'Grab The Popcorn', {
         bg1: '#14532d',
         bg2: '#164e63',
         accent: '#22c55e',
@@ -388,13 +760,778 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
 
   const posterConfigs = useMemo(
     () => [
-      { pos: [-14.72, 3.6, 6.5] as [number, number, number], rotY: Math.PI / 2, tex: poster1 },
-      { pos: [-14.72, 3.6, 17.5] as [number, number, number], rotY: Math.PI / 2, tex: poster2 },
+      { pos: [-14.72, 3.6, 5.5] as [number, number, number], rotY: Math.PI / 2, tex: poster1 },
+      { pos: [-14.72, 3.6, 20.5] as [number, number, number], rotY: Math.PI / 2, tex: poster2 },
       { pos: [14.72, 3.6, 6.5] as [number, number, number], rotY: -Math.PI / 2, tex: poster3 },
       { pos: [14.72, 3.6, 17.5] as [number, number, number], rotY: -Math.PI / 2, tex: poster4 }
     ],
     [poster1, poster2, poster3, poster4]
   );
+
+  /**
+   * 60 FPS Client-Side Automation Loop:
+   * 1. Proximity Sensor Automated Left (X = -10, Z = 0) & Right (X = +10, Z = 0) Acoustic Double Doors (2.8m sensor radius, lerp to 85°)
+   * 2. Automated Auditorium House / Wall Sconce Lighting (fades to 0.02 when video plays, restores to 0.65 on pause/break)
+   */
+  useFrame((_, rawDelta) => {
+    const delta = Math.min(rawDelta, 0.05);
+    // User requested: "Kapı kilitlemeyide kaldır kapı kilitlenmesin hiçbir şekilde"
+    const doorsMode: SideDoorsMode =
+      boothState?.doorsMode === 'locked_open' ? 'locked_open' : 'auto';
+    setGlobalDoorsLocked(false, doorsMode);
+
+    // 1. Check proximity of local player or any multiplayer peer to Left Door [-10, 0, 0] and Right Door [10, 0, 0]
+    let minLeftDist = Infinity;
+    let minRightDist = Infinity;
+    if (playersRef?.current) {
+      for (const id in playersRef.current) {
+        const p = playersRef.current[id];
+        if (p) {
+          const dL = Math.hypot(p.targetPos.x - -10.0, p.targetPos.z - 0);
+          const dR = Math.hypot(p.targetPos.x - 10.0, p.targetPos.z - 0);
+          if (dL < minLeftDist) minLeftDist = dL;
+          if (dR < minRightDist) minRightDist = dR;
+        }
+      }
+    }
+    const camLeftDist = Math.hypot(camera.position.x - -10.0, camera.position.z - 0);
+    const camRightDist = Math.hypot(camera.position.x - 10.0, camera.position.z - 0);
+    if (camLeftDist < minLeftDist) minLeftDist = camLeftDist;
+    if (camRightDist < minRightDist) minRightDist = camRightDist;
+
+    const shouldOpenLeft = minLeftDist < 3.8;
+    const shouldOpenRight = minRightDist < 3.8;
+
+    const maxOpenRadians = THREE.MathUtils.degToRad(85);
+    const targetLeftAngle = shouldOpenLeft ? maxOpenRadians : 0.0;
+    const targetRightAngle = shouldOpenRight ? maxOpenRadians : 0.0;
+
+    leftDoorOpenAngleRef.current = THREE.MathUtils.damp(
+      leftDoorOpenAngleRef.current,
+      targetLeftAngle,
+      7.5,
+      delta
+    );
+    rightDoorOpenAngleRef.current = THREE.MathUtils.damp(
+      rightDoorOpenAngleRef.current,
+      targetRightAngle,
+      7.5,
+      delta
+    );
+
+    const openFraction = THREE.MathUtils.clamp(
+      Math.max(leftDoorOpenAngleRef.current, rightDoorOpenAngleRef.current) / maxOpenRadians,
+      0,
+      1
+    );
+    if (doorsOpenAmountRef) {
+      doorsOpenAmountRef.current = openFraction;
+    }
+
+    if (leftEntranceLeftLeafRef.current) {
+      leftEntranceLeftLeafRef.current.rotation.y = leftDoorOpenAngleRef.current;
+    }
+    if (leftEntranceRightLeafRef.current) {
+      leftEntranceRightLeafRef.current.rotation.y = -leftDoorOpenAngleRef.current;
+    }
+    if (rightEntranceLeftLeafRef.current) {
+      rightEntranceLeftLeafRef.current.rotation.y = rightDoorOpenAngleRef.current;
+    }
+    if (rightEntranceRightLeafRef.current) {
+      rightEntranceRightLeafRef.current.rotation.y = -rightDoorOpenAngleRef.current;
+    }
+
+    // 2. Automated House / Sconce Lights inside the Auditorium
+    const override = boothState?.lightingOverride ?? 'auto';
+    let targetHouseIntensity = 0.65;
+    if (override === 'dim') {
+      targetHouseIntensity = 0.02;
+    } else if (override === 'intermission') {
+      targetHouseIntensity = 0.65;
+    } else if (override === 'bright') {
+      targetHouseIntensity = 1.35;
+    } else {
+      targetHouseIntensity = isVideoPlaying ? 0.02 : 0.65;
+    }
+
+    if (sconceGlowMatRef.current) {
+      const glowScalar = THREE.MathUtils.clamp(targetHouseIntensity / 0.65, 0.08, 1.0);
+      sconceGlowMatRef.current.color.setRGB(
+        0.99 * glowScalar,
+        0.92 * glowScalar,
+        0.52 * glowScalar
+      );
+    }
+
+    // 3. Crosshair Raycast onto Sloped Projection Booth Console ([0, 8.76, -2.63], rotX = 0.24)
+    let matchedBtn: BoothAimedButtonInfo | null = null;
+    if (
+      camera.position.y >= 6.4 &&
+      camera.position.z <= 1.2 &&
+      camera.position.z >= -4.8 &&
+      Math.abs(camera.position.x) <= 4.5
+    ) {
+      camera.getWorldDirection(camRayDirRef.current);
+      const cosA = Math.cos(-0.24);
+      const sinA = Math.sin(-0.24);
+      const relX = camera.position.x - 0.0;
+      const relY = camera.position.y - 8.76;
+      const relZ = camera.position.z - -2.63;
+
+      const locOy = relY * cosA - relZ * sinA;
+      const locOz = relY * sinA + relZ * cosA;
+      const locDy = camRayDirRef.current.y * cosA - camRayDirRef.current.z * sinA;
+      const locDz = camRayDirRef.current.y * sinA + camRayDirRef.current.z * cosA;
+
+      if (Math.abs(locDy) > 0.01) {
+        const t = (0.052 - locOy) / locDy;
+        if (t > 0.15 && t < 5.2) {
+          const hitX = relX + camRayDirRef.current.x * t;
+          const hitZ = locOz + locDz * t;
+
+          if (Math.abs(hitX) <= 2.38 && Math.abs(hitZ) <= 0.52) {
+            let bestScore = Infinity;
+            for (const b of BOOTH_BUTTON_LAYOUT) {
+              const halfW = b.w * 0.5 + 0.045;
+              const halfH = b.h * 0.5 + 0.045;
+              const dx = Math.abs(hitX - b.localX);
+              const dz = Math.abs(hitZ - b.localZ);
+              if (dx <= halfW && dz <= halfH) {
+                const distSq = dx * dx + dz * dz;
+                if (distSq < bestScore) {
+                  bestScore = distSq;
+                  matchedBtn = b;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    boothConsoleAimController.setAimedButton(matchedBtn);
+    if (aimHighlightMeshRef.current) {
+      if (matchedBtn) {
+        aimHighlightMeshRef.current.visible = true;
+        aimHighlightMeshRef.current.position.set(matchedBtn.localX, 0.054, matchedBtn.localZ);
+        aimHighlightMeshRef.current.scale.set(
+          matchedBtn.w + 0.024,
+          0.006,
+          matchedBtn.h + 0.024
+        );
+      } else {
+        aimHighlightMeshRef.current.visible = false;
+      }
+    }
+  });
+
+  const activeLightingOverride = boothState?.lightingOverride ?? 'auto';
+  const activeLtcgiPct = Math.round((boothState?.ltcgiIntensity ?? 0.85) * 100);
+  const activeAudioMode = boothState?.audioSurroundMode ?? 'surround_7_1';
+  const activeDoorsMode: SideDoorsMode =
+    boothState?.doorsMode === 'locked_open' ? 'locked_open' : 'auto';
+  const isPlayingNow = Boolean(
+    cinemaState?.playing && !cinemaState?.isPaused && !cinemaState?.scheduledBreak?.isActive
+  );
+  const isBreakActive = Boolean(cinemaState?.scheduledBreak?.isActive);
+  const isAutoPlayOn = Boolean(boothState?.autoPlayNext ?? true);
+
+  // =========================================================================
+  // FLUSH-MOUNTED 4K RETINA PROJECTION DESK DISPLAY TEXTURES (Zero Floating UI)
+  // =========================================================================
+  const maxAnisotropy = useMemo(() => {
+    try {
+      return Math.min(16, gl.capabilities.getMaxAnisotropy() || 8);
+    } catch {
+      return 8;
+    }
+  }, [gl]);
+
+  const boothTextures = useMemo(() => {
+    const leftCanvas = document.createElement('canvas');
+    leftCanvas.width = 1024;
+    leftCanvas.height = 720;
+    const leftTex = new THREE.CanvasTexture(leftCanvas);
+    leftTex.colorSpace = THREE.SRGBColorSpace;
+    leftTex.anisotropy = maxAnisotropy;
+    leftTex.minFilter = THREE.LinearFilter;
+    leftTex.magFilter = THREE.LinearFilter;
+
+    const centerCanvas = document.createElement('canvas');
+    centerCanvas.width = 2048;
+    centerCanvas.height = 720;
+    const centerTex = new THREE.CanvasTexture(centerCanvas);
+    centerTex.colorSpace = THREE.SRGBColorSpace;
+    centerTex.anisotropy = maxAnisotropy;
+    centerTex.minFilter = THREE.LinearFilter;
+    centerTex.magFilter = THREE.LinearFilter;
+
+    const rightCanvas = document.createElement('canvas');
+    rightCanvas.width = 1024;
+    rightCanvas.height = 720;
+    const rightTex = new THREE.CanvasTexture(rightCanvas);
+    rightTex.colorSpace = THREE.SRGBColorSpace;
+    rightTex.anisotropy = maxAnisotropy;
+    rightTex.minFilter = THREE.LinearFilter;
+    rightTex.magFilter = THREE.LinearFilter;
+
+    return {
+      leftCanvas,
+      leftTex,
+      centerCanvas,
+      centerTex,
+      rightCanvas,
+      rightTex
+    };
+  }, [maxAnisotropy]);
+
+  // Redraw crisp Retina 3D desk panels whenever playback, queue, lighting, LTCGI, or audio state changes
+  useEffect(() => {
+    const drawRoundedRect = (
+      ctx: CanvasRenderingContext2D,
+      x: number,
+      y: number,
+      w: number,
+      h: number,
+      r: number
+    ) => {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    };
+
+    // -----------------------------------------------------------------------
+    // 1. LEFT WING PANEL (1024 x 720 -> 1.04m x 0.74m)
+    // -----------------------------------------------------------------------
+    {
+      const { leftCanvas, leftTex } = boothTextures;
+      const ctx = leftCanvas.getContext('2d');
+      if (ctx) {
+        const CW = leftCanvas.width;
+        const CH = leftCanvas.height;
+        const PW = 1.04;
+        const PH = 0.74;
+
+        ctx.fillStyle = '#070b14';
+        ctx.fillRect(0, 0, CW, CH);
+
+        // Outer neon frame
+        ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+        ctx.lineWidth = 6;
+        drawRoundedRect(ctx, 10, 10, CW - 20, CH - 20, 24);
+        ctx.stroke();
+
+        // Section 1 Header
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = 'bold 28px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('SALON IŞIK MODU', 42, 58);
+
+        // Section 2 Header
+        ctx.fillStyle = '#c084fc';
+        ctx.fillText(`LTCGI EKRAN IŞIĞI (%${activeLtcgiPct})`, 42, 405);
+
+        const leftButtons = [
+          { x: -0.375, z: -0.1, w: 0.22, h: 0.21, label: 'OTO', sub: 'Otomatik', active: activeLightingOverride === 'auto', color: '#38bdf8' },
+          { x: -0.125, z: -0.1, w: 0.22, h: 0.21, label: 'FİLM', sub: 'Karart', active: activeLightingOverride === 'dim', color: '#a855f7' },
+          { x: 0.125, z: -0.1, w: 0.22, h: 0.21, label: 'LOŞ', sub: 'Mola Işığı', active: activeLightingOverride === 'intermission', color: '#f59e0b' },
+          { x: 0.375, z: -0.1, w: 0.22, h: 0.21, label: 'TAM', sub: 'Aydınlık', active: activeLightingOverride === 'bright', color: '#facc15' },
+          { x: -0.375, z: 0.2, w: 0.22, h: 0.21, label: '%0', sub: 'Kapalı', active: activeLtcgiPct <= 5, color: '#64748b' },
+          { x: -0.125, z: 0.2, w: 0.22, h: 0.21, label: '%50', sub: 'Orta', active: activeLtcgiPct > 5 && activeLtcgiPct <= 60, color: '#38bdf8' },
+          { x: 0.125, z: 0.2, w: 0.22, h: 0.21, label: '%85', sub: 'Sinema', active: activeLtcgiPct > 60 && activeLtcgiPct < 95, color: '#a855f7' },
+          { x: 0.375, z: 0.2, w: 0.22, h: 0.21, label: '%100', sub: 'Maks', active: activeLtcgiPct >= 95, color: '#05d9e8' }
+        ];
+
+        for (const b of leftButtons) {
+          const cx = ((b.x + PW / 2) / PW) * CW;
+          const cy = ((b.z + PH / 2) / PH) * CH;
+          const rw = (b.w / PW) * CW;
+          const rh = (b.h / PH) * CH;
+          const rx = cx - rw / 2;
+          const ry = cy - rh / 2;
+
+          ctx.fillStyle = b.active ? b.color : '#111827';
+          drawRoundedRect(ctx, rx, ry, rw, rh, 18);
+          ctx.fill();
+
+          ctx.lineWidth = b.active ? 5 : 3;
+          ctx.strokeStyle = b.active ? '#ffffff' : 'rgba(148, 163, 184, 0.35)';
+          ctx.stroke();
+
+          ctx.fillStyle = b.active ? '#030712' : '#f8fafc';
+          ctx.font = 'bold 34px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(b.label, cx, cy - 14);
+
+          ctx.fillStyle = b.active ? '#0f172a' : '#94a3b8';
+          ctx.font = '600 21px Inter, system-ui, sans-serif';
+          ctx.fillText(b.sub, cx, cy + 28);
+        }
+
+        leftTex.needsUpdate = true;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 2. CENTER TOUCH-DECK PANEL (2048 x 720 -> 2.12m x 0.74m)
+    // -----------------------------------------------------------------------
+    {
+      const { centerCanvas, centerTex } = boothTextures;
+      const ctx = centerCanvas.getContext('2d');
+      if (ctx) {
+        const CW = centerCanvas.width;
+        const CH = centerCanvas.height;
+        const PW = 2.12;
+        const PH = 0.74;
+
+        ctx.fillStyle = '#060a12';
+        ctx.fillRect(0, 0, CW, CH);
+
+        ctx.strokeStyle = 'rgba(5, 217, 232, 0.55)';
+        ctx.lineWidth = 6;
+        drawRoundedRect(ctx, 10, 10, CW - 20, CH - 20, 26);
+        ctx.stroke();
+
+        // Top Header Background Box (z = -0.24, height = 0.18m)
+        const headerY = ((-0.24 + PH / 2) / PH) * CH;
+        const headerH = (0.18 / PH) * CH;
+        ctx.fillStyle = '#0f172a';
+        drawRoundedRect(ctx, 36, headerY - headerH / 2, CW - 72, headerH, 20);
+        ctx.fill();
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = 'rgba(255,255,255,0.12)';
+        ctx.stroke();
+
+        // Status Dot & Label
+        ctx.fillStyle = isBreakActive ? '#f59e0b' : isPlayingNow ? '#10b981' : '#f59e0b';
+        ctx.beginPath();
+        ctx.arc(82, headerY - 24, 14, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = '#38bdf8';
+        ctx.font = 'bold 24px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        const statusStr = isBreakActive
+          ? 'MOLA AKTİF  •  IMAX PROJEKSİYON KONSOLU'
+          : isPlayingNow
+          ? 'OYNATILIYOR  •  IMAX PROJEKSİYON KONSOLU'
+          : 'DURAKLATILDI  •  IMAX PROJEKSİYON KONSOLU';
+        ctx.fillText(statusStr, 112, headerY - 24);
+
+        // Movie Title
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 34px Inter, system-ui, sans-serif';
+        const rawTitle = cinemaState?.title || 'Sintel — Blender Open Movie';
+        const cleanTitle = rawTitle.length > 44 ? rawTitle.slice(0, 42) + '...' : rawTitle;
+        ctx.fillText(cleanTitle, 68, headerY + 24);
+
+        // Queue Badge
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '600 24px Inter, system-ui, sans-serif';
+        ctx.fillText(`Sırada: ${queue.length} Video`, 1050, headerY + 24);
+
+        // All interactive buttons on Center Touch-Deck ([E] key activation)
+        const centerButtons = [
+          // Top-right Quick Play/Pause Status Button (x = +0.68, z = -0.24, w = 0.64, h = 0.15)
+          {
+            x: 0.68,
+            z: -0.24,
+            w: 0.64,
+            h: 0.15,
+            title: '[E] TUŞU İLE KONTROL ET',
+            sub: 'İstediğin Tuşa Bakıp [E] Bas',
+            bg: '#0284c7',
+            border: '#7dd3fc',
+            textColor: '#ffffff'
+          },
+          // Row 2: Transport Controls (z = -0.01, h = 0.19)
+          {
+            x: -0.75,
+            z: -0.01,
+            w: 0.47,
+            h: 0.19,
+            title: isPlayingNow ? '⏸ DURAKLAT [E]' : '▶ OYNAT [E]',
+            sub: isPlayingNow ? 'Filmi Durdur' : 'Filmi Başlat',
+            bg: isPlayingNow ? '#d97706' : '#059669',
+            border: '#ffffff',
+            textColor: '#ffffff'
+          },
+          {
+            x: -0.25,
+            z: -0.01,
+            w: 0.47,
+            h: 0.19,
+            title: '⏭ VİDEOYU ATLA [E]',
+            sub: `Sıradaki Video (${queue.length})`,
+            bg: '#1e293b',
+            border: '#38bdf8',
+            textColor: '#f8fafc'
+          },
+          {
+            x: 0.25,
+            z: -0.01,
+            w: 0.47,
+            h: 0.19,
+            title: '🍿 +5 DK MOLA [E]',
+            sub: isBreakActive ? 'Mola Devam Ediyor' : 'Anında Fuaye Molası',
+            bg: isBreakActive ? '#b91c1c' : '#78350f',
+            border: '#fbbf24',
+            textColor: '#fef3c7'
+          },
+          {
+            x: 0.75,
+            z: -0.01,
+            w: 0.47,
+            h: 0.19,
+            title: isAutoPlayOn ? 'OTO-GEÇİŞ: AÇIK' : 'OTO-GEÇİŞ: KAPALI',
+            sub: '[E] Kuyruk Oto-İlerleme',
+            bg: isAutoPlayOn ? '#065f46' : '#1f2937',
+            border: isAutoPlayOn ? '#34d399' : '#64748b',
+            textColor: '#ffffff'
+          },
+          // Row 3: Quick Video Presets (z = +0.22, h = 0.18)
+          {
+            x: -0.75,
+            z: 0.22,
+            w: 0.47,
+            h: 0.18,
+            title: '🎬 SINTEL 4K [E]',
+            sub: cinemaState?.videoId === 'eRsGyueVLvQ' ? '● Şu An Oynatılıyor' : 'Hemen Oynat',
+            bg: cinemaState?.videoId === 'eRsGyueVLvQ' ? '#0284c7' : '#0f172a',
+            border: '#38bdf8',
+            textColor: '#ffffff'
+          },
+          {
+            x: -0.25,
+            z: 0.22,
+            w: 0.47,
+            h: 0.18,
+            title: '🐰 BIG BUCK BUNNY [E]',
+            sub: cinemaState?.videoId === 'aqz-KE-bpKQ' ? '● Şu An Oynatılıyor' : 'Hemen Oynat (60FPS)',
+            bg: cinemaState?.videoId === 'aqz-KE-bpKQ' ? '#0284c7' : '#0f172a',
+            border: '#38bdf8',
+            textColor: '#ffffff'
+          },
+          {
+            x: 0.25,
+            z: 0.22,
+            w: 0.47,
+            h: 0.18,
+            title: '🎞️ RETRO SİNEMA [E]',
+            sub: cinemaState?.videoId === 'cWGEvYd8y_c' ? '● Şu An Oynatılıyor' : 'Hemen Oynat',
+            bg: cinemaState?.videoId === 'cWGEvYd8y_c' ? '#0284c7' : '#0f172a',
+            border: '#38bdf8',
+            textColor: '#ffffff'
+          },
+          {
+            x: 0.75,
+            z: 0.22,
+            w: 0.47,
+            h: 0.18,
+            title: '⏭ SIRADAKİ FİLM [E]',
+            sub: 'Kuyruktaki Filme Geç',
+            bg: '#0891b2',
+            border: '#67e8f9',
+            textColor: '#ffffff'
+          }
+        ];
+
+        for (const b of centerButtons) {
+          const cx = ((b.x + PW / 2) / PW) * CW;
+          const cy = ((b.z + PH / 2) / PH) * CH;
+          const rw = (b.w / PW) * CW;
+          const rh = (b.h / PH) * CH;
+          const rx = cx - rw / 2;
+          const ry = cy - rh / 2;
+
+          ctx.fillStyle = b.bg;
+          drawRoundedRect(ctx, rx, ry, rw, rh, 18);
+          ctx.fill();
+
+          ctx.lineWidth = 4;
+          ctx.strokeStyle = b.border;
+          ctx.stroke();
+
+          ctx.fillStyle = b.textColor;
+          ctx.font = 'bold 30px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(b.title, cx, cy - 14);
+
+          ctx.fillStyle = 'rgba(241, 245, 249, 0.85)';
+          ctx.font = '600 21px Inter, system-ui, sans-serif';
+          ctx.fillText(b.sub, cx, cy + 24);
+        }
+
+        centerTex.needsUpdate = true;
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // 3. RIGHT WING PANEL (1024 x 720 -> 1.04m x 0.74m)
+    // -----------------------------------------------------------------------
+    {
+      const { rightCanvas, rightTex } = boothTextures;
+      const ctx = rightCanvas.getContext('2d');
+      if (ctx) {
+        const CW = rightCanvas.width;
+        const CH = rightCanvas.height;
+        const PW = 1.04;
+        const PH = 0.74;
+
+        ctx.fillStyle = '#070b14';
+        ctx.fillRect(0, 0, CW, CH);
+
+        ctx.strokeStyle = 'rgba(16, 185, 129, 0.45)';
+        ctx.lineWidth = 6;
+        drawRoundedRect(ctx, 10, 10, CW - 20, CH - 20, 24);
+        ctx.stroke();
+
+        ctx.fillStyle = '#10b981';
+        ctx.font = 'bold 28px Inter, system-ui, sans-serif';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'middle';
+        ctx.fillText('7.1 SURROUND SES SİSTEMİ', 42, 58);
+
+        ctx.fillStyle = '#f59e0b';
+        ctx.fillText('SALON KAPILARI & ANINDA MOLA', 42, 405);
+
+        const rightButtons = [
+          { x: -0.32, z: -0.1, w: 0.29, h: 0.21, label: 'STEREO', sub: '2.0 Standart', active: activeAudioMode === 'stereo', color: '#38bdf8' },
+          { x: 0.0, z: -0.1, w: 0.29, h: 0.21, label: '5.1 SES', sub: 'Sinema', active: activeAudioMode === 'surround_5_1', color: '#10b981' },
+          { x: 0.32, z: -0.1, w: 0.29, h: 0.21, label: '7.1 IMAX', sub: 'Tam Uzamsal', active: activeAudioMode === 'surround_7_1', color: '#05d9e8' },
+          { x: -0.32, z: 0.2, w: 0.29, h: 0.21, label: 'KAPI: OTO', sub: 'Sensörlü', active: activeDoorsMode === 'auto', color: '#10b981' },
+          { x: 0.0, z: 0.2, w: 0.29, h: 0.21, label: 'KAPI: AÇIK', sub: 'Sürekli Açık', active: activeDoorsMode === 'locked_open', color: '#38bdf8' },
+          { x: 0.32, z: 0.2, w: 0.29, h: 0.21, label: '+5DK MOLA', sub: 'Ara Başlat', active: isBreakActive, color: '#f59e0b' }
+        ];
+
+        for (const b of rightButtons) {
+          const cx = ((b.x + PW / 2) / PW) * CW;
+          const cy = ((b.z + PH / 2) / PH) * CH;
+          const rw = (b.w / PW) * CW;
+          const rh = (b.h / PH) * CH;
+          const rx = cx - rw / 2;
+          const ry = cy - rh / 2;
+
+          ctx.fillStyle = b.active ? b.color : '#111827';
+          drawRoundedRect(ctx, rx, ry, rw, rh, 18);
+          ctx.fill();
+
+          ctx.lineWidth = b.active ? 5 : 3;
+          ctx.strokeStyle = b.active ? '#ffffff' : 'rgba(148, 163, 184, 0.35)';
+          ctx.stroke();
+
+          ctx.fillStyle = b.active ? '#030712' : '#f8fafc';
+          ctx.font = 'bold 31px Inter, system-ui, sans-serif';
+          ctx.textAlign = 'center';
+          ctx.fillText(b.label, cx, cy - 14);
+
+          ctx.fillStyle = b.active ? '#0f172a' : '#94a3b8';
+          ctx.font = '600 21px Inter, system-ui, sans-serif';
+          ctx.fillText(b.sub, cx, cy + 28);
+        }
+
+        rightTex.needsUpdate = true;
+      }
+    }
+  }, [
+    boothTextures,
+    activeLightingOverride,
+    activeLtcgiPct,
+    activeAudioMode,
+    activeDoorsMode,
+    isPlayingNow,
+    isBreakActive,
+    isAutoPlayOn,
+    cinemaState?.title,
+    cinemaState?.videoId,
+    queue.length
+  ]);
+
+  // Dynamic 3D Lobby Occupancy Monitor Canvas Texture (1024 x 512)
+  const occupancyTexture = useMemo(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 1024;
+    canvas.height = 512;
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = maxAnisotropy;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    return { canvas, tex };
+  }, [maxAnisotropy]);
+
+  useEffect(() => {
+    const { canvas, tex } = occupancyTexture;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const CW = canvas.width;
+    const CH = canvas.height;
+
+    const drawRounded = (x: number, y: number, w: number, h: number, r: number) => {
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.lineTo(x + w - r, y);
+      ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+      ctx.lineTo(x + w, y + h - r);
+      ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+      ctx.lineTo(x + r, y + h);
+      ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+      ctx.lineTo(x, y + r);
+      ctx.quadraticCurveTo(x, y, x + r, y);
+      ctx.closePath();
+    };
+
+    // Deep obsidian background
+    ctx.fillStyle = '#070b14';
+    ctx.fillRect(0, 0, CW, CH);
+
+    // Subtle background grid
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.04)';
+    ctx.lineWidth = 1;
+    for (let x = 32; x < CW; x += 32) {
+      ctx.beginPath();
+      ctx.moveTo(x, 0);
+      ctx.lineTo(x, CH);
+      ctx.stroke();
+    }
+    for (let y = 32; y < CH; y += 32) {
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(CW, y);
+      ctx.stroke();
+    }
+
+    // Outer cyber borders
+    ctx.strokeStyle = 'rgba(5, 217, 232, 0.55)';
+    ctx.lineWidth = 6;
+    drawRounded(8, 8, CW - 16, CH - 16, 20);
+    ctx.stroke();
+
+    ctx.strokeStyle = 'rgba(255, 42, 109, 0.35)';
+    ctx.lineWidth = 2;
+    drawRounded(16, 16, CW - 32, CH - 32, 16);
+    ctx.stroke();
+
+    // Top Header Bar
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.9)';
+    drawRounded(28, 24, CW - 56, 64, 12);
+    ctx.fill();
+
+    // Static Status Indicator Dot
+    ctx.fillStyle = '#10b981';
+    ctx.beginPath();
+    ctx.arc(58, 56, 9, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.fillStyle = '#f8fafc';
+    ctx.font = 'bold 24px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('CANLI DOLULUK PANELİ  •  LIVE OCCUPANCY', 80, 56);
+
+    ctx.textAlign = 'right';
+    ctx.font = 'bold 20px monospace';
+    ctx.fillStyle = '#38bdf8';
+    ctx.fillText(`TOPLAM: ${occupancy?.total ?? 1} KİŞİ`, CW - 48, 56);
+
+    // Meter Cards
+    const cardY = 104;
+    const cardW = 464;
+    const cardH = 310;
+
+    // Card 1: Auditorium Seated (Emerald Green)
+    const card1X = 32;
+    ctx.fillStyle = '#062419';
+    drawRounded(card1X, cardY, cardW, cardH, 16);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(16, 185, 129, 0.65)';
+    ctx.lineWidth = 4;
+    drawRounded(card1X, cardY, cardW, cardH, 16);
+    ctx.stroke();
+
+    ctx.fillStyle = '#059669';
+    drawRounded(card1X + 24, cardY + 20, cardW - 48, 42, 8);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 20px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🪑 SALONDA OTURANLAR', card1X + cardW / 2, cardY + 41);
+
+    ctx.fillStyle = '#34d399';
+    ctx.font = 'bold 118px monospace';
+    ctx.shadowColor = '#10b981';
+    ctx.shadowBlur = 18;
+    ctx.fillText(String(occupancy?.auditoriumSeated ?? 0), card1X + cardW / 2, cardY + 175);
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#a7f3d0';
+    ctx.font = '600 20px Inter, system-ui, sans-serif';
+    ctx.fillText('Koltukta / Yatakta İzleyenler', card1X + cardW / 2, cardY + 245);
+    ctx.fillStyle = '#6ee7b7';
+    ctx.font = '16px monospace';
+    ctx.fillText('SEATED IN AUDITORIUM', card1X + cardW / 2, cardY + 276);
+
+    // Card 2: Lobby Wandering (Cyan)
+    const card2X = 528;
+    ctx.fillStyle = '#082338';
+    drawRounded(card2X, cardY, cardW, cardH, 16);
+    ctx.fill();
+
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.65)';
+    ctx.lineWidth = 4;
+    drawRounded(card2X, cardY, cardW, cardH, 16);
+    ctx.stroke();
+
+    ctx.fillStyle = '#0284c7';
+    drawRounded(card2X + 24, cardY + 20, cardW - 48, 42, 8);
+    ctx.fill();
+    ctx.fillStyle = '#ffffff';
+    ctx.font = 'bold 20px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.fillText('🚶 LOBİDE GEZENLER', card2X + cardW / 2, cardY + 41);
+
+    ctx.fillStyle = '#38bdf8';
+    ctx.font = 'bold 118px monospace';
+    ctx.shadowColor = '#0284c7';
+    ctx.shadowBlur = 18;
+    ctx.fillText(String(occupancy?.lobbyWandering ?? 1), card2X + cardW / 2, cardY + 175);
+    ctx.shadowBlur = 0;
+
+    ctx.fillStyle = '#bae6fd';
+    ctx.font = '600 20px Inter, system-ui, sans-serif';
+    ctx.fillText('Fuaye & Büfe Alanında Gezenler', card2X + cardW / 2, cardY + 245);
+    ctx.fillStyle = '#7dd3fc';
+    ctx.font = '16px monospace';
+    ctx.fillText('WANDERING IN LOBBY', card2X + cardW / 2, cardY + 276);
+
+    // Footer info bar
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    drawRounded(28, 432, CW - 56, 56, 10);
+    ctx.fill();
+
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = '500 18px Inter, system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText('📍 Konum: Ana Lobi Giriş Holü • Salon A Girişi', 52, 460);
+
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#facc15';
+    ctx.fillText('🍿 Taze Mısır & İçecekler Büfede Mevcut', CW - 52, 460);
+
+    tex.needsUpdate = true;
+  }, [occupancy, occupancyTexture]);
 
   return (
     <group>
@@ -407,27 +1544,48 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
         <planeGeometry args={[30, 25]} />
       </mesh>
 
-      {/* 1B. Vibrant Red Velvet Runner Carpet (Strictly at Y = 0.02 from Entrance Z=24.8 to Doorway Z=0) */}
-      <mesh position={[0, 0.02, 12.4]} rotation={[-Math.PI / 2, 0, 0]} material={redVelvetRunnerMat}>
-        <planeGeometry args={[5.2, 24.8]} />
+      {/* 1B. T-Shaped Red Velvet Runner Carpet Routing Players to Left (X=-10) & Right (X=+10) Doors */}
+      {/* Main Stem from Lobby Entrance (Z = 24.8) to Crossbar Junction (Z = 4.6) */}
+      <mesh position={[0, 0.02, 14.7]} rotation={[-Math.PI / 2, 0, 0]} material={redVelvetRunnerMat}>
+        <planeGeometry args={[5.2, 20.2]} />
+      </mesh>
+      <mesh position={[-2.62, 0.023, 14.7]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+        <planeGeometry args={[0.1, 20.2]} />
+      </mesh>
+      <mesh position={[2.62, 0.023, 14.7]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+        <planeGeometry args={[0.1, 20.2]} />
       </mesh>
 
-      {/* Polished Gold Brass Edging Strips along Red Velvet Runner (Y = 0.023) */}
-      <mesh position={[-2.62, 0.023, 12.4]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
-        <planeGeometry args={[0.1, 24.8]} />
+      {/* Horizontal T-Crossbar Runner (X: -12.0 to +12.0, Z: 1.0 to 4.8) */}
+      <mesh position={[0, 0.021, 2.9]} rotation={[-Math.PI / 2, 0, 0]} material={redVelvetRunnerMat}>
+        <planeGeometry args={[24.0, 3.8]} />
       </mesh>
-      <mesh position={[2.62, 0.023, 12.4]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
-        <planeGeometry args={[0.1, 24.8]} />
+      <mesh position={[0, 0.024, 4.82]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+        <planeGeometry args={[24.0, 0.09]} />
+      </mesh>
+      <mesh position={[0, 0.024, 0.98]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+        <planeGeometry args={[16.4, 0.09]} />
       </mesh>
 
-      {/* 1C. Architectural Lobby Ceiling & Recessed Grid Beams (Y = 8.5) */}
+      {/* Left & Right Doorway Carpet Approaches (at X = -10.0 and X = +10.0, Z = -1.2 to +1.2) */}
+      <mesh position={[-10.0, 0.022, 0.0]} rotation={[-Math.PI / 2, 0, 0]} material={redVelvetRunnerMat}>
+        <planeGeometry args={[3.6, 2.4]} />
+      </mesh>
+      <mesh position={[10.0, 0.022, 0.0]} rotation={[-Math.PI / 2, 0, 0]} material={redVelvetRunnerMat}>
+        <planeGeometry args={[3.6, 2.4]} />
+      </mesh>
+
+      {/* 1C. Fully Enclosed Architectural Lobby Ceiling (Y = 8.5) + Full Roof Enclosure at Y = 16.5 */}
       <mesh position={[0, 8.5, 12.5]} rotation={[Math.PI / 2, 0, 0]}>
         <planeGeometry args={[30, 25]} />
-        <meshStandardMaterial color="#1a1829" roughness={0.6} />
+        <meshStandardMaterial color="#1a1829" roughness={0.6} side={THREE.DoubleSide} />
+      </mesh>
+      {/* Upper Roof Shell Over Lobby (Y = 16.5) so no exterior gap ever exists */}
+      <mesh position={[0, 16.5, 12.5]} rotation={[Math.PI / 2, 0, 0]} material={MATTE_ACOUSTIC_WALL_MAT}>
+        <planeGeometry args={[30.4, 25.4]} />
       </mesh>
 
-      {/* Recessed Ceiling Coffer Grid Beams */}
-      {[4.0, 9.5, 15.0, 20.5].map((beamZ, idx) => (
+      {[3.5, 9.5, 15.0, 20.5].map((beamZ, idx) => (
         <mesh key={`cbeam-z-${idx}`} position={[0, 8.42, beamZ]}>
           <boxGeometry args={[29.4, 0.14, 0.35]} />
           <meshStandardMaterial color="#27233a" roughness={0.5} />
@@ -443,175 +1601,125 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
       {/* Recessed Ceiling Spotlight Rows + Floor Light Pools */}
       {LOBBY_SPOTLIGHT_GRID.map(([sx, sz], idx) => (
         <group key={`spot-${idx}`}>
-          {/* Brushed Chrome Spotlight Housing Ring */}
           <mesh position={[sx, 8.34, sz]} material={CHROME_METAL_MAT}>
             <cylinderGeometry args={[0.36, 0.42, 0.08, 16]} />
           </mesh>
-          {/* Glowing Golden-Ivory Bulb Core */}
-          <mesh position={[sx, 8.29, sz]} material={WARM_SPOTLIGHT_BULB_MAT}>
-            <cylinderGeometry args={[0.28, 0.28, 0.04, 16]} />
+          <mesh position={[sx, 8.29, sz]} rotation={[Math.PI / 2, 0, 0]} material={WARM_SPOTLIGHT_BULB_MAT}>
+            <circleGeometry args={[0.28, 16]} />
           </mesh>
-          {/* Warm Pool of Light on the Polished Floor (Y = 0.025) */}
-          <mesh position={[sx, 0.025, sz]} rotation={[-Math.PI / 2, 0, 0]}>
-            <circleGeometry args={[2.3, 24]} />
+          <mesh position={[sx, 0.026, sz]} rotation={[-Math.PI / 2, 0, 0]}>
+            <circleGeometry args={[2.1, 20]} />
             <meshBasicMaterial
-              color="#fffaed"
+              color="#fde68a"
               transparent
-              opacity={0.11}
+              opacity={0.075}
+              blending={THREE.AdditiveBlending}
               depthWrite={false}
             />
           </mesh>
         </group>
       ))}
 
-      {/* Multi-Source Warm Golden-Ivory Lobby Ceiling Lights */}
-      <pointLight position={[0, 7.6, 20.5]} intensity={35} distance={26} color="#fffaed" />
-      <pointLight position={[-8.5, 7.6, 15.0]} intensity={28} distance={24} color="#fffaed" />
-      <pointLight position={[8.5, 7.6, 15.0]} intensity={28} distance={24} color="#fffaed" />
-      <pointLight position={[0, 7.6, 8.5]} intensity={35} distance={26} color="#fffaed" />
-      <pointLight position={[-8.5, 7.6, 5.0]} intensity={24} distance={22} color="#fed7aa" />
-      <pointLight position={[8.5, 7.6, 5.0]} intensity={24} distance={22} color="#fed7aa" />
+      {/* Single Central Ceiling Point Light Illuminating the Grand Lobby (Low GPU Fragment Cost) */}
+      <pointLight position={[0, 7.6, 12.5]} intensity={20} distance={28} color="#fffaed" />
 
-      {/* 1D. Glowing Neon Light Strips (#ff2a6d and #05d9e8) along Ceiling Coves & Baseboards */}
-      {/* Left & Right Ceiling Cove Neon Strips (#ff2a6d Hot Pink) */}
-      <mesh position={[-14.7, 8.28, 12.5]} material={NEON_PINK_MAT}>
-        <boxGeometry args={[0.12, 0.1, 24.6]} />
+      {/* 1D. Retro-Modern Neon Strip Accents Along Lobby Ceiling Perimeter */}
+      <mesh position={[-14.65, 8.15, 12.5]} material={NEON_PINK_MAT}>
+        <boxGeometry args={[0.08, 0.08, 24.2]} />
       </mesh>
-      <mesh position={[14.7, 8.28, 12.5]} material={NEON_PINK_MAT}>
-        <boxGeometry args={[0.12, 0.1, 24.6]} />
+      <mesh position={[14.65, 8.15, 12.5]} material={NEON_PINK_MAT}>
+        <boxGeometry args={[0.08, 0.08, 24.2]} />
       </mesh>
-      {/* Front & Back Ceiling Cove Neon Strips (#05d9e8 Electric Cyan) */}
-      <mesh position={[0, 8.28, 0.32]} material={NEON_CYAN_MAT}>
-        <boxGeometry args={[29.4, 0.1, 0.12]} />
+      <mesh position={[0, 8.15, 24.65]} material={NEON_CYAN_MAT}>
+        <boxGeometry args={[29.2, 0.08, 0.08]} />
       </mesh>
-      <mesh position={[0, 8.28, 24.7]} material={NEON_CYAN_MAT}>
-        <boxGeometry args={[29.4, 0.1, 0.12]} />
+      <mesh position={[0, 8.15, 0.38]} material={NEON_CYAN_MAT}>
+        <boxGeometry args={[29.2, 0.08, 0.08]} />
       </mesh>
 
-      {/* Left & Right Baseboard Neon Strips (#05d9e8 Electric Cyan) */}
-      <mesh position={[-14.72, 0.12, 12.5]} material={NEON_CYAN_MAT}>
-        <boxGeometry args={[0.1, 0.09, 24.6]} />
+      {/* 1E. Full-Height Lobby Perimeter Walls (Y: 0 to 16.5) & Warm Wainscoting */}
+      <mesh position={[-15, 8.25, 12.5]}>
+        <boxGeometry args={[0.5, 16.5, 25]} />
+        <meshStandardMaterial color="#1f1b2e" roughness={0.5} />
       </mesh>
-      <mesh position={[14.72, 0.12, 12.5]} material={NEON_CYAN_MAT}>
-        <boxGeometry args={[0.1, 0.09, 24.6]} />
+      <mesh position={[15, 8.25, 12.5]}>
+        <boxGeometry args={[0.5, 16.5, 25]} />
+        <meshStandardMaterial color="#1f1b2e" roughness={0.5} />
       </mesh>
-      {/* Back Wall & Dividing Wall Baseboard Neon Strips (#ff2a6d Hot Pink) */}
-      <mesh position={[-8.75, 0.12, 0.28]} material={NEON_PINK_MAT}>
-        <boxGeometry args={[12.0, 0.09, 0.1]} />
-      </mesh>
-      <mesh position={[8.75, 0.12, 0.28]} material={NEON_PINK_MAT}>
-        <boxGeometry args={[12.0, 0.09, 0.1]} />
-      </mesh>
-      <mesh position={[-8.5, 0.12, 24.72]} material={NEON_PINK_MAT}>
-        <boxGeometry args={[11.5, 0.09, 0.1]} />
-      </mesh>
-      <mesh position={[8.5, 0.12, 24.72]} material={NEON_PINK_MAT}>
-        <boxGeometry args={[11.5, 0.09, 0.1]} />
+      <mesh position={[0, 8.25, 25]}>
+        <boxGeometry args={[30.5, 16.5, 0.5]} />
+        <meshStandardMaterial color="#1f1b2e" roughness={0.5} />
       </mesh>
 
-      {/* 1E. Warm Architectural Lobby Walls */}
-      {/* Lobby Back Entrance Wall (Z = 25) */}
-      <mesh position={[0, 4.25, 25]}>
-        <boxGeometry args={[30, 8.5, 0.4]} />
-        <meshStandardMaterial color="#1e1b2e" roughness={0.55} />
+      <mesh position={[-14.7, 1.1, 12.5]} material={darkWoodMat}>
+        <boxGeometry args={[0.12, 2.2, 24.6]} />
       </mesh>
-
-      {/* Grand Glass Double Entrance Doors & Brass Frame (Z = 24.75) */}
-      <group position={[0, 2.0, 24.75]}>
-        <mesh position={[0, 2.05, 0]} material={GOLD_BRASS_MAT}>
-          <boxGeometry args={[5.4, 0.18, 0.18]} />
-        </mesh>
-        <mesh position={[-2.6, 0, 0]} material={GOLD_BRASS_MAT}>
-          <boxGeometry args={[0.18, 4.0, 0.18]} />
-        </mesh>
-        <mesh position={[2.6, 0, 0]} material={GOLD_BRASS_MAT}>
-          <boxGeometry args={[0.18, 4.0, 0.18]} />
-        </mesh>
-        <mesh position={[-1.25, 0, 0]}>
-          <boxGeometry args={[2.35, 3.9, 0.08]} />
-          <meshStandardMaterial color="#38bdf8" transparent opacity={0.32} roughness={0.1} metalness={0.5} />
-        </mesh>
-        <mesh position={[1.25, 0, 0]}>
-          <boxGeometry args={[2.35, 3.9, 0.08]} />
-          <meshStandardMaterial color="#38bdf8" transparent opacity={0.32} roughness={0.1} metalness={0.5} />
-        </mesh>
-        <mesh position={[-0.22, 0, -0.08]} material={GOLD_BRASS_MAT}>
-          <cylinderGeometry args={[0.035, 0.035, 0.9, 10]} />
-        </mesh>
-        <mesh position={[0.22, 0, -0.08]} material={GOLD_BRASS_MAT}>
-          <cylinderGeometry args={[0.035, 0.035, 0.9, 10]} />
-        </mesh>
-      </group>
-
-      {/* Lobby Left & Right Walls (X = -15 and X = 15) */}
-      <mesh position={[-15, 4.25, 12.5]}>
-        <boxGeometry args={[0.4, 8.5, 25]} />
-        <meshStandardMaterial color="#1e1b2e" roughness={0.55} />
-      </mesh>
-      <mesh position={[15, 4.25, 12.5]}>
-        <boxGeometry args={[0.4, 8.5, 25]} />
-        <meshStandardMaterial color="#1e1b2e" roughness={0.55} />
+      <mesh position={[14.7, 1.1, 12.5]} material={darkWoodMat}>
+        <boxGeometry args={[0.12, 2.2, 24.6]} />
       </mesh>
 
       {/* ========================================================================= */}
-      {/* 2. DETAILED U-SHAPED CONCESSION & TICKET STAND (Left Lobby Side X = -9.2) */}
+      {/* 2. CHROME STANCHIONS & VELVET ROPES FLANKING THE T-SHAPED RED CARPET      */}
       {/* ========================================================================= */}
-      <group position={[-9.2, 0, 12.5]} rotation={[0, -Math.PI / 2, 0]}>
-        {/* Decorative Chequered Tile Inlay Mat Under U-Shaped Stand (Y = 0.024) */}
-        <mesh position={[0, 0.024, 0]} rotation={[-Math.PI / 2, 0, 0]} material={tilesMat}>
-          <planeGeometry args={[7.4, 4.2]} />
-        </mesh>
 
-        {/* U-Shaped Counter Base — Dark Walnut Wood + Brushed Metal Trim */}
-        {/* Front Counter Bar (Facing Auditorium / Center Lobby at local Z = -1.1 -> World Z = 13.9) */}
-        <mesh position={[0, 0.58, -1.1]} material={darkWoodMat}>
-          <boxGeometry args={[6.2, 1.16, 0.95]} />
-        </mesh>
-        {/* Left U-Wing Counter (Local X = -2.6, Z = 0.15) */}
-        <mesh position={[-2.6, 0.58, 0.15]} material={darkWoodMat}>
-          <boxGeometry args={[1.0, 1.16, 2.4]} />
-        </mesh>
-        {/* Right U-Wing Counter (Local X = 2.6, Z = 0.15) */}
-        <mesh position={[2.6, 0.58, 0.15]} material={darkWoodMat}>
-          <boxGeometry args={[1.0, 1.16, 2.4]} />
-        </mesh>
+      {STANCHION_POSTS.map(([px, pz], idx) => (
+        <group key={`stanchion-${idx}`} position={[px, 0, pz]}>
+          <mesh position={[0, 0.03, 0]} material={CHROME_METAL_MAT}>
+            <cylinderGeometry args={[0.22, 0.25, 0.06, 14]} />
+          </mesh>
+          <mesh position={[0, 0.5, 0]} material={CHROME_METAL_MAT}>
+            <cylinderGeometry args={[0.038, 0.038, 0.92, 12]} />
+          </mesh>
+          <mesh position={[0, 0.99, 0]} material={GOLD_BRASS_MAT}>
+            <sphereGeometry args={[0.075, 12, 12]} />
+          </mesh>
+        </group>
+      ))}
 
-        {/* Brushed Metal Architectural Kickplates & Trim Rails on U-Counter */}
-        <mesh position={[0, 0.1, -1.59]} material={BRUSHED_METAL_MAT}>
-          <boxGeometry args={[6.26, 0.16, 0.04]} />
-        </mesh>
-        <mesh position={[0, 0.62, -1.59]} material={BRUSHED_METAL_MAT}>
-          <boxGeometry args={[6.26, 0.08, 0.04]} />
-        </mesh>
-        <mesh position={[0, 1.06, -1.59]} material={BRUSHED_METAL_MAT}>
-          <boxGeometry args={[6.26, 0.08, 0.04]} />
-        </mesh>
-        {/* Side Wing Brushed Metal Trim */}
-        <mesh position={[-3.11, 0.62, 0.0]} material={BRUSHED_METAL_MAT}>
-          <boxGeometry args={[0.04, 0.08, 2.9]} />
-        </mesh>
-        <mesh position={[3.11, 0.62, 0.0]} material={BRUSHED_METAL_MAT}>
-          <boxGeometry args={[0.04, 0.08, 2.9]} />
-        </mesh>
+      {ropeGeometries.map((ropeGeo, idx) => (
+        <mesh key={`v-rope-${idx}`} geometry={ropeGeo} material={RED_VELVET_ROPE_MAT} />
+      ))}
 
-        {/* Polished Cream-Ivory Marble U-Shaped Countertop (Y = 1.2) */}
-        {/* Front Countertop */}
+      {/* ========================================================================= */}
+      {/* 3. FIXED U-SHAPED POPCORN & DRINK CONCESSION STAND (FACING +X WALKWAY)    */}
+      {/* ========================================================================= */}
+      {/* rotation={[0, -Math.PI / 2, 0]} maps local -Z directly to +X (center lobby walkway)! */}
+      <group position={[-11.2, 0, 13.5]} rotation={[0, -Math.PI / 2, 0]}>
+        <mesh position={[0, 0.015, 0]} rotation={[-Math.PI / 2, 0, 0]} material={tilesMat}>
+          <planeGeometry args={[6.8, 4.2]} />
+        </mesh>
+        {/* Front Counter Bar at local Z = -1.1 -> World X = -10.1 (Facing Center Walkway) */}
+        <mesh position={[0, 0.6, -1.1]} material={darkWoodMat}>
+          <boxGeometry args={[6.4, 1.2, 1.05]} />
+        </mesh>
+        {/* Left & Right Side Wings extending back toward the Left Wall (World X = -11.4 to -12.6) */}
+        <mesh position={[-2.6, 0.6, 0.2]} material={darkWoodMat}>
+          <boxGeometry args={[1.1, 1.2, 2.4]} />
+        </mesh>
+        <mesh position={[2.6, 0.6, 0.2]} material={darkWoodMat}>
+          <boxGeometry args={[1.1, 1.2, 2.4]} />
+        </mesh>
+        {/* Front Counter Neon Trim Strips facing +X */}
+        <mesh position={[0, 0.06, -1.64]} material={NEON_PINK_MAT}>
+          <boxGeometry args={[6.42, 0.06, 0.04]} />
+        </mesh>
+        <mesh position={[0, 1.12, -1.64]} material={NEON_CYAN_MAT}>
+          <boxGeometry args={[6.42, 0.05, 0.04]} />
+        </mesh>
+        {/* Polished Cream Countertops */}
         <mesh position={[0, 1.2, -1.1]}>
           <boxGeometry args={[6.5, 0.09, 1.15]} />
           <meshStandardMaterial color="#fffaed" roughness={0.18} metalness={0.15} />
         </mesh>
-        {/* Left Wing Countertop */}
         <mesh position={[-2.6, 1.2, 0.2]}>
           <boxGeometry args={[1.2, 0.09, 2.5]} />
           <meshStandardMaterial color="#fffaed" roughness={0.18} metalness={0.15} />
         </mesh>
-        {/* Right Wing Countertop */}
         <mesh position={[2.6, 1.2, 0.2]}>
           <boxGeometry args={[1.2, 0.09, 2.5]} />
           <meshStandardMaterial color="#fffaed" roughness={0.18} metalness={0.15} />
         </mesh>
-
-        {/* Brushed Metal Canopy Support Pillars at Left & Right Corners */}
+        {/* Overhead Sign Support Columns */}
         <mesh position={[-2.85, 2.6, -1.1]} material={BRUSHED_METAL_MAT}>
           <cylinderGeometry args={[0.07, 0.07, 2.8, 12]} />
         </mesh>
@@ -619,14 +1727,12 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
           <cylinderGeometry args={[0.07, 0.07, 2.8, 12]} />
         </mesh>
 
-        {/* GLOWING POPCORN MACHINE ON TOP OF COUNTER (Left-Front: X = -2.15, Z = -1.1) */}
+        {/* GLOWING POPCORN MACHINE ON TOP OF COUNTER (Facing +X toward players) */}
         <group position={[-2.15, 1.25, -1.1]}>
-          {/* Red & Chrome Base Cabinet */}
           <mesh position={[0, 0.18, 0]}>
             <boxGeometry args={[0.95, 0.36, 0.85]} />
             <meshStandardMaterial color="#dc2626" roughness={0.3} metalness={0.2} />
           </mesh>
-          {/* 4 Polished Chrome Corner Posts */}
           {[
             [-0.42, -0.38],
             [0.42, -0.38],
@@ -637,7 +1743,6 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
               <cylinderGeometry args={[0.025, 0.025, 0.88, 8]} />
             </mesh>
           ))}
-          {/* Transparent Glass Display Box */}
           <mesh position={[0, 0.78, 0]}>
             <boxGeometry args={[0.88, 0.82, 0.78]} />
             <meshStandardMaterial
@@ -649,7 +1754,6 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
               depthWrite={false}
             />
           </mesh>
-          {/* Internal Warm Yellow Glowing Popcorn Cubes */}
           {[
             [0, 0.48, 0, 0.68, 0.24, 0.58],
             [-0.18, 0.64, 0.08, 0.28, 0.22, 0.26],
@@ -662,24 +1766,20 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
               <meshBasicMaterial color={cIdx % 2 === 0 ? '#fde047' : '#facc15'} />
             </mesh>
           ))}
-          {/* Hanging Stainless Kettle Inside Glass Box */}
           <mesh position={[0, 0.98, 0]} material={CHROME_METAL_MAT}>
             <cylinderGeometry args={[0.2, 0.17, 0.22, 12]} />
           </mesh>
-          {/* Warm Internal Point Light Illuminating the Popcorn Machine */}
-          <pointLight position={[0, 0.85, 0]} intensity={8} distance={5} color="#fde047" />
-          {/* Classic Red & Gold Canopy Top */}
           <mesh position={[0, 1.24, 0]}>
             <boxGeometry args={[1.0, 0.14, 0.9]} />
             <meshStandardMaterial color="#b91c1c" roughness={0.3} />
           </mesh>
-          <mesh position={[0, 1.24, -0.46]}>
+          <mesh position={[0, 1.24, -0.46]} rotation={[0, Math.PI, 0]}>
             <planeGeometry args={[0.86, 0.09]} />
             <meshBasicMaterial color="#fef08a" />
           </mesh>
         </group>
 
-        {/* INTERACTIVE POPCORN BUCKET PROP ON COUNTER (X = -1.25, Z = -1.1) */}
+        {/* INTERACTIVE POPCORN BUCKET PROP ON COUNTER (World: [-10.1, 1.25, 12.25]) */}
         <group
           position={[-1.25, 1.25, -1.1]}
           onClick={(e) => {
@@ -712,18 +1812,18 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
           </mesh>
         </group>
 
-        {/* Ticket Terminal & VIP Box Office Register (Center of U-Counter: X = 0.1, Z = -1.1) */}
+        {/* Cash Register & POS Terminal Facing Approaching Players (+X) */}
         <group position={[0.1, 1.25, -1.1]}>
           <mesh position={[0, 0.12, 0]} material={BRUSHED_METAL_MAT}>
             <boxGeometry args={[0.62, 0.24, 0.46]} />
           </mesh>
-          <mesh position={[0, 0.34, 0.06]} rotation={[0.22, 0, 0]}>
+          <mesh position={[0, 0.34, -0.06]} rotation={[-0.22, 0, 0]}>
             <boxGeometry args={[0.48, 0.28, 0.04]} />
             <meshBasicMaterial color="#05d9e8" />
           </mesh>
         </group>
 
-        {/* Soda Fountain & Drink Dispenser (Right of U-Counter: X = 1.9, Z = -1.1) */}
+        {/* Soda Fountain Taps Facing Approaching Players (+X) */}
         <group position={[1.9, 1.25, -1.1]}>
           <mesh position={[0, 0.38, 0]} material={BRUSHED_METAL_MAT}>
             <boxGeometry args={[0.85, 0.76, 0.65]} />
@@ -736,279 +1836,568 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
           ))}
         </group>
 
-        {/* GLOWING OVERHEAD SIGN: 'CONCESSIONS & TICKETS' IN BRIGHT WARM LETTERS */}
+        {/* Overhead Glowing 'POPCORN & DRINKS' Marquee Sign Facing Inward (+X) */}
         <group position={[0, 4.15, -1.1]}>
-          {/* Brushed Metal Sign Backing Frame */}
           <mesh material={BRUSHED_METAL_MAT}>
             <boxGeometry args={[6.4, 1.35, 0.28]} />
           </mesh>
-          {/* Front Glowing Sign Face (Facing Auditorium / Doorway) */}
           <mesh position={[0, 0, -0.15]} rotation={[0, Math.PI, 0]}>
             <planeGeometry args={[6.2, 1.22]} />
             <meshBasicMaterial map={concessionsSignTex} />
           </mesh>
-          {/* Back Glowing Sign Face (Facing Entrance Doors) */}
           <mesh position={[0, 0, 0.15]}>
             <planeGeometry args={[6.2, 1.22]} />
             <meshBasicMaterial map={concessionsSignTex} />
           </mesh>
-          {/* Warm Neon Rim Tube Around Marquee */}
-          <mesh position={[0, 0.69, 0]} material={WARM_SPOTLIGHT_BULB_MAT}>
-            <boxGeometry args={[6.44, 0.05, 0.32]} />
+          <mesh position={[0, 0.7, 0]} material={NEON_PINK_MAT}>
+            <boxGeometry args={[6.46, 0.05, 0.32]} />
           </mesh>
-          <mesh position={[0, -0.69, 0]} material={WARM_SPOTLIGHT_BULB_MAT}>
-            <boxGeometry args={[6.44, 0.05, 0.32]} />
+          <mesh position={[0, -0.7, 0]} material={NEON_CYAN_MAT}>
+            <boxGeometry args={[6.46, 0.05, 0.32]} />
           </mesh>
         </group>
       </group>
 
       {/* ========================================================================= */}
-      {/* 3. CHROME & RED VELVET QUEUE STANCHIONS (Entrance -> Stand -> Doorway)    */}
+      {/* 4. 4 ILLUMINATED MOVIE POSTER LIGHTBOXES ON LOBBY SIDE WALLS              */}
       {/* ========================================================================= */}
-      {STANCHION_POSTS.map(([px, pz], idx) => (
-        <group key={`stanchion-${idx}`} position={[px, 0, pz]}>
-          {/* Weighted Domed Polished Chrome Base */}
-          <mesh position={[0, 0.03, 0]} material={CHROME_METAL_MAT}>
-            <cylinderGeometry args={[0.19, 0.22, 0.06, 16]} />
-          </mesh>
-          {/* Polished Chrome Vertical Post */}
-          <mesh position={[0, 0.52, 0]} material={CHROME_METAL_MAT}>
-            <cylinderGeometry args={[0.035, 0.035, 0.96, 12]} />
-          </mesh>
-          {/* Chrome Ring Collar */}
-          <mesh position={[0, 0.9, 0]} material={CHROME_METAL_MAT}>
-            <cylinderGeometry args={[0.06, 0.06, 0.04, 12]} />
-          </mesh>
-          {/* Classic Chrome Ball Finial Crown */}
-          <mesh position={[0, 1.04, 0]} material={CHROME_METAL_MAT}>
-            <sphereGeometry args={[0.065, 12, 12]} />
-          </mesh>
-        </group>
-      ))}
 
-      {/* Interconnected Sagging Red Velvet Queue Ropes */}
-      {ropeGeometries.map((ropeGeo, idx) => (
-        <mesh key={`rope-${idx}`} geometry={ropeGeo} material={RED_VELVET_ROPE_MAT} />
-      ))}
-
-      {/* ========================================================================= */}
-      {/* 4. ILLUMINATED MOVIE POSTER LIGHTBOXES (4 Backlit Boxes on Lobby Walls)   */}
-      {/* ========================================================================= */}
       {posterConfigs.map((cfg, idx) => (
-        <group key={`lightbox-${idx}`} position={cfg.pos} rotation={[0, cfg.rotY, 0]}>
-          {/* Outer Brushed Metal Lightbox Frame */}
+        <group key={`poster-box-${idx}`} position={cfg.pos} rotation={[0, cfg.rotY, 0]}>
+          <mesh position={[0, 0, -0.02]}>
+            <boxGeometry args={[2.56, 3.66, 0.04]} />
+            <meshBasicMaterial color={idx % 2 === 0 ? '#05d9e8' : '#ff2a6d'} />
+          </mesh>
           <mesh material={BRUSHED_METAL_MAT}>
-            <boxGeometry args={[2.55, 3.65, 0.16]} />
+            <boxGeometry args={[2.38, 3.48, 0.12]} />
           </mesh>
-          {/* Internal White Glow Diffuser Panel (MeshBasicMaterial with bright white illumination) */}
-          <mesh position={[0, 0, 0.085]}>
-            <planeGeometry args={[2.36, 3.46]} />
-            <meshBasicMaterial color="#ffffff" />
-          </mesh>
-          {/* Illuminated Backlit Movie Poster Artwork */}
-          <mesh position={[0, 0, 0.092]}>
-            <planeGeometry args={[2.22, 3.32]} />
+          <mesh position={[0, 0, 0.07]}>
+            <planeGeometry args={[2.16, 3.24]} />
             <meshBasicMaterial map={cfg.tex} />
           </mesh>
-          {/* Subtle Warm Wall Wash Light from each Backlit Poster Box */}
-          <pointLight position={[0, 0, 0.45]} intensity={6} distance={5.5} color="#fffaed" />
         </group>
       ))}
 
       {/* ========================================================================= */}
-      {/* 5. ENTRANCE & AUDITORIUM 1 DOORWAY FRAMING AT Z = 0                       */}
+      {/* 5. FULL-HEIGHT REAR PARTITION WALL (Z = 0, Y = 0..16.5) & SIDE ENTRANCES  */}
       {/* ========================================================================= */}
 
-      {/* Dividing Wall - Left Segment */}
-      <mesh position={[-8.75, 4.25, 0]}>
-        <boxGeometry args={[12.5, 8.5, 0.5]} />
-        <meshStandardMaterial color="#171524" roughness={0.6} />
+      {/* Solid Center Partition Wall (X: -8.35 to +8.35, Y: 0 to 16.5 — 100% Sealed, NO Center Doorway!) */}
+      <mesh position={[0, 8.25, 0]}>
+        <boxGeometry args={[16.7, 16.5, 0.55]} />
+        <meshStandardMaterial color="#141122" roughness={0.65} side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Dividing Wall - Right Segment */}
-      <mesh position={[8.75, 4.25, 0]}>
-        <boxGeometry args={[12.5, 8.5, 0.5]} />
-        <meshStandardMaterial color="#171524" roughness={0.6} />
+      {/* Far-Left Outer Partition Wall (X: -15.0 to -11.65, Y: 0 to 16.5) */}
+      <mesh position={[-13.325, 8.25, 0]}>
+        <boxGeometry args={[3.35, 16.5, 0.55]} />
+        <meshStandardMaterial color="#141122" roughness={0.65} side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Dividing Wall - Top Header Segment */}
-      <mesh position={[0, 6.25, 0]}>
-        <boxGeometry args={[5.0, 4.5, 0.5]} />
-        <meshStandardMaterial color="#171524" roughness={0.6} />
+      {/* Far-Right Outer Partition Wall (X: +11.65 to +15.0, Y: 0 to 16.5) */}
+      <mesh position={[13.325, 8.25, 0]}>
+        <boxGeometry args={[3.35, 16.5, 0.55]} />
+        <meshStandardMaterial color="#141122" roughness={0.65} side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Heavy, Draped Red Velvet Curtains Framing the Transition Doorway (Left & Right at Z = 0) */}
-      {/* Top Pleated Red Velvet Valance Pelmet Across Doorway */}
-      <group position={[0, 3.95, 0.26]}>
-        <mesh material={RED_VELVET_DRAPE_MAT}>
-          <boxGeometry args={[5.8, 0.55, 0.36]} />
-        </mesh>
-        {/* Gold Fringe Trim under Valance */}
-        <mesh position={[0, -0.29, 0.02]} material={GOLD_BRASS_MAT}>
-          <boxGeometry args={[5.76, 0.06, 0.34]} />
-        </mesh>
-      </group>
+      {/* Upper Header Wall Above Left Doorway (X: -11.65 to -8.35, Y: 4.0 to 16.5) */}
+      <mesh position={[-10.0, 10.25, 0]}>
+        <boxGeometry args={[3.3, 12.5, 0.55]} />
+        <meshStandardMaterial color="#141122" roughness={0.65} side={THREE.DoubleSide} />
+      </mesh>
 
-      {/* Left Heavy Draped Red Velvet Curtain Assembly */}
-      <group position={[-2.45, 2.0, 0.24]}>
-        {[-0.28, -0.08, 0.12, 0.28].map((foldX, fIdx) => (
-          <mesh key={`lfold-${fIdx}`} position={[foldX, 0, 0]} material={RED_VELVET_DRAPE_MAT}>
-            <cylinderGeometry args={[0.16, 0.22, 4.0, 12]} />
-          </mesh>
-        ))}
-        {/* Golden Braided Tie-Back Cord & Tassel */}
-        <mesh position={[0.12, -0.25, 0.14]} rotation={[Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
-          <torusGeometry args={[0.26, 0.04, 8, 16]} />
-        </mesh>
-      </group>
+      {/* Upper Header Wall Above Right Doorway (X: +8.35 to +11.65, Y: 4.0 to 16.5) */}
+      <mesh position={[10.0, 10.25, 0]}>
+        <boxGeometry args={[3.3, 12.5, 0.55]} />
+        <meshStandardMaterial color="#141122" roughness={0.65} side={THREE.DoubleSide} />
+      </mesh>
 
-      {/* Right Heavy Draped Red Velvet Curtain Assembly */}
-      <group position={[2.45, 2.0, 0.24]}>
-        {[-0.28, -0.12, 0.08, 0.28].map((foldX, fIdx) => (
-          <mesh key={`rfold-${fIdx}`} position={[foldX, 0, 0]} material={RED_VELVET_DRAPE_MAT}>
-            <cylinderGeometry args={[0.16, 0.22, 4.0, 12]} />
-          </mesh>
-        ))}
-        {/* Golden Braided Tie-Back Cord & Tassel */}
-        <mesh position={[-0.12, -0.25, 0.14]} rotation={[Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
-          <torusGeometry args={[0.26, 0.04, 8, 16]} />
-        </mesh>
-      </group>
-
-      {/* BRIGHT GLOWING NEON SIGN: 'AUDITORIUM 1' ABOVE DOORWAY AT Z = 0 */}
-      <group position={[0, 4.9, 0.34]}>
-        {/* Sign Housing */}
+      {/* Center Lobby Feature Sign on the Closed Center Wall (Z = +0.32) */}
+      <group position={[0, 4.4, 0.34]}>
         <mesh material={BRUSHED_METAL_MAT}>
-          <boxGeometry args={[5.8, 1.15, 0.22]} />
+          <boxGeometry args={[7.2, 1.35, 0.18]} />
         </mesh>
-        {/* Glowing Neon Sign Face ('AUDITORIUM 1') */}
-        <mesh position={[0, 0, 0.12]}>
-          <planeGeometry args={[5.6, 1.02]} />
-          <meshBasicMaterial map={auditoriumSignTex} />
+        <mesh position={[0, 0, 0.1]}>
+          <planeGeometry args={[7.0, 1.2]} />
+          <meshBasicMaterial map={centerLobbyMuralsTex} />
         </mesh>
-        {/* Glowing Neon Outer Tube Accent */}
-        <mesh position={[0, 0.59, 0.08]} material={NEON_PINK_MAT}>
-          <boxGeometry args={[5.84, 0.05, 0.12]} />
+        <mesh position={[0, 0.7, 0.06]} material={NEON_PINK_MAT}>
+          <boxGeometry args={[7.24, 0.05, 0.1]} />
         </mesh>
-        <mesh position={[0, -0.59, 0.08]} material={NEON_CYAN_MAT}>
-          <boxGeometry args={[5.84, 0.05, 0.12]} />
+        <mesh position={[0, -0.7, 0.06]} material={NEON_CYAN_MAT}>
+          <boxGeometry args={[7.24, 0.05, 0.1]} />
         </mesh>
       </group>
 
-      {/* Doorway Floor Transition Strip (Y = 0.02) */}
-      <mesh position={[0, 0.02, 0]} rotation={[-Math.PI / 2, 0, 0]} material={redVelvetRunnerMat}>
-        <planeGeometry args={[5.0, 1.6]} />
-      </mesh>
+      {/* Real-Time Theater & Lobby Occupancy Monitor on the Center Wall (Z = 0.35) */}
+      <group position={[0, 2.15, 0.35]}>
+        <mesh material={BRUSHED_METAL_MAT}>
+          <boxGeometry args={[4.8, 2.2, 0.12]} />
+        </mesh>
+        <mesh position={[0, 0, 0.07]}>
+          <planeGeometry args={[4.66, 2.06]} />
+          <meshBasicMaterial map={occupancyTexture.tex} />
+        </mesh>
+        <mesh position={[0, 1.11, 0.06]} material={NEON_CYAN_MAT}>
+          <boxGeometry args={[4.82, 0.04, 0.06]} />
+        </mesh>
+        <mesh position={[0, -1.11, 0.06]} material={NEON_PINK_MAT}>
+          <boxGeometry args={[4.82, 0.04, 0.06]} />
+        </mesh>
+      </group>
+
+      {/* LEFT & RIGHT SIDE-AISLE AUTOMATED ACOUSTIC DOUBLE DOORS (X = -10.0 & X = +10.0, Z = 0) */}
+      {[
+        {
+          centerX: -10.0,
+          signTex: auditoriumLeftSignTex,
+          leftRef: leftEntranceLeftLeafRef,
+          rightRef: leftEntranceRightLeafRef
+        },
+        {
+          centerX: 10.0,
+          signTex: auditoriumRightSignTex,
+          leftRef: rightEntranceLeftLeafRef,
+          rightRef: rightEntranceRightLeafRef
+        }
+      ].map((doorCfg, dIdx) => (
+        <group key={`side-door-${dIdx}`} position={[doorCfg.centerX, 0, 0]}>
+          {/* Brushed Steel Door Frame & Proximity Sensor Bar */}
+          <mesh position={[-1.72, 2.0, 0]} material={BRUSHED_METAL_MAT}>
+            <boxGeometry args={[0.16, 4.0, 0.6]} />
+          </mesh>
+          <mesh position={[1.72, 2.0, 0]} material={BRUSHED_METAL_MAT}>
+            <boxGeometry args={[0.16, 4.0, 0.6]} />
+          </mesh>
+          <mesh position={[0, 4.02, 0]} material={BRUSHED_METAL_MAT}>
+            <boxGeometry args={[3.6, 0.16, 0.62]} />
+          </mesh>
+          <mesh position={[0, 4.02, 0.32]}>
+            <boxGeometry args={[0.42, 0.05, 0.04]} />
+            <meshBasicMaterial
+              color={activeDoorsMode === 'locked_open' ? '#38bdf8' : '#10b981'}
+            />
+          </mesh>
+
+          {/* Left Leaf of Double Door */}
+          <group position={[-1.64, 0, 0]} ref={doorCfg.leftRef}>
+            <mesh position={[0.81, 1.96, 0]} material={PADDED_LEATHER_DOOR_MAT}>
+              <boxGeometry args={[1.62, 3.92, 0.14]} />
+            </mesh>
+            <mesh position={[1.59, 1.96, 0]} material={GOLD_BRASS_MAT}>
+              <boxGeometry args={[0.04, 3.92, 0.16]} />
+            </mesh>
+            <mesh position={[1.05, 2.55, 0]} rotation={[Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+              <cylinderGeometry args={[0.24, 0.24, 0.17, 16]} />
+            </mesh>
+            <mesh position={[1.05, 2.55, 0]} rotation={[Math.PI / 2, 0, 0]}>
+              <cylinderGeometry args={[0.19, 0.19, 0.18, 16]} />
+              <meshBasicMaterial color="#38bdf8" transparent opacity={0.35} />
+            </mesh>
+            <mesh position={[0.85, 1.12, 0.1]} material={CHROME_METAL_MAT}>
+              <boxGeometry args={[1.25, 0.06, 0.06]} />
+            </mesh>
+            <mesh position={[0.85, 1.12, -0.1]} material={CHROME_METAL_MAT}>
+              <boxGeometry args={[1.25, 0.06, 0.06]} />
+            </mesh>
+          </group>
+
+          {/* Right Leaf of Double Door */}
+          <group position={[1.64, 0, 0]} ref={doorCfg.rightRef}>
+            <mesh position={[-0.81, 1.96, 0]} material={PADDED_LEATHER_DOOR_MAT}>
+              <boxGeometry args={[1.62, 3.92, 0.14]} />
+            </mesh>
+            <mesh position={[-1.59, 1.96, 0]} material={GOLD_BRASS_MAT}>
+              <boxGeometry args={[0.04, 3.92, 0.16]} />
+            </mesh>
+            <mesh position={[-1.05, 2.55, 0]} rotation={[Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+              <cylinderGeometry args={[0.24, 0.24, 0.17, 16]} />
+            </mesh>
+            <mesh position={[-1.05, 2.55, 0]} rotation={[Math.PI / 2, 0, 0]}>
+              <cylinderGeometry args={[0.19, 0.19, 0.18, 16]} />
+              <meshBasicMaterial color="#38bdf8" transparent opacity={0.35} />
+            </mesh>
+            <mesh position={[-0.85, 1.12, 0.1]} material={CHROME_METAL_MAT}>
+              <boxGeometry args={[1.25, 0.06, 0.06]} />
+            </mesh>
+            <mesh position={[-0.85, 1.12, -0.1]} material={CHROME_METAL_MAT}>
+              <boxGeometry args={[1.25, 0.06, 0.06]} />
+            </mesh>
+          </group>
+
+          {/* Velvet Drapes Flanking the Side Doorway */}
+          <group position={[-2.15, 2.0, 0.3]}>
+            {[-0.18, 0.0, 0.18].map((foldX, fIdx) => (
+              <mesh key={`lfold-${fIdx}`} position={[foldX, 0, 0]} material={RED_VELVET_DRAPE_MAT}>
+                <cylinderGeometry args={[0.14, 0.18, 4.0, 12]} />
+              </mesh>
+            ))}
+          </group>
+          <group position={[2.15, 2.0, 0.3]}>
+            {[-0.18, 0.0, 0.18].map((foldX, fIdx) => (
+              <mesh key={`rfold-${fIdx}`} position={[foldX, 0, 0]} material={RED_VELVET_DRAPE_MAT}>
+                <cylinderGeometry args={[0.14, 0.18, 4.0, 12]} />
+              </mesh>
+            ))}
+          </group>
+
+          {/* Glowing 'AUDITORIUM L / R' Marquee Sign Above Side Doorway */}
+          <group position={[0, 4.85, 0.36]}>
+            <mesh material={BRUSHED_METAL_MAT}>
+              <boxGeometry args={[4.4, 1.05, 0.2]} />
+            </mesh>
+            <mesh position={[0, 0, 0.11]}>
+              <planeGeometry args={[4.2, 0.92]} />
+              <meshBasicMaterial map={doorCfg.signTex} />
+            </mesh>
+          </group>
+        </group>
+      ))}
 
       {/* ========================================================================= */}
-      {/* 6. MAIN THEATER AUDITORIUM (Z: 0 to -30, X: -15 to 15, Y: 0 to 8.5)       */}
+      {/* 6. SEALED IMAX AUDITORIUM SHELL (Z: 0 to -29, X: -15 to 15, Y: 0..16.5)   */}
       {/* ========================================================================= */}
 
       {/* Auditorium Base Floor (Strictly at Y = 0) */}
-      <mesh position={[0, 0, -15]} rotation={[-Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[30, 30]} />
-        <meshLambertMaterial color="#050810" />
+      <mesh position={[0, 0, -14.5]} rotation={[-Math.PI / 2, 0, 0]}>
+        <planeGeometry args={[30, 29]} />
+        <meshLambertMaterial color="#04060c" />
       </mesh>
 
-      {/* Back Entry Concourse Carpet (Z: 0 to -4.2, Y = 0.01) */}
-      <mesh position={[0, 0.01, -2.1]} rotation={[-Math.PI / 2, 0, 0]} material={theaterCarpetMat}>
-        <planeGeometry args={[30, 4.2]} />
+      {/* Front VIP Lounge Carpet Area Under Cinema Beds (Z: -14.7 to -24.2, Y = 0.01) */}
+      <mesh position={[0, 0.01, -19.45]} rotation={[-Math.PI / 2, 0, 0]} material={theaterCarpetMat}>
+        <planeGeometry args={[28, 9.5]} />
       </mesh>
 
-      {/* Wide Right-Side Walking Aisle Carpet (X: +6.0 to +14.5, Z: -4.2 to -26.2, Y = 0.01) */}
-      <mesh position={[10.25, 0.01, -15.2]} rotation={[-Math.PI / 2, 0, 0]} material={theaterCarpetMat}>
-        <planeGeometry args={[8.5, 22]} />
+      {/* Continuous Enclosed Dark Acoustic Auditorium Ceiling (Y = 16.5, Z = 0 to -29) */}
+      <mesh position={[0, 16.5, -14.5]} rotation={[Math.PI / 2, 0, 0]} material={MATTE_ACOUSTIC_WALL_MAT}>
+        <planeGeometry args={[30.4, 29.4]} />
       </mesh>
 
-      {/* Right-Side Aisle LED Guide Strips (X = 6.2 and X = 12.0, Y = 0.015) */}
-      <mesh position={[6.2, 0.015, -13]} rotation={[-Math.PI / 2, 0, 0]} material={LED_AMBER_MAT}>
-        <planeGeometry args={[0.08, 18]} />
+      {/* Full-Height Matte-Black Acoustic Side Walls (Y: 0 to 16.5) */}
+      <mesh position={[-15, 8.25, -14.5]}>
+        <boxGeometry args={[0.5, 16.5, 29]} />
+        <meshLambertMaterial color="#070a12" side={THREE.DoubleSide} />
       </mesh>
-      <mesh position={[12.0, 0.015, -13]} rotation={[-Math.PI / 2, 0, 0]} material={LED_AMBER_MAT}>
-        <planeGeometry args={[0.08, 18]} />
-      </mesh>
-
-      {/* Front Row & Orchestra Floor Carpet (Z: -16.8 to -26.2, X: -13.2 to +6.0, Y = 0.01) */}
-      <mesh position={[-3.6, 0.01, -21.5]} rotation={[-Math.PI / 2, 0, 0]} material={theaterCarpetMat}>
-        <planeGeometry args={[19.2, 9.4]} />
+      <mesh position={[15, 8.25, -14.5]}>
+        <boxGeometry args={[0.5, 16.5, 29]} />
+        <meshLambertMaterial color="#070a12" side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Theater Ceiling (Y = 8.5) */}
-      <mesh position={[0, 8.5, -15]} rotation={[Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[30, 30]} />
-        <meshLambertMaterial color="#020617" />
+      {/* Acoustic Wall Baffle Ribs Along Left & Right Auditorium Walls */}
+      {[-4, -8, -12, -16, -20, -24].map((ribZ, rIdx) => (
+        <group key={`acoustic-rib-${rIdx}`}>
+          <mesh position={[-14.7, 8.0, ribZ]}>
+            <boxGeometry args={[0.2, 15.2, 1.4]} />
+            <meshLambertMaterial color="#0c111d" />
+          </mesh>
+          <mesh position={[14.7, 8.0, ribZ]}>
+            <boxGeometry args={[0.2, 15.2, 1.4]} />
+            <meshLambertMaterial color="#0c111d" />
+          </mesh>
+        </group>
+      ))}
+
+      {/* Front IMAX Proscenium Wall Behind Curved Screen (Z = -27.5, Y: 0 to 16.5) */}
+      <mesh position={[0, 8.25, -27.5]}>
+        <boxGeometry args={[30.5, 16.5, 0.5]} />
+        <meshLambertMaterial color="#020409" side={THREE.DoubleSide} />
       </mesh>
 
-      {/* Theater Acoustic Side Walls */}
-      <mesh position={[-15, 4.25, -15]}>
-        <boxGeometry args={[0.4, 8.5, 30]} />
-        <meshLambertMaterial color="#090d16" />
-      </mesh>
-      <mesh position={[15, 4.25, -15]}>
-        <boxGeometry args={[0.4, 8.5, 30]} />
-        <meshLambertMaterial color="#090d16" />
-      </mesh>
 
-      {/* Front Screen Wall (Z = -30) */}
-      <mesh position={[0, 4.25, -30]}>
-        <boxGeometry args={[30, 8.5, 0.4]} />
-        <meshLambertMaterial color="#030712" />
-      </mesh>
 
-      {/* Theater Acoustic Wall Sconces */}
-      {[-4, -9, -14, -19, -24].map((sconceZ, sIdx) => (
-        <group key={sIdx}>
-          <group position={[-14.75, 4.2, sconceZ]}>
+      {[-4, -9, -14, -19, -23.5].map((sconceZ, sIdx) => (
+        <group key={`sconce-${sIdx}`}>
+          <group position={[-14.6, 6.8, sconceZ]}>
             <mesh geometry={SCONCE_FRAME_GEO} material={SCONCE_FRAME_MAT} />
-            <mesh position={[0.06, 0, 0]} geometry={SCONCE_GLOW_GEO} material={SCONCE_GLOW_MAT} />
+            <mesh position={[0.06, 0, 0]} geometry={SCONCE_GLOW_GEO}>
+              <meshBasicMaterial ref={sIdx === 0 ? sconceGlowMatRef : undefined} color="#fef08a" />
+            </mesh>
           </group>
-          <group position={[14.75, 4.2, sconceZ]}>
+          <group position={[14.6, 6.8, sconceZ]}>
             <mesh geometry={SCONCE_FRAME_GEO} material={SCONCE_FRAME_MAT} />
-            <mesh position={[-0.06, 0, 0]} geometry={SCONCE_GLOW_GEO} material={SCONCE_GLOW_MAT} />
+            <mesh position={[-0.06, 0, 0]} geometry={SCONCE_GLOW_GEO}>
+              <meshBasicMaterial color="#fef08a" />
+            </mesh>
           </group>
         </group>
       ))}
 
+
+
       {/* ========================================================================= */}
-      {/* 6 SOLID TIERED AMPHITHEATER RISERS (SPLIT LEFT & RIGHT OF CENTRAL AISLE)  */}
+      {/* 8. DEEP RECESSED IMAX STAGE PLATFORM (Z = -25.5, Y = 0 to 0.75)           */}
       {/* ========================================================================= */}
 
-      {TIERS.filter((t) => t.y > 0).map((t) => {
+      <group position={[0, 0.375, -25.5]}>
+        <mesh scale={[26.4, 0.75, 2.8]} geometry={STEP_BOX_GEO}>
+          <meshLambertMaterial color="#09090e" />
+        </mesh>
+        <mesh position={[0, 0.38, 0]} scale={[26.6, 0.04, 2.9]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#18181f" roughness={0.4} metalness={0.2} />
+        </mesh>
+        <mesh position={[0, 0.38, 1.44]} scale={[24.0, 0.03, 0.05]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+      </group>
+
+      {/* ========================================================================= */}
+      {/* 9. VIP FRONT-ROW CINEMA BEDS (LOUNGE DAYBEDS AT Z = -17.2, Y = 0.0)       */}
+      {/* ========================================================================= */}
+
+      {VIP_BED_UNITS.map((unit, uIdx) => {
+        const leftSeatId = `bed-${uIdx + 1}-L`;
+        const rightSeatId = `bed-${uIdx + 1}-R`;
+        const isCurrentBed = currentSeatId === leftSeatId || currentSeatId === rightSeatId;
+        const isOccupiedL = !!occupiedSeats[leftSeatId];
+        const isOccupiedR = !!occupiedSeats[rightSeatId];
+
+        return (
+          <group key={unit.id} position={[unit.centerX, 0, unit.z]}>
+            <mesh position={[0, 0.018, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+              <planeGeometry args={[2.35, 2.35]} />
+              <meshBasicMaterial
+                color={isCurrentBed ? '#38bdf8' : '#f59e0b'}
+                transparent
+                opacity={isCurrentBed ? 0.35 : 0.14}
+              />
+            </mesh>
+
+            {/* Dark Walnut & Brass Padded Daybed Frame (Top of Mattress at Y = 0.28) */}
+            <mesh position={[0, 0.09, 0]} geometry={BED_BASE_GEO} material={BED_FRAME_MAT} />
+
+            {/* Plush Ivory-Velvet Double Mattress */}
+            <mesh
+              position={[0, 0.23, 0]}
+              geometry={BED_MATTRESS_GEO}
+              onClick={(e) => {
+                e.stopPropagation();
+                const targetSeat = CINEMA_BED_SEATS.find(
+                  (s) => s.id === (!isOccupiedL ? leftSeatId : rightSeatId)
+                );
+                if (targetSeat) onSeatSelect?.(targetSeat);
+              }}
+              onPointerOver={(e) => {
+                e.stopPropagation();
+                document.body.style.cursor = 'pointer';
+              }}
+              onPointerOut={() => {
+                document.body.style.cursor = 'auto';
+              }}
+            >
+              <meshLambertMaterial color={isCurrentBed ? '#bae6fd' : '#e2e8f0'} />
+            </mesh>
+
+            {/* Quilted Crimson / Royal Velvet Throw Blanket Across Foot of Bed */}
+            <mesh
+              position={[0, 0.25, -0.44]}
+              geometry={BED_BLANKET_GEO}
+              onClick={(e) => {
+                e.stopPropagation();
+                const targetSeat = CINEMA_BED_SEATS.find(
+                  (s) => s.id === (!isOccupiedL ? leftSeatId : rightSeatId)
+                );
+                if (targetSeat) onSeatSelect?.(targetSeat);
+              }}
+            >
+              <meshLambertMaterial
+                color={isCurrentBed ? '#0284c7' : isOccupiedL || isOccupiedR ? '#7f1d1d' : '#9f1239'}
+              />
+            </mesh>
+
+            {/* Angled Headboard & Dual Reclining Bolster Pillows */}
+            <mesh position={[0, 0.48, 1.02]}>
+              <boxGeometry args={[2.1, 0.68, 0.16]} />
+              <meshStandardMaterial color="#27272a" roughness={0.6} />
+            </mesh>
+            <mesh
+              position={[-0.48, 0.44, 0.78]}
+              rotation={[-0.38, 0, 0]}
+              geometry={BED_BOLSTER_GEO}
+              material={BED_PILLOW_MAT}
+            />
+            <mesh
+              position={[0.48, 0.44, 0.78]}
+              rotation={[-0.38, 0, 0]}
+              geometry={BED_BOLSTER_GEO}
+              material={BED_PILLOW_MAT}
+            />
+
+            {/* Side Cocktail Table with Illuminated Coaster */}
+            <group position={[1.38, 0, 0.4]}>
+              <mesh position={[0, 0.23, 0]} geometry={BED_SIDETABLE_GEO} material={BED_FRAME_MAT} />
+              <mesh position={[0, 0.47, 0]} rotation={[-Math.PI / 2, 0, 0]} material={GOLD_BRASS_MAT}>
+                <ringGeometry args={[0.08, 0.24, 16]} />
+              </mesh>
+              <mesh position={[0, 0.475, 0]} rotation={[-Math.PI / 2, 0, 0]} material={LED_CYAN_MAT}>
+                <circleGeometry args={[0.08, 12]} />
+              </mesh>
+            </group>
+          </group>
+        );
+      })}
+
+      {/* ========================================================================= */}
+      {/* 10. 6 STEEP IMAX STADIUM RISERS (+0.85m PER ROW FOR CLEAR SIGHTLINES)     */}
+      {/* ========================================================================= */}
+
+      {/* Solid Rear Riser Backing Deck (Z: -1.5 to 0, X: -7.0 to +7.0, Y: 0 to 5.10) */}
+      <mesh
+        position={[0, 2.55, -0.75]}
+        scale={[14.0, 5.1, 1.5]}
+        geometry={STEP_BOX_GEO}
+        material={theaterCarpetMat}
+      />
+
+      {TIERS.map((t, tierIdx) => {
         const depth = t.zMax - t.zMin;
         const centerZ = (t.zMax + t.zMin) / 2;
+        const prevTierY = tierIdx === 0 ? 0 : TIERS[tierIdx - 1].y;
+        const tierElevation = t.y - prevTierY; // 0.85m rise
+        const numSubSteps = 4;
+        const stepRise = tierElevation / numSubSteps; // ~0.2125m rise per step
+        const stepDepth = depth / numSubSteps; // 0.55m depth per step
+        const subSteps = [0, 1, 2, 3];
+
         return (
           <group key={t.tier}>
-            {/* Left Seating Bank Riser (X: -12.8 to -1.65 -> center -7.225, width 11.15) */}
+            {/* 1. Left Stadium Seating Block Riser (X: -7.0 to -1.0 -> width 6.0m, exact tier elevation) */}
             <mesh
-              position={[-7.225, t.y / 2, centerZ]}
-              scale={[11.15, t.y, depth]}
-              geometry={STEP_BOX_GEO}
-              material={theaterCarpetMat}
-            />
-            {/* Right Seating Bank Riser (X: +1.65 to +6.25 -> center 3.95, width 4.6) */}
-            <mesh
-              position={[3.95, t.y / 2, centerZ]}
-              scale={[4.6, t.y, depth]}
+              position={[-4.0, t.y / 2, centerZ]}
+              scale={[6.0, t.y, depth]}
               geometry={STEP_BOX_GEO}
               material={theaterCarpetMat}
             />
 
-            {/* Aisle Edge Step Marker LEDs */}
+            {/* 2. Right Stadium Seating Block Riser (X: +1.0 to +7.0 -> width 6.0m, exact tier elevation) */}
             <mesh
-              position={[-1.68, t.y + 0.015, t.zMin + 0.1]}
-              scale={[0.14, 0.03, 0.18]}
+              position={[4.0, t.y / 2, centerZ]}
+              scale={[6.0, t.y, depth]}
               geometry={STEP_BOX_GEO}
-              material={LED_AMBER_MAT}
+              material={theaterCarpetMat}
+            />
+
+            {/* 3. Subdivided Center Stairs Aisle (X: -1.0 to +1.0 -> width 2.0m, 4 steps per row) */}
+            {subSteps.map((s) => {
+              const subStepY = prevTierY + (s + 1) * stepRise;
+              const subStepCenterZ = t.zMin + (s + 0.5) * stepDepth;
+              const subStepFrontEdgeZ = t.zMin + s * stepDepth + 0.05;
+
+              return (
+                <group key={`center-step-${t.tier}-${s}`}>
+                  <mesh
+                    position={[0, subStepY / 2, subStepCenterZ]}
+                    scale={[2.0, subStepY, stepDepth]}
+                    geometry={STEP_BOX_GEO}
+                    material={redVelvetRunnerMat}
+                  />
+                  {/* Amber LED Safety Strip along tread front edge */}
+                  <mesh
+                    position={[0, subStepY + 0.015, subStepFrontEdgeZ]}
+                    scale={[1.9, 0.03, 0.1]}
+                    geometry={STEP_BOX_GEO}
+                    material={LED_AMBER_MAT}
+                  />
+                </group>
+              );
+            })}
+
+            {/* 4. Subdivided Left Side Stairs Aisle (X: -8.4 to -7.0 -> width 1.4m, 4 steps per row) */}
+            {subSteps.map((s) => {
+              const subStepY = prevTierY + (s + 1) * stepRise;
+              const subStepCenterZ = t.zMin + (s + 0.5) * stepDepth;
+              const subStepFrontEdgeZ = t.zMin + s * stepDepth + 0.05;
+
+              return (
+                <group key={`left-step-${t.tier}-${s}`}>
+                  <mesh
+                    position={[-7.7, subStepY / 2, subStepCenterZ]}
+                    scale={[1.4, subStepY, stepDepth]}
+                    geometry={STEP_BOX_GEO}
+                    material={redVelvetRunnerMat}
+                  />
+                  <mesh
+                    position={[-7.7, subStepY + 0.015, subStepFrontEdgeZ]}
+                    scale={[1.3, 0.03, 0.1]}
+                    geometry={STEP_BOX_GEO}
+                    material={LED_AMBER_MAT}
+                  />
+                </group>
+              );
+            })}
+
+            {/* 5. Subdivided Right Side Stairs Aisle (X: +7.0 to +8.4 -> width 1.4m, 4 steps per row) */}
+            {subSteps.map((s) => {
+              const subStepY = prevTierY + (s + 1) * stepRise;
+              const subStepCenterZ = t.zMin + (s + 0.5) * stepDepth;
+              const subStepFrontEdgeZ = t.zMin + s * stepDepth + 0.05;
+
+              return (
+                <group key={`right-step-${t.tier}-${s}`}>
+                  <mesh
+                    position={[7.7, subStepY / 2, subStepCenterZ]}
+                    scale={[1.4, subStepY, stepDepth]}
+                    geometry={STEP_BOX_GEO}
+                    material={redVelvetRunnerMat}
+                  />
+                  <mesh
+                    position={[7.7, subStepY + 0.015, subStepFrontEdgeZ]}
+                    scale={[1.3, 0.03, 0.1]}
+                    geometry={STEP_BOX_GEO}
+                    material={LED_AMBER_MAT}
+                  />
+                </group>
+              );
+            })}
+
+            {/* 6. Flat Side Entrance Walkways from Lobby Doors (Strictly at Y = 0) */}
+            <mesh
+              position={[-11.5, 0.005, centerZ]}
+              scale={[6.0, 0.01, depth]}
+              geometry={STEP_BOX_GEO}
+              material={theaterCarpetMat}
             />
             <mesh
-              position={[1.68, t.y + 0.015, t.zMin + 0.1]}
-              scale={[0.14, 0.03, 0.18]}
+              position={[11.5, 0.005, centerZ]}
+              scale={[6.0, 0.01, depth]}
               geometry={STEP_BOX_GEO}
-              material={LED_AMBER_MAT}
+              material={theaterCarpetMat}
+            />
+          </group>
+        );
+      })}
+
+      {/* ========================================================================= */}
+      {/* 11. OPEN-FRONT VIP CONTROL BALCONY (Y = 7.8, Z = -3.2..0) & 3D DESK       */}
+      {/* ========================================================================= */}
+
+      {/* Left & Right Balcony Access Steps from Tier 6 (Y = 5.10 at |X|=8.4) up to Balcony (Y = 7.80 at |X|=5.8) */}
+      {[0, 1, 2, 3, 4, 5].map((stepIdx) => {
+        const stepY = 5.1 + (stepIdx + 1) * 0.45;
+        const stepOffsetX = 8.2 - stepIdx * 0.44;
+        return (
+          <group key={`balcony-access-${stepIdx}`}>
+            {/* Left Balcony Stair */}
+            <mesh
+              position={[-stepOffsetX, stepY / 2, -2.0]}
+              scale={[0.46, stepY, 2.2]}
+              geometry={STEP_BOX_GEO}
+              material={theaterCarpetMat}
             />
             <mesh
-              position={[6.2, t.y + 0.015, t.z]}
-              scale={[0.1, 0.03, 0.8]}
+              position={[-stepOffsetX, stepY + 0.015, -2.0]}
+              scale={[0.06, 0.03, 2.1]}
+              geometry={STEP_BOX_GEO}
+              material={LED_CYAN_MAT}
+            />
+            {/* Right Balcony Stair */}
+            <mesh
+              position={[stepOffsetX, stepY / 2, -2.0]}
+              scale={[0.46, stepY, 2.2]}
+              geometry={STEP_BOX_GEO}
+              material={theaterCarpetMat}
+            />
+            <mesh
+              position={[stepOffsetX, stepY + 0.015, -2.0]}
+              scale={[0.06, 0.03, 2.1]}
               geometry={STEP_BOX_GEO}
               material={LED_CYAN_MAT}
             />
@@ -1016,135 +2405,218 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
         );
       })}
 
-      {/* Flat Unobstructed Central Aisle Red Carpet Runner (X = 0, Z = 0 to -19.2) */}
-      <mesh
-        position={[0, 0.014, -9.6]}
-        rotation={[-Math.PI / 2, 0, 0]}
-        material={redVelvetRunnerMat}
+      {/* OPEN-FRONT VIP CONTROL & PROJECTION BALCONY (Y = 7.8, Z = -3.2 to -0.25, X = -5.8 to +5.8) */}
+      {/* Completely open front — NO glass window, NO glare, NO volumetric projector beam! */}
+      <group position={[0, 7.8, 0]}>
+        {/* Balcony Floor Slab (Y = 7.64 to 7.80) */}
+        <mesh position={[0, -0.08, -1.75]} scale={[11.8, 0.16, 3.0]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#111827" roughness={0.45} metalness={0.3} />
+        </mesh>
+
+        {/* Balcony Plush Carpet Runner */}
+        <mesh position={[0, 0.008, -1.75]} rotation={[-Math.PI / 2, 0, 0]} material={theaterCarpetMat}>
+          <planeGeometry args={[11.4, 2.8]} />
+        </mesh>
+
+        {/* Low Minimalist Matte-Black Front Safety Railing (Height = 0.90m, Z = -3.2) */}
+        <mesh position={[0, 0.45, -3.2]} scale={[11.8, 0.9, 0.12]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#0f172a" roughness={0.5} metalness={0.6} />
+        </mesh>
+        <mesh position={[0, 0.91, -3.2]} scale={[11.84, 0.04, 0.16]} geometry={STEP_BOX_GEO} material={CHROME_METAL_MAT} />
+        <mesh position={[0, 0.88, -3.27]} scale={[11.6, 0.025, 0.02]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+
+        {/* Low Side Balustrades Behind Access Steps */}
+        <mesh position={[-5.85, 0.45, -0.6]} scale={[0.14, 0.9, 0.7]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#0f172a" roughness={0.5} />
+        </mesh>
+        <mesh position={[5.85, 0.45, -0.6]} scale={[0.14, 0.9, 0.7]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#0f172a" roughness={0.5} />
+        </mesh>
+
+        {/* PHYSICAL 3D MASTER CONTROL DESK ALONG FRONT BALCONY RAILING ([0, 7.8, -2.65]) */}
+        <group position={[0, 0, -2.65]}>
+          {/* Lower Pedestal Desk Base (Top at Y = 0.70m — completely underneath sloped deck so it never clips screens) */}
+          <mesh position={[0, 0.35, -0.04]} scale={[4.46, 0.7, 0.72]} geometry={STEP_BOX_GEO}>
+            <meshStandardMaterial color="#0f172a" roughness={0.35} metalness={0.65} />
+          </mesh>
+
+          {/* =============================================================== */}
+          {/* FLUSH-MOUNTED SLOPED 4K RETINA PROJECTION CONSOLE DECK          */}
+          {/* Mounted directly ON the panel (Zero floating HTML / Zero blur)  */}
+          {/* =============================================================== */}
+          <group position={[0, 0.96, 0.02]} rotation={[0.24, 0, 0]}>
+            {/* Sloped Desk Metal Chassis Slab */}
+            <mesh scale={[4.5, 0.08, 0.84]} geometry={STEP_BOX_GEO}>
+              <meshStandardMaterial color="#1e293b" roughness={0.25} metalness={0.75} />
+            </mesh>
+
+            {/* Front Cyan Accent Trim Along Desk Lip (Positioned below screen surface so it never blocks bottom edge) */}
+            <mesh position={[0, 0.02, 0.425]} scale={[4.48, 0.014, 0.016]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+
+            {/* ------------------------------------------------------------- */}
+            {/* 1. LEFT WING FLUSH PANEL: LIGHTING & LTCGI (X = -1.64)        */}
+            {/* ------------------------------------------------------------- */}
+            <group position={[-1.64, 0, 0]}>
+              <mesh position={[0, 0.042, 0]} scale={[1.06, 0.012, 0.76]} geometry={STEP_BOX_GEO}>
+                <meshStandardMaterial color="#090d16" roughness={0.2} metalness={0.8} />
+              </mesh>
+              <mesh position={[0, 0.052, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+                <planeGeometry args={[1.04, 0.74]} />
+                <meshBasicMaterial map={boothTextures.leftTex} toneMapped={false} />
+              </mesh>
+            </group>
+
+            {/* ------------------------------------------------------------- */}
+            {/* 2. CENTER MASTER TOUCH-DECK PANEL (X = 0.0, 2.12m x 0.74m)    */}
+            {/* ------------------------------------------------------------- */}
+            <group position={[0, 0, 0]}>
+              <mesh position={[0, 0.042, 0]} scale={[2.14, 0.012, 0.76]} geometry={STEP_BOX_GEO}>
+                <meshStandardMaterial color="#090d16" roughness={0.2} metalness={0.85} />
+              </mesh>
+              <mesh position={[0, 0.052, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+                <planeGeometry args={[2.12, 0.74]} />
+                <meshBasicMaterial map={boothTextures.centerTex} toneMapped={false} />
+              </mesh>
+            </group>
+
+            {/* ------------------------------------------------------------- */}
+            {/* 3. RIGHT WING FLUSH PANEL: 7.1 AUDIO & DOORS (X = +1.64)      */}
+            {/* ------------------------------------------------------------- */}
+            <group position={[1.64, 0, 0]}>
+              <mesh position={[0, 0.042, 0]} scale={[1.06, 0.012, 0.76]} geometry={STEP_BOX_GEO}>
+                <meshStandardMaterial color="#090d16" roughness={0.2} metalness={0.8} />
+              </mesh>
+              <mesh position={[0, 0.052, 0]} rotation={[-Math.PI / 2, 0, 0]}>
+                <planeGeometry args={[1.04, 0.74]} />
+                <meshBasicMaterial map={boothTextures.rightTex} toneMapped={false} />
+              </mesh>
+            </group>
+
+            {/* 3D Crosshair Aimed Button Glowing Target Frame ([E] Key Selection Indicator) */}
+            <mesh
+              ref={aimHighlightMeshRef}
+              visible={false}
+              position={[0, 0.054, 0]}
+              scale={[0.48, 0.006, 0.2]}
+              geometry={STEP_BOX_GEO}
+            >
+              <meshBasicMaterial
+                color="#38bdf8"
+                transparent
+                opacity={0.42}
+                depthWrite={false}
+                toneMapped={false}
+              />
+            </mesh>
+          </group>
+        </group>
+      </group>
+
+      {/* ========================================================================= */}
+      {/* 12. INSTANCED STADIUM VIP RECLINERS WITH HEADRESTS & CUPHOLDERS           */}
+      {/* ========================================================================= */}
+      {/* Top surface of seat cushion is at seat.position[1] + 0.42 */}
+      <Instances
+        limit={STADIUM_RECLINER_SEATS.length}
+        geometry={SEAT_PEDESTAL_GEO}
+        material={SEAT_PEDESTAL_MAT}
       >
-        <planeGeometry args={[3.2, 19.2]} />
-      </mesh>
-
-      {/* ========================================================================= */}
-      {/* RAISED STAGE AT Z = -28 (Y = 0 to 1.0, Solid Box Resting on Y = 0)         */}
-      {/* ========================================================================= */}
-      <group position={[0, 0.5, -28.25]}>
-        <mesh scale={[26, 1.0, 3.5]} geometry={STEP_BOX_GEO}>
-          <meshLambertMaterial color="#1c1917" />
-        </mesh>
-        <mesh position={[0, 0.51, 0]} scale={[26.2, 0.04, 3.6]} geometry={STEP_BOX_GEO}>
-          <meshLambertMaterial color="#451a03" />
-        </mesh>
-      </group>
-
-      {/* Velvet Stage Side Drapes (Framing left X=-11.5 and right X=+11.5 of the screen) */}
-      <group position={[-11.5, 4.3, -29.1]}>
-        <mesh scale={[3.2, 6.6, 0.6]} geometry={STEP_BOX_GEO}>
-          <meshLambertMaterial color="#881337" />
-        </mesh>
-      </group>
-
-      <group position={[11.5, 4.3, -29.1]}>
-        <mesh scale={[3.2, 6.6, 0.6]} geometry={STEP_BOX_GEO}>
-          <meshLambertMaterial color="#881337" />
-        </mesh>
-      </group>
-
-      {/* Valance Stage Pelmet Above Screen (Y = 7.6 to 8.3, above screen top at Y = 7.5) */}
-      <mesh position={[0, 7.95, -29.1]} scale={[26, 0.7, 0.6]} geometry={STEP_BOX_GEO}>
-        <meshLambertMaterial color="#881337" />
-      </mesh>
-
-      {/* Stage Left & Right Dolby Speaker Stacks (Outside screen width at X = ±9.5) */}
-      <group position={[-9.5, 1.9, -28.8]}>
-        <mesh scale={[1.4, 1.8, 0.9]} geometry={STEP_BOX_GEO}>
-          <meshLambertMaterial color="#09090b" />
-        </mesh>
-      </group>
-
-      <group position={[9.5, 1.9, -28.8]}>
-        <mesh scale={[1.4, 1.8, 0.9]} geometry={STEP_BOX_GEO}>
-          <meshLambertMaterial color="#09090b" />
-        </mesh>
-      </group>
-
-      {/* ========================================================================= */}
-      {/* INSTANCED RED VELVET CINEMA SEATS (54 SEATS IN MINIMAL GPU DRAW CALLS)    */}
-      {/* ========================================================================= */}
-
-      <Instances limit={SEATS_CONFIG.length} geometry={SEAT_PEDESTAL_GEO} material={SEAT_PEDESTAL_MAT}>
-        {SEATS_CONFIG.map((seat) => (
+        {STADIUM_RECLINER_SEATS.map((seat) => (
           <Instance
             key={`ped-${seat.id}`}
-            position={[seat.position[0], seat.position[1] + 0.225, seat.position[2]]}
+            position={[seat.position[0], seat.position[1] + 0.18, seat.position[2]]}
           />
         ))}
       </Instances>
 
-      <Instances limit={SEATS_CONFIG.length} geometry={SEAT_CUSHION_GEO} material={SEAT_CUSHION_MAT}>
-        {SEATS_CONFIG.map((seat) => {
+      <Instances
+        limit={STADIUM_RECLINER_SEATS.length}
+        geometry={SEAT_CUSHION_GEO}
+        material={SEAT_CUSHION_MAT}
+      >
+        {STADIUM_RECLINER_SEATS.map((seat) => {
           const isOccupied = !!occupiedSeats[seat.id];
           const isCurrent = currentSeatId === seat.id;
-          const color = isCurrent ? '#38bdf8' : isOccupied ? '#991b1b' : '#b91c1c';
+          const color = isCurrent ? '#38bdf8' : isOccupied ? '#7f1d1d' : '#b91c1c';
           return (
             <Instance
               key={`cush-${seat.id}`}
-              position={[seat.position[0], seat.position[1] + 0.45, seat.position[2]]}
+              position={[seat.position[0], seat.position[1] + 0.35, seat.position[2]]}
               color={color}
               onClick={(e) => {
                 e.stopPropagation();
                 onSeatSelect?.(seat);
-              }}
-              onPointerOver={(e) => {
-                e.stopPropagation();
-                document.body.style.cursor = 'pointer';
-              }}
-              onPointerOut={() => {
-                document.body.style.cursor = 'auto';
               }}
             />
           );
         })}
       </Instances>
 
-      <Instances limit={SEATS_CONFIG.length} geometry={SEAT_BACKREST_GEO} material={SEAT_BACKREST_MAT}>
-        {SEATS_CONFIG.map((seat) => {
+      <Instances
+        limit={STADIUM_RECLINER_SEATS.length}
+        geometry={SEAT_BACKREST_GEO}
+        material={SEAT_BACKREST_MAT}
+      >
+        {STADIUM_RECLINER_SEATS.map((seat) => {
           const isOccupied = !!occupiedSeats[seat.id];
           const isCurrent = currentSeatId === seat.id;
-          const color = isCurrent ? '#0284c7' : isOccupied ? '#7f1d1d' : '#991b1b';
+          const color = isCurrent ? '#0284c7' : isOccupied ? '#651717' : '#991b1b';
           return (
             <Instance
               key={`back-${seat.id}`}
-              position={[seat.position[0], seat.position[1] + 0.88, seat.position[2] + 0.25]}
-              rotation={[0.1, 0, 0]}
+              position={[seat.position[0], seat.position[1] + 0.78, seat.position[2] + 0.26]}
+              rotation={[0.12, 0, 0]}
               color={color}
-              onClick={(e) => {
-                e.stopPropagation();
-                onSeatSelect?.(seat);
-              }}
-              onPointerOver={(e) => {
-                e.stopPropagation();
-                document.body.style.cursor = 'pointer';
-              }}
-              onPointerOut={() => {
-                document.body.style.cursor = 'auto';
-              }}
             />
           );
         })}
       </Instances>
 
-      <Instances limit={SEATS_CONFIG.length * 2} geometry={SEAT_ARMREST_GEO} material={SEAT_ARMREST_MAT}>
-        {SEATS_CONFIG.flatMap((seat) => [
+      {/* Contoured VIP Headrests */}
+      <Instances
+        limit={STADIUM_RECLINER_SEATS.length}
+        geometry={SEAT_HEADREST_GEO}
+        material={SEAT_HEADREST_MAT}
+      >
+        {STADIUM_RECLINER_SEATS.map((seat) => (
+          <Instance
+            key={`head-${seat.id}`}
+            position={[seat.position[0], seat.position[1] + 1.08, seat.position[2] + 0.28]}
+            rotation={[0.08, 0, 0]}
+          />
+        ))}
+      </Instances>
+
+      {/* Curved Armrests */}
+      <Instances
+        limit={STADIUM_RECLINER_SEATS.length * 2}
+        geometry={SEAT_ARMREST_GEO}
+        material={SEAT_ARMREST_MAT}
+      >
+        {STADIUM_RECLINER_SEATS.flatMap((seat) => [
           <Instance
             key={`armL-${seat.id}`}
-            position={[seat.position[0] - 0.41, seat.position[1] + 0.56, seat.position[2]]}
+            position={[seat.position[0] - 0.42, seat.position[1] + 0.52, seat.position[2]]}
           />,
           <Instance
             key={`armR-${seat.id}`}
-            position={[seat.position[0] + 0.41, seat.position[1] + 0.56, seat.position[2]]}
+            position={[seat.position[0] + 0.42, seat.position[1] + 0.52, seat.position[2]]}
           />
         ])}
+      </Instances>
+
+      {/* Cylindrical Cupholders Integrated at the Front of Right Armrests */}
+      <Instances
+        limit={STADIUM_RECLINER_SEATS.length}
+        geometry={SEAT_CUPHOLDER_GEO}
+        material={SEAT_CUPHOLDER_MAT}
+      >
+        {STADIUM_RECLINER_SEATS.map((seat) => (
+          <Instance
+            key={`cup-${seat.id}`}
+            position={[seat.position[0] + 0.42, seat.position[1] + 0.53, seat.position[2] - 0.34]}
+          />
+        ))}
       </Instances>
 
       {currentSeatId &&
@@ -1168,3 +2640,4 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
     </group>
   );
 };
+
