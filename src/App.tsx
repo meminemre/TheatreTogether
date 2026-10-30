@@ -1750,6 +1750,29 @@ export default function App() {
         });
       });
 
+      socket.on(
+        'media:seek',
+        (data: { targetSeconds: number; cinemaState?: CinemaState }) => {
+          const target = Math.max(0, Number(data?.targetSeconds) || 0);
+          localYouTubeMediaController.seekToImmediately(target);
+          const now = Date.now();
+          if (data?.cinemaState) {
+            setCinemaState({
+              ...data.cinemaState,
+              clientReceivedAt: now
+            });
+          } else {
+            setCinemaState((prev) => ({
+              ...prev,
+              currentTime: target,
+              pausedAtElapsed: target,
+              startedAt: now - target * 1000,
+              clientReceivedAt: now
+            }));
+          }
+        }
+      );
+
       socket.on('queue:updated', (updatedQueue: QueueItem[]) => {
         setQueue(updatedQueue);
       });
@@ -1897,6 +1920,37 @@ export default function App() {
       });
     }
   }, [cinemaState, serverSettings.queueControlMode, isStaff]);
+
+  const handleSeekVideo = useCallback(
+    (targetSeconds: number) => {
+      if (serverSettings.queueControlMode === 'staff_only' && !isStaff) {
+        setPermissionBanner(
+          'Queue Control is set to Staff Only (Admin & Moderators). Only staff can seek playback right now.'
+        );
+        return;
+      }
+      const cleanTarget = Math.max(0, Math.floor(Number(targetSeconds) || 0));
+      const now = Date.now();
+
+      // 1. Local Player Seek (YouTube IFrame & native HTML5 <videoTexture>)
+      localYouTubeMediaController.seekToImmediately(cleanTarget);
+
+      // 2. Optimistic Local State Update
+      setCinemaState((prev) => ({
+        ...prev,
+        currentTime: cleanTarget,
+        pausedAtElapsed: cleanTarget,
+        startedAt: now - cleanTarget * 1000,
+        clientReceivedAt: now
+      }));
+
+      // 3. Multiplayer Room Sync via Socket.io
+      if (socketRef.current) {
+        socketRef.current.emit('media:seek', { targetSeconds: cleanTarget });
+      }
+    },
+    [serverSettings.queueControlMode, isStaff]
+  );
 
   const handleVideoDuration = useCallback((videoId: string, duration: number) => {
     if (socketRef.current && duration > 0) {
@@ -2275,12 +2329,10 @@ export default function App() {
       {/* 2. Full-Bleed 3D WebGL Canvas */}
       {hasJoined && (
         <>
-          <div className="relative z-0 w-full h-full isolate" style={{ touchAction: 'none' }}>
+          <div className="relative z-[1] w-full h-full isolate overflow-hidden" style={{ touchAction: 'none' }}>
             <div
               ref={screenPortalRef}
-              className={`absolute inset-0 pointer-events-none overflow-hidden ${
-                isWatchOnlyMode ? 'fixed inset-0 z-40 bg-black' : 'z-10'
-              }`}
+              className="absolute inset-0 z-0 pointer-events-none overflow-hidden"
             />
             <Canvas
               shadows={false}
@@ -2305,7 +2357,7 @@ export default function App() {
                 gl.toneMappingExposure = 1.18;
                 scene.fog = new THREE.Fog('#08070c', 22, 68);
               }}
-              className="relative z-10 w-full h-full block touch-none"
+              className="relative z-[1] w-full h-full block touch-none"
               style={{ touchAction: 'none' }}
             >
               <PlayerController
@@ -2499,7 +2551,7 @@ export default function App() {
 
           {/* Active Watch-Only Focus Mode Top Bar */}
           {isWatchOnlyMode && (
-            <div className="fixed top-4 left-1/2 -translate-x-1/2 z-40 flex items-center gap-3 px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-xs text-[#f4f4f6] select-none">
+            <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 flex items-center gap-3 px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-xs text-[#f4f4f6] select-none">
               <span className="font-medium flex items-center gap-1.5">
                 <Film className="w-3.5 h-3.5 text-[#e50914]" />
                 <span>Watch-Only Mode</span>
@@ -2531,7 +2583,7 @@ export default function App() {
           />
 
           {/* Top-Left Secondary Fullscreen / Resync / Video Volume / Staff Buttons (Desktop) */}
-          <div className="fixed top-4 left-16 z-30 hidden md:flex items-center gap-1.5 select-none">
+          <div className="fixed top-4 left-16 z-50 hidden md:flex items-center gap-1.5 select-none">
             <button
               onClick={handleToggleFullscreen}
               className="h-[36px] px-2.5 rounded-[8px] bg-[#0c0c0e]/90 border border-white/[0.08] hover:border-white/20 text-[#8e8e93] hover:text-[#f4f4f6] flex items-center gap-1.5 text-xs transition cursor-pointer"
@@ -2753,6 +2805,7 @@ export default function App() {
               setBoothState((prev) => ({ ...prev, ...updates }))
             }
             onResyncVideo={handleResyncVideo}
+            onSeekVideo={handleSeekVideo}
             onPlayVideo={handlePlayVideo}
             onAddToQueue={handleAddToQueue}
             onSkipVideo={handleSkipVideo}

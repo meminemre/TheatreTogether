@@ -61,7 +61,7 @@ export const ScreenProximityAlert: React.FC<ScreenProximityAlertProps> = ({
     <div
       role="status"
       aria-live="polite"
-      className={`fixed top-14 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none transition-opacity duration-300 ease-out ${
+      className={`fixed top-14 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none transition-opacity duration-300 ease-out ${
         visible ? 'opacity-100' : 'opacity-0'
       }`}
     >

@@ -133,7 +133,7 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
   maxDistance,
   portal,
   distanceFactor,
-  zIndexRange = [16777271, 0],
+  zIndexRange = [1, 0],
   style,
   className,
   pointerEvents = 'none'
@@ -148,11 +148,13 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     const content = document.createElement('div');
 
     el.style.cssText =
-      'position:absolute;top:0;left:0;pointer-events:none;will-change:transform,perspective;backface-visibility:hidden;';
+      'position:absolute;top:0;left:0;z-index:1;overflow:hidden;pointer-events:none;will-change:transform,perspective;backface-visibility:hidden;';
     outer.style.cssText =
       'position:absolute;top:0;left:0;transform-style:preserve-3d;pointer-events:none;will-change:transform;backface-visibility:hidden;';
     inner.style.cssText =
       'position:absolute;top:0;left:0;transform-style:preserve-3d;pointer-events:none;will-change:transform;backface-visibility:hidden;';
+    content.style.cssText =
+      'width:100%;height:100%;margin:0;padding:0;position:relative;';
 
     outer.appendChild(inner);
     inner.appendChild(content);
@@ -214,6 +216,49 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     };
   }, [portal, gl.domElement, scene, domNodes.el]);
 
+  // Force immediate bounds & projection matrix recalculation on Fullscreen toggle or window resize
+  useEffect(() => {
+    const recalculateViewportBounds = () => {
+      lastWidthRef.current = '';
+      lastHeightRef.current = '';
+      lastPerspectiveRef.current = '';
+      lastOuterTransformRef.current = '';
+      lastInnerTransformRef.current = '';
+
+      const container =
+        portal?.current ||
+        (gl.domElement.parentElement as HTMLElement | null);
+      const w = container?.clientWidth || window.innerWidth;
+      const h = container?.clientHeight || window.innerHeight;
+
+      if (w > 0 && h > 0) {
+        gl.setSize(w, h, false);
+        if ((camera as THREE.PerspectiveCamera).isPerspectiveCamera) {
+          const perspCam = camera as THREE.PerspectiveCamera;
+          perspCam.aspect = w / h;
+          perspCam.updateProjectionMatrix();
+        }
+        camera.updateMatrixWorld(true);
+      }
+    };
+
+    const handleFsOrResize = () => {
+      recalculateViewportBounds();
+      requestAnimationFrame(recalculateViewportBounds);
+      setTimeout(recalculateViewportBounds, 60);
+      setTimeout(recalculateViewportBounds, 180);
+    };
+
+    window.addEventListener('resize', handleFsOrResize);
+    document.addEventListener('fullscreenchange', handleFsOrResize);
+    document.addEventListener('webkitfullscreenchange', handleFsOrResize);
+    return () => {
+      window.removeEventListener('resize', handleFsOrResize);
+      document.removeEventListener('fullscreenchange', handleFsOrResize);
+      document.removeEventListener('webkitfullscreenchange', handleFsOrResize);
+    };
+  }, [gl, camera, portal]);
+
   // Update pointerEvents on inner wrapper when prop changes
   useEffect(() => {
     domNodes.inner.style.pointerEvents = pointerEvents;
@@ -227,8 +272,13 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     const mergedStyle: React.CSSProperties = fullScreenMode
       ? {
           ...style,
+          position: 'fixed',
+          top: 0,
+          left: 0,
           width: '100vw',
-          height: '100vh'
+          height: '100vh',
+          margin: 0,
+          padding: 0
         }
       : {
           ...style,
@@ -246,7 +296,7 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     const grp = groupRef.current;
     if (!grp) return;
 
-    const { el, outer, inner } = domNodes;
+    const { el, outer, inner, content } = domNodes;
 
     if (hiddenRef.current) {
       if (el.style.visibility !== 'hidden') {
@@ -271,14 +321,22 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         el.style.width = '100vw';
         el.style.height = '100vh';
         el.style.perspective = 'none';
-        el.style.zIndex = '40';
+        el.style.zIndex = '1';
+        outer.style.position = 'fixed';
+        outer.style.top = '0px';
+        outer.style.left = '0px';
         outer.style.transformStyle = 'flat';
         outer.style.transform = 'none';
         outer.style.width = '100vw';
         outer.style.height = '100vh';
+        inner.style.position = 'fixed';
+        inner.style.top = '0px';
+        inner.style.left = '0px';
         inner.style.transform = 'none';
         inner.style.width = '100vw';
         inner.style.height = '100vh';
+        content.style.width = '100vw';
+        content.style.height = '100vh';
       }
       return;
     }
@@ -286,9 +344,13 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
     if (lastFullScreenAppliedRef.current) {
       lastFullScreenAppliedRef.current = false;
       el.style.position = 'absolute';
+      outer.style.position = 'absolute';
       outer.style.transformStyle = 'preserve-3d';
+      inner.style.position = 'absolute';
       inner.style.width = '';
       inner.style.height = '';
+      content.style.width = '100%';
+      content.style.height = '100%';
       lastWidthRef.current = '';
       lastHeightRef.current = '';
       lastPerspectiveRef.current = '';
@@ -325,24 +387,31 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
 
     const zIdx = objectZIndex(grp, camera, zIndexRange);
     if (zIdx !== undefined) {
-      const nextZ = `${zIdx}`;
+      const clampedZ = Math.max(0, Math.min(1, zIdx));
+      const nextZ = `${clampedZ}`;
       if (lastZIndexRef.current !== nextZ) {
         lastZIndexRef.current = nextZ;
         el.style.zIndex = nextZ;
       }
     }
 
+    const containerEl =
+      portal?.current ||
+      (gl.domElement.parentElement as HTMLElement | null);
+    const liveWidth = containerEl?.clientWidth || size.width || window.innerWidth;
+    const liveHeight = containerEl?.clientHeight || size.height || window.innerHeight;
+
     if (transform) {
-      const widthHalf = size.width / 2;
-      const heightHalf = size.height / 2;
+      const widthHalf = liveWidth / 2;
+      const heightHalf = liveHeight / 2;
       const fov = camera.projectionMatrix.elements[5] * heightHalf;
       const isOrtho = (camera as THREE.OrthographicCamera).isOrthographicCamera;
 
       const cameraMatrix = getCameraCSSMatrix(camera.matrixWorldInverse);
       const cameraTransform = isOrtho ? `scale(${fov})` : `translateZ(${fov}px)`;
 
-      const nextWidth = `${size.width}px`;
-      const nextHeight = `${size.height}px`;
+      const nextWidth = `${liveWidth}px`;
+      const nextHeight = `${liveHeight}px`;
       const nextPerspective = isOrtho ? '' : `${fov}px`;
 
       if (lastWidthRef.current !== nextWidth || lastHeightRef.current !== nextHeight) {
@@ -375,7 +444,7 @@ export const SafeHtml: React.FC<SafeHtmlProps> = ({
         inner.style.transform = nextInnerTransform;
       }
     } else {
-      const vec = defaultCalculatePosition(grp, camera, size);
+      const vec = defaultCalculatePosition(grp, camera, { width: liveWidth, height: liveHeight });
       const s =
         distanceFactor === undefined ? 1 : objectScale(grp, camera) * distanceFactor;
       const nextElTransform = `translate3d(${Math.round(vec[0] * 10) / 10}px,${Math.round(vec[1] * 10) / 10}px,0) scale(${Math.round(s * 1000) / 1000})`;

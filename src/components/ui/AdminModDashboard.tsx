@@ -236,7 +236,7 @@ export const AdminModDashboard: React.FC<AdminModDashboardProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4 select-none">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-950/85 backdrop-blur-md p-4 select-none">
       <div className="w-full max-w-4xl bg-slate-900 border border-slate-700/80 rounded-3xl shadow-2xl overflow-hidden text-white flex flex-col max-h-[88vh]">
         {/* Top Header */}
         <div className="px-6 py-4 bg-slate-950/90 border-b border-slate-800 flex items-center justify-between">
@@ -1174,7 +1174,7 @@ export const ScheduledBreakCountdownOverlay: React.FC<{
   const secs = remainingSeconds % 60;
 
   return (
-    <div className="fixed top-16 left-1/2 -translate-x-1/2 z-40 pointer-events-auto select-none">
+    <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 pointer-events-auto select-none">
       <div className="px-5 py-3 rounded-2xl bg-slate-950/95 border border-amber-400/60 backdrop-blur-xl shadow-2xl flex items-center gap-4 text-white">
         <div className="w-10 h-10 rounded-xl bg-amber-500/20 border border-amber-400/40 flex items-center justify-center text-amber-300 text-xl shrink-0 animate-bounce">
           🍿

@@ -74,7 +74,7 @@ export const MinimalKeybindLegend: React.FC<MinimalKeybindLegendProps> = ({
         <button
           type="button"
           onClick={() => setIsCollapsed(false)}
-          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-40 h-[18px] px-3 bg-[#0e0e11]/65 rounded-t-[6px] text-[11px] text-[#8e8e93] opacity-40 hover:opacity-100 hover:text-[#f4f4f6] transition-opacity flex items-center justify-center cursor-pointer select-none"
+          className="fixed bottom-0 left-1/2 -translate-x-1/2 z-50 h-[18px] px-3 bg-[#0e0e11]/65 rounded-t-[6px] text-[11px] text-[#8e8e93] opacity-40 hover:opacity-100 hover:text-[#f4f4f6] transition-opacity flex items-center justify-center cursor-pointer select-none"
         >
           ▲ [H] Menu
         </button>
@@ -82,7 +82,7 @@ export const MinimalKeybindLegend: React.FC<MinimalKeybindLegendProps> = ({
 
       {/* Expanded State Dock: Strictly anchored at bottom: 12px */}
       <div
-        className={`fixed bottom-[12px] left-1/2 -translate-x-1/2 z-40 hidden md:flex items-center gap-1 px-[10px] py-[6px] rounded-[10px] bg-[#0e0e11]/88 backdrop-blur-[8px] border border-white/[0.08] text-[#f4f4f6] select-none transition-transform duration-200 ease-out ${
+        className={`fixed bottom-[12px] left-1/2 -translate-x-1/2 z-50 hidden md:flex items-center gap-1 px-[10px] py-[6px] rounded-[10px] bg-[#0e0e11]/88 backdrop-blur-[8px] border border-white/[0.08] text-[#f4f4f6] select-none transition-transform duration-200 ease-out ${
           isCollapsed
             ? 'translate-y-[120%] pointer-events-none opacity-0'
             : 'translate-y-0 pointer-events-auto opacity-100'

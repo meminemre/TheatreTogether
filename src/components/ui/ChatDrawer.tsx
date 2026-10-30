@@ -199,7 +199,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
             borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
             fontSize: '11px',
             color: '#8e8e93',
-            zIndex: 40
+            zIndex: 50
           }}
           className="flex items-center justify-center gap-1 font-medium tracking-tight opacity-45 hover:opacity-100 hover:text-[#f4f4f6] transition-opacity cursor-pointer select-none"
           title="Show Chat"
@@ -212,7 +212,7 @@ export const ChatDrawer: React.FC<ChatDrawerProps> = ({
       {/* VISIBLE TOP-RIGHT CHAT HEADER, MINECRAFT LIVE FEED & DRAWER       */}
       {/* ================================================================= */}
       {!isChatHidden && (
-        <div className="fixed top-4 right-4 z-40 select-none flex flex-col items-end">
+        <div className="fixed top-4 right-4 z-50 select-none flex flex-col items-end">
           {/* Header Controls (Desktop) */}
           <div className="hidden md:flex items-center gap-1.5 mb-2">
             <button

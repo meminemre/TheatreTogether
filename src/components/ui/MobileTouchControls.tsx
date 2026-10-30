@@ -204,7 +204,7 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-20 pointer-events-none select-none overflow-hidden"
+      className="fixed inset-0 z-50 pointer-events-none select-none overflow-hidden"
       style={{
         touchAction: 'none',
         userSelect: 'none',

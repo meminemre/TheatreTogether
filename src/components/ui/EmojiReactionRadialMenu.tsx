@@ -146,7 +146,7 @@ export const EmojiReactionRadialMenu: React.FC<EmojiReactionRadialMenuProps> = (
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 backdrop-blur-xs select-none pointer-events-auto"
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/55 backdrop-blur-xs select-none pointer-events-auto"
     >
       <div
         onClick={(e) => e.stopPropagation()}

@@ -64,7 +64,7 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
     <>
       {/* Center Reticle Dot */}
       {!isSeated && !isWatchOnlyMode && (
-        <div className="fixed inset-0 pointer-events-none flex items-center justify-center z-20">
+        <div className="fixed inset-0 pointer-events-none flex items-center justify-center z-50">
           <div
             className={`rounded-full transition-transform ${
               nearBoothHint &&
@@ -80,7 +80,7 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
 
       {/* Popcorn Munching Status */}
       {!isWatchOnlyMode && secondsLeft > 0 && (
-        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none">
           <div className="px-3 py-1.5 rounded-[8px] bg-[#141417]/95 border border-white/[0.08] text-[#f4f4f6] font-medium text-xs flex items-center gap-2">
             <CupSoda className="w-3.5 h-3.5 text-[#e50914]" />
             <span>Popcorn ({secondsLeft}s)</span>
@@ -90,7 +90,7 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
 
       {/* Near Open-Front Balcony 3D Control Desk or Quick-Access Point Hint */}
       {!isSeated && !isWatchOnlyMode && nearBoothHint && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none">
           <div className="px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/95 border border-sky-500/40 text-[#f4f4f6] flex items-center gap-2 text-xs font-medium shadow-lg">
             {nearBoothHint === 'enter_booth' || nearBoothHint === 'exit_booth' ? (
               <DoorOpen className="w-3.5 h-3.5 text-[#38bdf8]" />
@@ -131,7 +131,7 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
 
       {/* Near Popcorn Bucket Hint */}
       {!isSeated && !isWatchOnlyMode && !nearBoothHint && nearPopcorn && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none">
           <div className="px-3 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-[#f4f4f6] flex items-center gap-2 text-xs font-medium">
             <CupSoda className="w-3.5 h-3.5 text-[#8e8e93]" />
             <span>
@@ -147,7 +147,7 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
 
       {/* Near VIP Cinema Bed or Stadium Recliner Hint */}
       {!isSeated && !isWatchOnlyMode && !nearBoothHint && !nearPopcorn && nearSeat && (
-        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none">
+        <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none">
           <div className="px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-[#f4f4f6] flex items-center gap-2 text-xs font-medium">
             {nearSeat.isBed ? (
               <BedDouble className="w-3.5 h-3.5 text-[#f59e0b]" />
@@ -170,7 +170,7 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
       {/* Seated Action Hint: Shows when seated, fades out smoothly after 3 seconds */}
       {isSeated && !isWatchOnlyMode && renderSeatedHint && (
         <div
-          className={`fixed bottom-16 left-1/2 -translate-x-1/2 z-30 pointer-events-none select-none transition-opacity duration-700 ease-out ${
+          className={`fixed bottom-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none transition-opacity duration-700 ease-out ${
             seatedHintVisible ? 'opacity-100' : 'opacity-0'
           }`}
         >

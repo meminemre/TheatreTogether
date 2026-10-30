@@ -1,9 +1,13 @@
-import React, { useRef, useEffect, useCallback } from 'react';
+import React, { useRef, useEffect, useCallback, useState } from 'react';
 import * as THREE from 'three';
 import { useFrame, useThree } from '@react-three/fiber';
 import { SafeHtml as Html } from './SafeHtml';
 import { BoothControlState, CinemaState, MutablePlayerTarget } from '../../types/cinema';
 import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
+import {
+  getImmediateDirectStreamUrl,
+  resolveDirectVideoStream
+} from '../../utils/youtube';
 
 declare global {
   interface Window {
@@ -38,6 +42,7 @@ export interface LocalPlaybackPreferencesState {
 
 class LocalYouTubeMediaController {
   private player: any = null;
+  private videoEl: HTMLVideoElement | null = null;
   private listeners: Set<() => void> = new Set();
   private state: LocalPlaybackPreferencesState = {
     ccEnabled: false,
@@ -63,7 +68,20 @@ class LocalYouTubeMediaController {
     this.applyAllPreferencesToPlayer();
   }
 
+  public attachVideoElement(videoElement: HTMLVideoElement | null) {
+    this.videoEl = videoElement;
+  }
+
   public setPlaybackImmediately(playing: boolean) {
+    if (this.videoEl && this.videoEl.src) {
+      try {
+        if (playing) {
+          this.videoEl.play().catch(() => {});
+        } else {
+          this.videoEl.pause();
+        }
+      } catch {}
+    }
     if (!this.player) return;
     try {
       if (playing) {
@@ -72,6 +90,71 @@ class LocalYouTubeMediaController {
         this.player.pauseVideo?.();
       }
     } catch {}
+  }
+
+  public seekToImmediately(targetSeconds: number) {
+    const cleanSec = Math.max(0, Number.isFinite(targetSeconds) ? targetSeconds : 0);
+    if (this.videoEl && this.videoEl.src) {
+      try {
+        const dur = Number(this.videoEl.duration) || 0;
+        this.videoEl.currentTime =
+          dur > 5 ? Math.min(cleanSec, Math.max(0, dur - 0.25)) : cleanSec;
+      } catch {}
+    }
+    if (this.player) {
+      try {
+        const dur = Number(this.player.getDuration?.()) || 0;
+        const clamped = dur > 5 ? Math.min(cleanSec, Math.max(0, dur - 0.5)) : cleanSec;
+        this.player.seekTo?.(clamped, true);
+      } catch {}
+    }
+  }
+
+  public getPlaybackProgress(fallbackState?: CinemaState): {
+    currentTime: number;
+    duration: number;
+  } {
+    let cur = -1;
+    let dur = 0;
+
+    if (this.videoEl && this.videoEl.src) {
+      try {
+        const vCur = Number(this.videoEl.currentTime);
+        const vDur = Number(this.videoEl.duration);
+        if (Number.isFinite(vCur) && vCur >= 0) cur = vCur;
+        if (Number.isFinite(vDur) && vDur > 0) dur = vDur;
+      } catch {}
+    } else if (this.player) {
+      try {
+        const pCur = Number(this.player.getCurrentTime?.());
+        const pDur = Number(this.player.getDuration?.());
+        if (Number.isFinite(pCur) && pCur >= 0) cur = pCur;
+        if (Number.isFinite(pDur) && pDur > 0) dur = pDur;
+      } catch {}
+    }
+
+    if (dur <= 0 && fallbackState?.duration && fallbackState.duration > 0) {
+      dur = fallbackState.duration;
+    }
+
+    if (cur < 0 && fallbackState) {
+      if (fallbackState.isPaused || !fallbackState.playing) {
+        cur = Math.max(0, fallbackState.pausedAtElapsed || fallbackState.currentTime || 0);
+      } else if (fallbackState.clientReceivedAt) {
+        const delta = Math.max(0, (Date.now() - fallbackState.clientReceivedAt) / 1000);
+        cur = Math.max(0, (fallbackState.currentTime || 0) + delta);
+      } else {
+        cur = Math.max(0, (Date.now() - fallbackState.startedAt) / 1000);
+      }
+      if (dur > 5 && cur >= dur) {
+        cur = cur % dur;
+      }
+    }
+
+    return {
+      currentTime: Math.max(0, cur),
+      duration: Math.max(0, dur)
+    };
   }
 
   public getState(): LocalPlaybackPreferencesState {
@@ -508,6 +591,26 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   const needsUserGestureUnmuteRef = useRef<boolean>(false);
   const camDirRef = useRef<THREE.Vector3>(new THREE.Vector3());
 
+  // Offscreen in-memory HTML5 <video> element for true WebGL <videoTexture> rendering
+  const [videoElement] = useState<HTMLVideoElement>(() => {
+    const el = document.createElement('video');
+    el.crossOrigin = 'anonymous';
+    el.playsInline = true;
+    el.preload = 'auto';
+    el.loop = false;
+    el.setAttribute('playsinline', 'true');
+    el.setAttribute('webkit-playsinline', 'true');
+    el.setAttribute('crossorigin', 'anonymous');
+    return el;
+  });
+
+  const [directStreamUrl, setDirectStreamUrl] = useState<string | null>(() =>
+    getImmediateDirectStreamUrl(cinemaState.videoId, cinemaState.url)
+  );
+  const directStreamUrlRef = useRef<string | null>(directStreamUrl);
+  directStreamUrlRef.current = directStreamUrl;
+  const loadedDirectSrcRef = useRef<string>('');
+
   // 6 Hz LTCGI Screen-Bounce Color Sampling Refs (Pure Screen Bounce — Zero Projector Beam)
   const lastLtcgiSampleAtRef = useRef<number>(0);
   const targetLtcgiColorRef = useRef<THREE.Color>(new THREE.Color('#38bdf8'));
@@ -583,13 +686,187 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     return rawElapsed;
   }, []);
 
+  // Resolve direct CORS stream URL when videoId or url changes
+  useEffect(() => {
+    let cancelled = false;
+    const immediate = getImmediateDirectStreamUrl(cinemaState.videoId, cinemaState.url);
+    if (immediate) {
+      setDirectStreamUrl(immediate);
+      return;
+    }
+
+    setDirectStreamUrl(null);
+    resolveDirectVideoStream(cinemaState.videoId, cinemaState.url).then((resolved) => {
+      if (cancelled) return;
+      if (resolved) {
+        setDirectStreamUrl(resolved);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cinemaState.videoId, cinemaState.url]);
+
+  // Attach offscreen HTMLVideoElement to LocalYouTubeMediaController & bind lifecycle listeners
+  useEffect(() => {
+    localYouTubeMediaController.attachVideoElement(videoElement);
+
+    const handleLoadedMetadata = () => {
+      if (!directStreamUrlRef.current) return;
+      const dur = Number(videoElement.duration) || 0;
+      if (dur > 5 && onVideoDurationRef.current) {
+        onVideoDurationRef.current(cinemaStateRef.current.videoId, dur);
+      }
+      const st = cinemaStateRef.current;
+      const targetSec = computeTargetSeconds(st);
+      const clampedSec = dur > 5 ? targetSec % dur : targetSec;
+      try {
+        if (Math.abs(videoElement.currentTime - clampedSec) > 1.0) {
+          videoElement.currentTime = Math.max(0, clampedSec);
+        }
+        const effVol = getEffectiveYouTubeVolume();
+        videoElement.volume = THREE.MathUtils.clamp(effVol / 100, 0, 1);
+        videoElement.muted = effVol === 0;
+        if (!st.isPaused && st.playing && !st.scheduledBreak?.isActive) {
+          videoElement.play().catch(() => {});
+        } else {
+          videoElement.pause();
+        }
+      } catch {}
+    };
+
+    const handleEnded = () => {
+      if (!directStreamUrlRef.current) return;
+      if (onVideoEndedRef.current) {
+        onVideoEndedRef.current(cinemaStateRef.current.videoId);
+      }
+    };
+
+    const handleError = () => {
+      if (!directStreamUrlRef.current) return;
+      // Seamless fallback to YouTube <iframe> if direct stream fails or lacks CORS
+      loadedDirectSrcRef.current = '';
+      setDirectStreamUrl(null);
+    };
+
+    videoElement.addEventListener('loadedmetadata', handleLoadedMetadata);
+    videoElement.addEventListener('ended', handleEnded);
+    videoElement.addEventListener('error', handleError);
+
+    return () => {
+      localYouTubeMediaController.attachVideoElement(null);
+      videoElement.removeEventListener('loadedmetadata', handleLoadedMetadata);
+      videoElement.removeEventListener('ended', handleEnded);
+      videoElement.removeEventListener('error', handleError);
+      try {
+        videoElement.pause();
+        videoElement.removeAttribute('src');
+        videoElement.load();
+      } catch {}
+    };
+  }, [videoElement, computeTargetSeconds, getEffectiveYouTubeVolume]);
+
+  // Sync offscreen HTMLVideoElement when directStreamUrl or cinemaState changes
+  useEffect(() => {
+    if (!directStreamUrl) {
+      if (loadedDirectSrcRef.current) {
+        loadedDirectSrcRef.current = '';
+        try {
+          videoElement.pause();
+          videoElement.muted = true;
+          videoElement.removeAttribute('src');
+          videoElement.load();
+        } catch {}
+      }
+      return;
+    }
+
+    // Pause & mute fallback YouTube player if it was active
+    if (ytPlayerRef.current && isPlayerReadyRef.current) {
+      try {
+        ytPlayerRef.current.pauseVideo?.();
+        ytPlayerRef.current.mute?.();
+      } catch {}
+    }
+
+    const isActive = Boolean(
+      cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive
+    );
+    const targetSec = computeTargetSeconds(cinemaState);
+    const effVol = getEffectiveYouTubeVolume();
+
+    try {
+      if (loadedDirectSrcRef.current !== directStreamUrl) {
+        loadedDirectSrcRef.current = directStreamUrl;
+        theaterSurroundSound.notifyVideoTransition(cinemaState.videoId);
+        videoElement.src = directStreamUrl;
+        videoElement.load();
+      }
+
+      videoElement.volume = THREE.MathUtils.clamp(effVol / 100, 0, 1);
+      videoElement.muted = effVol === 0;
+
+      const dur = Number(videoElement.duration) || cinemaState.duration || 0;
+      const clampedTarget = dur > 5 ? targetSec % dur : targetSec;
+      if (
+        videoElement.readyState >= 1 &&
+        Math.abs(videoElement.currentTime - clampedTarget) > 2.2
+      ) {
+        videoElement.currentTime = Math.max(0, clampedTarget);
+      }
+
+      if (isActive) {
+        if (videoElement.paused) {
+          videoElement.play().catch(() => {});
+        }
+      } else {
+        if (!videoElement.paused) {
+          videoElement.pause();
+        }
+      }
+    } catch {}
+  }, [
+    directStreamUrl,
+    cinemaState,
+    videoElement,
+    computeTargetSeconds,
+    getEffectiveYouTubeVolume
+  ]);
+
   const syncPlayerWithServer = useCallback(
     (forceManualResync: boolean = false) => {
+      const state = cinemaStateRef.current;
+      const targetSeconds = computeTargetSeconds(state);
+
+      // Primary path: sync offscreen HTMLVideoElement when direct stream is active
+      if (directStreamUrlRef.current) {
+        try {
+          const effVol = getEffectiveYouTubeVolume();
+          videoElement.volume = THREE.MathUtils.clamp(effVol / 100, 0, 1);
+          videoElement.muted = effVol === 0;
+          const dur = Number(videoElement.duration) || state.duration || 0;
+          const clampedTarget = dur > 5 ? targetSeconds % dur : targetSeconds;
+          if (
+            forceManualResync ||
+            Math.abs(videoElement.currentTime - clampedTarget) > 2.2
+          ) {
+            if (videoElement.readyState >= 1) {
+              videoElement.currentTime = Math.max(0, clampedTarget);
+            }
+          }
+          if (state.isPaused || !state.playing || state.scheduledBreak?.isActive) {
+            videoElement.pause();
+          } else if (videoElement.paused) {
+            videoElement.play().catch(() => {});
+          }
+        } catch {}
+        return;
+      }
+
       const player = ytPlayerRef.current;
       if (!player || !isPlayerReadyRef.current) return;
 
-      const state = cinemaStateRef.current;
-      const targetSeconds = computeTargetSeconds(state);
       const now = Date.now();
       const timeSinceLastLoadOrSeek = now - lastLoadOrSeekAtRef.current;
 
@@ -634,12 +911,16 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         const playerState =
           typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
 
-        if (forceManualResync && typeof player.getCurrentTime === 'function') {
+        if (typeof player.getCurrentTime === 'function') {
+          const curTime = Number(player.getCurrentTime()) || 0;
           const dur = Number(player.getDuration?.()) || state.duration || 0;
           const clampedTarget =
-            dur > 5 ? Math.min(targetSeconds, Math.max(0, dur - 1)) : targetSeconds;
-          lastLoadOrSeekAtRef.current = now;
-          player.seekTo(clampedTarget, true);
+            dur > 5 ? Math.min(targetSeconds, Math.max(0, dur - 0.5)) : targetSeconds;
+          const drift = Math.abs(curTime - clampedTarget);
+          if (forceManualResync || (drift > 2.0 && timeSinceLastLoadOrSeek > 450)) {
+            lastLoadOrSeekAtRef.current = now;
+            player.seekTo(clampedTarget, true);
+          }
         }
 
         if (state.isPaused || !state.playing || state.scheduledBreak?.isActive) {
@@ -661,7 +942,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         }
       } catch {}
     },
-    [computeTargetSeconds, getEffectiveYouTubeVolume, sanitizeEmbedVideoId]
+    [computeTargetSeconds, getEffectiveYouTubeVolume, sanitizeEmbedVideoId, videoElement]
   );
 
   /**
@@ -780,6 +1061,17 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     volumeRef.current = targetVol;
     const effVol = getEffectiveYouTubeVolume();
 
+    if (directStreamUrlRef.current) {
+      try {
+        videoElement.volume = THREE.MathUtils.clamp(effVol / 100, 0, 1);
+        videoElement.muted = effVol === 0;
+        if (!isVideoActive && !videoElement.paused) {
+          videoElement.pause();
+        }
+      } catch {}
+      return;
+    }
+
     if (effVol !== lastAppliedEffVolRef.current) {
       lastAppliedEffVolRef.current = effVol;
       const player = ytPlayerRef.current;
@@ -828,12 +1120,19 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     }
   }, [boothState?.audioSurroundMode, boothState?.drcEnabled, boothState?.drcPreset, boothState]);
 
-  // Immediately update YouTube player volume when Master Volume, Video Volume, or Anti-Troll setting changes
+  // Immediately update YouTube or HTML5 video volume when Master Volume, Video Volume, or Anti-Troll setting changes
   useEffect(() => {
+    const effectiveVol = getEffectiveYouTubeVolume();
+    if (directStreamUrlRef.current) {
+      try {
+        videoElement.volume = THREE.MathUtils.clamp(effectiveVol / 100, 0, 1);
+        videoElement.muted = effectiveVol === 0;
+      } catch {}
+      return;
+    }
     const player = ytPlayerRef.current;
     if (!player || !isPlayerReadyRef.current) return;
     try {
-      const effectiveVol = getEffectiveYouTubeVolume();
       player.setVolume?.(effectiveVol);
       if (effectiveVol === 0) {
         player.mute?.();
@@ -841,16 +1140,28 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         player.unMute?.();
       }
     } catch {}
-  }, [masterVolume, videoVolume, antiTrollProtection, getEffectiveYouTubeVolume]);
+  }, [masterVolume, videoVolume, antiTrollProtection, getEffectiveYouTubeVolume, videoElement]);
 
   // Unlock unmuted playback on any user interaction
   useEffect(() => {
     const unlockYouTubeAudio = () => {
+      const targetVol = getEffectiveYouTubeVolume();
+      if (directStreamUrlRef.current) {
+        try {
+          videoElement.volume = THREE.MathUtils.clamp(targetVol / 100, 0, 1);
+          videoElement.muted = targetVol === 0;
+          const st = cinemaStateRef.current;
+          if (!st.isPaused && st.playing && !st.scheduledBreak?.isActive && videoElement.paused) {
+            videoElement.play().catch(() => {});
+          }
+        } catch {}
+        return;
+      }
+
       const player = ytPlayerRef.current;
       if (!player || !isPlayerReadyRef.current) return;
 
       try {
-        const targetVol = getEffectiveYouTubeVolume();
         if (targetVol > 0 && typeof player.unMute === 'function') {
           player.unMute();
         }
@@ -869,10 +1180,22 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       window.removeEventListener('keydown', unlockYouTubeAudio);
       window.removeEventListener('click', unlockYouTubeAudio);
     };
-  }, [getEffectiveYouTubeVolume]);
+  }, [getEffectiveYouTubeVolume, videoElement]);
 
-  // Load YouTube IFrame API once and instantiate persistent window.YT.Player immediately on mount
+  // Load YouTube IFrame API when fallback <iframe> mode is active (when directStreamUrl is null)
+  const isFallbackIframeMode = !directStreamUrl;
   useEffect(() => {
+    if (!isFallbackIframeMode) {
+      if (ytPlayerRef.current) {
+        try {
+          ytPlayerRef.current.destroy?.();
+        } catch {}
+        ytPlayerRef.current = null;
+        isPlayerReadyRef.current = false;
+      }
+      return;
+    }
+
     let isCancelled = false;
     let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -894,16 +1217,16 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
 
       container.innerHTML = '';
       const mountEl = document.createElement('div');
-      mountEl.style.width = `${SCREEN_CSS_PX_WIDTH}px`;
-      mountEl.style.height = `${SCREEN_CSS_PX_HEIGHT}px`;
+      mountEl.style.width = '100%';
+      mountEl.style.height = '100%';
       mountEl.style.margin = '0';
       mountEl.style.padding = '0';
       mountEl.style.display = 'block';
       container.appendChild(mountEl);
 
       ytPlayerRef.current = new YT.Player(mountEl, {
-        width: String(SCREEN_CSS_PX_WIDTH),
-        height: String(SCREEN_CSS_PX_HEIGHT),
+        width: '100%',
+        height: '100%',
         videoId: initialVid,
         playerVars: {
           autoplay: 1,
@@ -932,8 +1255,8 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
             try {
               const iframeEl = p.getIframe?.();
               if (iframeEl) {
-                iframeEl.style.width = `${SCREEN_CSS_PX_WIDTH}px`;
-                iframeEl.style.height = `${SCREEN_CSS_PX_HEIGHT}px`;
+                iframeEl.style.width = '100%';
+                iframeEl.style.height = '100%';
                 iframeEl.style.margin = '0';
                 iframeEl.style.padding = '0';
                 iframeEl.style.border = '0';
@@ -1083,10 +1406,11 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       if (pollTimer) clearTimeout(pollTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [isFallbackIframeMode]);
 
   // Handle videoId changes or play/pause updates without destroying the YT.Player instance
   useEffect(() => {
+    if (directStreamUrl) return;
     const player = ytPlayerRef.current;
     if (!player || !isPlayerReadyRef.current) return;
 
@@ -1148,6 +1472,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       syncPlayerWithServer(false);
     }
   }, [
+    directStreamUrl,
     cinemaState,
     computeTargetSeconds,
     getEffectiveYouTubeVolume,
@@ -1244,55 +1569,71 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         />
       )}
 
-      {/* 4. Hardware Depth-Buffer Alpha Cutout Screen at Z = -25.72 with Coplanar CSS3D SafeHtml */}
+      {/* 4. 3D IMAX Screen at Z = -25.72: True WebGL <videoTexture> Primary Path or Coplanar <Html transform> Fallback */}
       <group position={[0, 7.5, -25.80]}>
-        <mesh position={[0, 0, 0.08]} renderOrder={9999} material={SCREEN_CUTOUT_MAT}>
-          <planeGeometry args={[SCREEN_WIDTH, SCREEN_HEIGHT]} />
-        </mesh>
+        {directStreamUrl ? (
+          <mesh position={[0, 0, 0.08]}>
+            <planeGeometry args={[SCREEN_WIDTH, SCREEN_HEIGHT]} />
+            <meshBasicMaterial toneMapped={false}>
+              <videoTexture
+                attach="map"
+                args={[videoElement]}
+                colorSpace={THREE.SRGBColorSpace}
+              />
+            </meshBasicMaterial>
+          </mesh>
+        ) : (
+          <>
+            <mesh position={[0, 0, 0.08]} renderOrder={9999} material={SCREEN_CUTOUT_MAT}>
+              <planeGeometry args={[SCREEN_WIDTH, SCREEN_HEIGHT]} />
+            </mesh>
 
-        <Html
-          transform
-          fullScreenMode={isWatchOnlyMode}
-          portal={screenPortalRef as React.RefObject<HTMLElement | null>}
-          position={[0, 0, 0.08]}
-          rotation={[0, 0, 0]}
-          distanceFactor={SCREEN_DISTANCE_FACTOR}
-          pointerEvents="none"
-          style={{
-            width: `${SCREEN_CSS_PX_WIDTH}px`,
-            height: `${SCREEN_CSS_PX_HEIGHT}px`,
-            margin: 0,
-            padding: 0,
-            backgroundColor: '#000000',
-            overflow: 'hidden',
-            pointerEvents: 'none'
-          }}
-        >
-          <div
-            ref={screenOuterWrapperRef}
-            style={{
-              width: '100%',
-              height: '100%',
-              margin: 0,
-              padding: 0,
-              backgroundColor: '#000000',
-              overflow: 'hidden',
-              pointerEvents: 'none'
-            }}
-          >
-            <div
-              ref={playerContainerRef}
+            <Html
+              transform
+              zIndexRange={[1, 0]}
+              fullScreenMode={isWatchOnlyMode}
+              portal={screenPortalRef as React.RefObject<HTMLElement | null>}
+              position={[0, 0, 0.08]}
+              rotation={[0, 0, 0]}
+              distanceFactor={SCREEN_DISTANCE_FACTOR}
+              pointerEvents="none"
               style={{
-                width: '100%',
-                height: '100%',
+                width: `${SCREEN_CSS_PX_WIDTH}px`,
+                height: `${SCREEN_CSS_PX_HEIGHT}px`,
                 margin: 0,
                 padding: 0,
-                border: 0,
+                backgroundColor: '#000000',
+                overflow: 'hidden',
                 pointerEvents: 'none'
               }}
-            />
-          </div>
-        </Html>
+            >
+              <div
+                ref={screenOuterWrapperRef}
+                style={{
+                  width: '100%',
+                  height: '100%',
+                  margin: 0,
+                  padding: 0,
+                  backgroundColor: '#000000',
+                  overflow: 'hidden',
+                  pointerEvents: 'none'
+                }}
+              >
+                <div
+                  ref={playerContainerRef}
+                  style={{
+                    width: '100%',
+                    height: '100%',
+                    margin: 0,
+                    padding: 0,
+                    border: 0,
+                    pointerEvents: 'none'
+                  }}
+                />
+              </div>
+            </Html>
+          </>
+        )}
       </group>
     </group>
   );

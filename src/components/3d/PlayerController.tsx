@@ -548,7 +548,21 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         pitch.current = THREE.MathUtils.damp(pitch.current, defaultSeatedPitch, 14, delta);
       }
 
-      if (cameraMode === 'first') {
+      if (isWatchOnlyMode) {
+        const perspCam = camera as THREE.PerspectiveCamera;
+        const vFovRad = THREE.MathUtils.degToRad(perspCam.fov || 72);
+        const tanHalfFov = Math.tan(vFovRad / 2);
+        const aspect =
+          perspCam.aspect || window.innerWidth / Math.max(1, window.innerHeight);
+        // Frame the 20.8m x 11.7m screen at (0, 7.5, -25.72) full-bleed across the viewport
+        const distH = (11.7 / 2) / tanHalfFov;
+        const distW = (20.8 / 2) / (tanHalfFov * aspect);
+        const focusDist = Math.max(distH, distW);
+        camera.position.set(0, 7.5, -25.72 + focusDist);
+        camEuler.current.set(0, 0, 0, 'YXZ');
+        camQuat.current.setFromEuler(camEuler.current);
+        camera.quaternion.copy(camQuat.current);
+      } else if (cameraMode === 'first') {
         yaw.current = THREE.MathUtils.clamp(yaw.current, -SEATED_MAX_YAW, SEATED_MAX_YAW);
         pitch.current = THREE.MathUtils.clamp(
           pitch.current,

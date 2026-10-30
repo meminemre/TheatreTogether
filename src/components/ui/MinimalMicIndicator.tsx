@@ -28,7 +28,7 @@ export const MinimalMicIndicator: React.FC<MinimalMicIndicatorProps> = ({
   return (
     <button
       onClick={onToggleMute}
-      className={`fixed top-4 left-4 z-30 w-10 h-10 rounded-[8px] bg-[#0c0c0e]/90 border transition-colors duration-150 backdrop-blur-md select-none cursor-pointer flex items-center justify-center group ${
+      className={`fixed top-4 left-4 z-50 w-10 h-10 rounded-[8px] bg-[#0c0c0e]/90 border transition-colors duration-150 backdrop-blur-md select-none cursor-pointer flex items-center justify-center group ${
         needsPermission
           ? 'border-[#e50914]/50 text-[#e50914]'
           : isMuted

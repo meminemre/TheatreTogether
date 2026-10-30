@@ -21,7 +21,7 @@ export const LobbyOccupancyBadge: React.FC<LobbyOccupancyBadgeProps> = ({
 
   return (
     <div
-      className="fixed top-4 left-1/2 -translate-x-1/2 z-30 select-none pointer-events-auto transition-opacity duration-300 animate-fadeIn"
+      className="fixed top-4 left-1/2 -translate-x-1/2 z-50 select-none pointer-events-auto transition-opacity duration-300 animate-fadeIn"
       title="Canlı Doluluk: Sinema Salonu ve Lobi Katılımcıları"
     >
       <div className="flex items-center gap-2 px-3 py-1.5 rounded-[10px] bg-[#0c0c0e]/95 border border-white/[0.1] shadow-xl text-xs text-[#f4f4f6]">

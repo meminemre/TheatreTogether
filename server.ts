@@ -1394,7 +1394,7 @@ async function startServer() {
       }
     });
 
-    socket.on('video:seek', (data: { currentTime: number }) => {
+    const handleMediaSeek = (data: { targetSeconds?: number; currentTime?: number }) => {
       const player = players.get(socket.id);
       if (!canControlMedia(player)) {
         socket.emit('permission:denied', {
@@ -1403,13 +1403,26 @@ async function startServer() {
         return;
       }
 
-      const target = Math.max(0, data.currentTime || 0);
+      const rawTarget =
+        typeof data?.targetSeconds === 'number'
+          ? data.targetSeconds
+          : typeof data?.currentTime === 'number'
+          ? data.currentTime
+          : 0;
+      const target = Math.max(0, rawTarget);
+      const now = Date.now();
       cinemaState.currentTime = target;
       cinemaState.pausedAtElapsed = target;
-      cinemaState.startedAt = Date.now() - target * 1000;
+      cinemaState.startedAt = now - target * 1000;
+      cinemaState.serverTime = now;
 
-      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
-    });
+      const synced = getSyncedCinemaState();
+      io.emit('media:seek', { targetSeconds: target, cinemaState: synced });
+      io.emit('video:updated', { cinemaState: synced });
+    };
+
+    socket.on('media:seek', handleMediaSeek);
+    socket.on('video:seek', handleMediaSeek);
 
     socket.on(
       'queue:add',

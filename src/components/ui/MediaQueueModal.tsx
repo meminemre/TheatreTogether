@@ -52,6 +52,7 @@ interface MediaQueueModalProps {
   boothState?: BoothControlState;
   onUpdateBoothState?: (updates: Partial<BoothControlState>) => void;
   onResyncVideo?: () => void;
+  onSeekVideo?: (targetSeconds: number) => void;
   onPlayVideo: (videoId: string, title: string, url: string) => void;
   onAddToQueue: (videoId: string, title: string, url: string) => void;
   onSkipVideo: () => void;
@@ -67,6 +68,38 @@ interface MediaQueueModalProps {
   onClearBreak?: () => void;
 }
 
+function formatMediaTimestamp(seconds: number, forceHours = false): string {
+  const totalSec = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0 || forceHours) {
+    return `${String(hrs).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
+function parseMediaTimestampInput(raw: string): number | null {
+  const clean = raw.trim();
+  if (!clean) return null;
+  if (clean.includes(':')) {
+    const parts = clean.split(':').map((p) => Number(p.trim()));
+    if (parts.some((n) => !Number.isFinite(n) || n < 0)) return null;
+    if (parts.length === 2) {
+      return parts[0] * 60 + parts[1];
+    }
+    if (parts.length === 3) {
+      return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    }
+    return null;
+  }
+  const num = Number(clean);
+  if (Number.isFinite(num) && num >= 0) {
+    return num;
+  }
+  return null;
+}
+
 export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   isOpen,
   onClose,
@@ -79,6 +112,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   boothState,
   onUpdateBoothState,
   onResyncVideo,
+  onSeekVideo,
   onPlayVideo,
   onAddToQueue,
   onSkipVideo,
@@ -119,6 +153,44 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
 
   const canModifyQueue = queueControlMode === 'public' || isStaff;
 
+  // Live Timestamp & Interactive Seek / Scrubber State (Polled every 500ms while modal is open)
+  const [liveCurrentTime, setLiveCurrentTime] = useState<number>(0);
+  const [liveDuration, setLiveDuration] = useState<number>(cinemaState.duration || 0);
+  const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
+  const [scrubPreviewTime, setScrubPreviewTime] = useState<number>(0);
+  const [hoverTimePreview, setHoverTimePreview] = useState<{
+    seconds: number;
+    percent: number;
+  } | null>(null);
+  const [isEditingJumpTime, setIsEditingJumpTime] = useState<boolean>(false);
+  const [jumpTimeInput, setJumpTimeInput] = useState<string>('');
+  const scrubberTrackRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isOpen) {
+      setIsScrubbing(false);
+      setHoverTimePreview(null);
+      setIsEditingJumpTime(false);
+      return;
+    }
+
+    const pollPlaybackProgress = () => {
+      const progress = localYouTubeMediaController.getPlaybackProgress(cinemaState);
+      if (!isScrubbing) {
+        setLiveCurrentTime(progress.currentTime);
+      }
+      if (progress.duration > 0) {
+        setLiveDuration(progress.duration);
+      } else if (cinemaState.duration && cinemaState.duration > 0) {
+        setLiveDuration(cinemaState.duration);
+      }
+    };
+
+    pollPlaybackProgress();
+    const interval = setInterval(pollPlaybackProgress, 500);
+    return () => clearInterval(interval);
+  }, [isOpen, cinemaState, isScrubbing]);
+
   useEffect(() => {
     if (isOpen) {
       setErrorMsg('');
@@ -150,6 +222,49 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   }, []);
 
   if (!isOpen) return null;
+
+  const effectiveDuration = Math.max(
+    1,
+    Math.floor(liveDuration > 0 ? liveDuration : Math.max(cinemaState.duration || 0, liveCurrentTime + 60, 600))
+  );
+  const displayedTime = isScrubbing
+    ? scrubPreviewTime
+    : Math.min(liveCurrentTime, effectiveDuration);
+  const progressPercent = Math.max(
+    0,
+    Math.min(100, (displayedTime / effectiveDuration) * 100)
+  );
+  const showHoursFormat = effectiveDuration >= 3600;
+
+  const commitSeekTo = (targetSec: number) => {
+    if (!canModifyQueue) {
+      triggerStaffOnlyBanner();
+      return;
+    }
+    const clamped = Math.max(0, Math.min(effectiveDuration, Math.floor(targetSec)));
+    setLiveCurrentTime(clamped);
+    setScrubPreviewTime(clamped);
+    if (onSeekVideo) {
+      onSeekVideo(clamped);
+    } else {
+      localYouTubeMediaController.seekToImmediately(clamped);
+    }
+    setSuccessMsg(`Jumped to ${formatMediaTimestamp(clamped, showHoursFormat)}`);
+    setTimeout(() => setSuccessMsg(''), 1800);
+  };
+
+  const handleJumpInputSubmit = (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    const parsed = parseMediaTimestampInput(jumpTimeInput);
+    if (parsed === null) {
+      setErrorMsg('Enter a valid time (MM:SS, HH:MM:SS, or seconds)');
+      setTimeout(() => setErrorMsg(''), 2500);
+      return;
+    }
+    setIsEditingJumpTime(false);
+    setJumpTimeInput('');
+    commitSeekTo(parsed);
+  };
 
   const triggerStaffOnlyBanner = () => {
     setErrorMsg(
@@ -274,7 +389,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs select-none"
+      className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-black/70 backdrop-blur-xs select-none"
     >
       <div
         className="relative w-full max-w-xl max-h-[88vh] flex flex-col rounded-[10px] bg-[#0c0c0e] border border-white/[0.08] text-[#f4f4f6] overflow-hidden"
@@ -806,6 +921,177 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                 >
                   <SkipForward className="w-3.5 h-3.5" />
                 </button>
+              </div>
+            </div>
+
+            {/* Linear / Apple-TV Style Live Timestamp & Interactive Scrubber Bar */}
+            <div className="pt-2.5 mt-1 border-t border-white/[0.06] space-y-2">
+              {/* Top Row: Live Elapsed / Duration Display + [-10s] [+10s] & Clickable MM:SS Jump Input */}
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 font-mono text-xs tabular-nums">
+                  <span className="text-[#f4f4f6] font-semibold">
+                    {formatMediaTimestamp(displayedTime, showHoursFormat)}
+                  </span>
+                  <span className="text-[#8e8e93]">/</span>
+                  <span className="text-[#8e8e93]">
+                    {liveDuration > 0 || (cinemaState.duration && cinemaState.duration > 0)
+                      ? formatMediaTimestamp(effectiveDuration, showHoursFormat)
+                      : '--:--'}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => commitSeekTo(displayedTime - 10)}
+                    disabled={!canModifyQueue}
+                    className="h-[26px] px-2 rounded-[6px] bg-[#0c0c0e] hover:bg-white/[0.08] border border-white/[0.08] text-[11px] font-mono text-[#f4f4f6] transition cursor-pointer disabled:opacity-40"
+                    title="Rewind 10 seconds"
+                  >
+                    -10s
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => commitSeekTo(displayedTime + 10)}
+                    disabled={!canModifyQueue}
+                    className="h-[26px] px-2 rounded-[6px] bg-[#0c0c0e] hover:bg-white/[0.08] border border-white/[0.08] text-[11px] font-mono text-[#f4f4f6] transition cursor-pointer disabled:opacity-40"
+                    title="Forward 10 seconds"
+                  >
+                    +10s
+                  </button>
+
+                  {isEditingJumpTime ? (
+                    <form
+                      onSubmit={handleJumpInputSubmit}
+                      className="flex items-center gap-1"
+                    >
+                      <input
+                        type="text"
+                        autoFocus
+                        value={jumpTimeInput}
+                        onChange={(e) => setJumpTimeInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Escape') {
+                            e.stopPropagation();
+                            setIsEditingJumpTime(false);
+                          }
+                        }}
+                        placeholder="MM:SS"
+                        className="w-[68px] h-[26px] px-2 rounded-[6px] bg-[#0c0c0e] border border-[#38bdf8]/60 text-[11px] font-mono text-[#f4f4f6] placeholder-[#8e8e93] focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="h-[26px] px-2 rounded-[6px] bg-[#38bdf8] text-[#08070c] text-[10px] font-semibold cursor-pointer"
+                      >
+                        Go
+                      </button>
+                    </form>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!canModifyQueue) {
+                          triggerStaffOnlyBanner();
+                          return;
+                        }
+                        setJumpTimeInput(formatMediaTimestamp(displayedTime, showHoursFormat));
+                        setIsEditingJumpTime(true);
+                      }}
+                      className="h-[26px] px-2 rounded-[6px] bg-[#0c0c0e] hover:bg-white/[0.08] border border-white/[0.08] text-[11px] font-mono text-[#8e8e93] hover:text-[#f4f4f6] transition cursor-pointer"
+                      title="Click to type exact MM:SS timestamp"
+                    >
+                      Jump MM:SS
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {/* Interactive Range Scrubber with Glowing Progress Fill & Hover Time Preview */}
+              <div
+                ref={scrubberTrackRef}
+                onMouseMove={(e) => {
+                  const rect = scrubberTrackRef.current?.getBoundingClientRect();
+                  if (!rect || rect.width <= 0) return;
+                  const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                  setHoverTimePreview({
+                    seconds: Math.floor(ratio * effectiveDuration),
+                    percent: ratio * 100
+                  });
+                }}
+                onMouseLeave={() => setHoverTimePreview(null)}
+                className="relative h-6 flex items-center group"
+              >
+                {hoverTimePreview && (
+                  <div
+                    style={{
+                      left: `${Math.max(6, Math.min(94, hoverTimePreview.percent))}%`
+                    }}
+                    className="absolute -top-6 -translate-x-1/2 px-1.5 py-0.5 rounded bg-[#0c0c0e] border border-white/[0.14] text-[10px] font-mono text-[#f4f4f6] pointer-events-none shadow-md whitespace-nowrap z-10"
+                  >
+                    {formatMediaTimestamp(hoverTimePreview.seconds, showHoursFormat)}
+                  </div>
+                )}
+
+                {/* Track Background & Glowing Progress Fill */}
+                <div className="relative w-full h-1.5 group-hover:h-2 rounded-full bg-[#0c0c0e] border border-white/[0.08] overflow-hidden transition-all pointer-events-none">
+                  <div
+                    style={{ width: `${progressPercent}%` }}
+                    className="h-full rounded-full bg-gradient-to-r from-[#e50914] to-[#38bdf8] shadow-[0_0_10px_rgba(56,189,248,0.55)]"
+                  />
+                </div>
+
+                {/* Native Range Input Overlay for Smooth Drag & Release Scrubbing */}
+                <input
+                  type="range"
+                  min={0}
+                  max={effectiveDuration}
+                  step={1}
+                  value={Math.floor(displayedTime)}
+                  disabled={!canModifyQueue}
+                  onMouseDown={() => {
+                    setIsScrubbing(true);
+                    setScrubPreviewTime(displayedTime);
+                  }}
+                  onTouchStart={() => {
+                    setIsScrubbing(true);
+                    setScrubPreviewTime(displayedTime);
+                  }}
+                  onChange={(e) => {
+                    const nextVal = Number(e.target.value);
+                    setIsScrubbing(true);
+                    setScrubPreviewTime(nextVal);
+                  }}
+                  onMouseUp={(e) => {
+                    const finalVal = Number((e.target as HTMLInputElement).value);
+                    setIsScrubbing(false);
+                    commitSeekTo(finalVal);
+                  }}
+                  onTouchEnd={(e) => {
+                    const finalVal = Number((e.target as HTMLInputElement).value);
+                    setIsScrubbing(false);
+                    commitSeekTo(finalVal);
+                  }}
+                  onKeyUp={(e) => {
+                    if (
+                      e.key === 'ArrowLeft' ||
+                      e.key === 'ArrowRight' ||
+                      e.key === 'Home' ||
+                      e.key === 'End'
+                    ) {
+                      const finalVal = Number((e.target as HTMLInputElement).value);
+                      setIsScrubbing(false);
+                      commitSeekTo(finalVal);
+                    }
+                  }}
+                  aria-label="Seek video timeline"
+                  className="absolute inset-0 w-full h-full opacity-0 cursor-pointer disabled:cursor-not-allowed"
+                />
+
+                {/* Visible Scrubber Thumb Dot */}
+                <div
+                  style={{ left: `calc(${progressPercent}% - 6px)` }}
+                  className="absolute w-3 h-3 rounded-full bg-white border border-[#38bdf8] shadow-[0_0_8px_rgba(56,189,248,0.85)] pointer-events-none transition-transform group-hover:scale-125"
+                />
               </div>
             </div>
 
