@@ -218,7 +218,9 @@ const KNOWN_DURATIONS: Record<string, number> = {
   '93tK31YpZfU': 461
 };
 
-const BOOTSTRAPPED_ADMIN_EMAIL = 'mehmeteminemre19@gmail.com';
+const BOOTSTRAPPED_ADMIN_EMAIL = (process.env.ADMIN_EMAIL || 'admin@example.com')
+  .trim()
+  .toLowerCase();
 
 async function startServer() {
   const app = express();

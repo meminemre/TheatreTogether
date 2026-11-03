@@ -20,22 +20,28 @@ import {
   where,
   serverTimestamp
 } from 'firebase/firestore';
-import firebaseAppletConfig from '../firebase-applet-config.json';
+
+const rawApiKey = import.meta.env.VITE_FIREBASE_API_KEY || '';
+const rawProjectId = import.meta.env.VITE_FIREBASE_PROJECT_ID || '';
+
+export const isFirebaseConfigured = Boolean(
+  rawApiKey &&
+    rawApiKey !== 'your_api_key' &&
+    rawProjectId &&
+    rawProjectId !== 'your_project_id'
+);
 
 const firebaseConfig = {
-  ...firebaseAppletConfig,
-  apiKey: import.meta.env.VITE_FIREBASE_API_KEY || firebaseAppletConfig.apiKey,
-  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || firebaseAppletConfig.authDomain,
-  projectId: import.meta.env.VITE_FIREBASE_PROJECT_ID || firebaseAppletConfig.projectId,
-  storageBucket:
-    import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || firebaseAppletConfig.storageBucket,
-  messagingSenderId:
-    import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || firebaseAppletConfig.messagingSenderId,
-  appId: import.meta.env.VITE_FIREBASE_APP_ID || firebaseAppletConfig.appId
+  apiKey: rawApiKey || 'demo-api-key',
+  authDomain: import.meta.env.VITE_FIREBASE_AUTH_DOMAIN || 'demo-project.firebaseapp.com',
+  projectId: rawProjectId || 'demo-project',
+  storageBucket: import.meta.env.VITE_FIREBASE_STORAGE_BUCKET || 'demo-project.appspot.com',
+  messagingSenderId: import.meta.env.VITE_FIREBASE_MESSAGING_SENDER_ID || '000000000000',
+  appId: import.meta.env.VITE_FIREBASE_APP_ID || '1:000000000000:web:000000000000'
 };
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = getFirestore(app);
 export const auth = getAuth(app);
 
 export enum OperationType {
@@ -90,8 +96,9 @@ export function handleFirestoreError(
   throw new Error(JSON.stringify(errInfo));
 }
 
-// Validate connection to Firestore on boot
+// Validate connection to Firestore on boot only when external Firebase env vars are configured
 async function testConnection() {
+  if (!isFirebaseConfigured) return;
   try {
     await getDocFromServer(doc(db, 'test', 'connection'));
   } catch (error) {
@@ -115,7 +122,11 @@ export interface FirestoreUserProfile {
   isBanned: boolean;
 }
 
-export const BOOTSTRAPPED_ADMIN_EMAIL = 'mehmeteminemre19@gmail.com';
+export const BOOTSTRAPPED_ADMIN_EMAIL = (
+  import.meta.env.VITE_ADMIN_EMAIL || 'admin@example.com'
+)
+  .trim()
+  .toLowerCase();
 
 export function extractEmailDomain(emailOrUsername?: string | null): string {
   if (!emailOrUsername) return 'theatretogether.app';
@@ -155,6 +166,7 @@ export async function signInWithGoogleAccount(): Promise<{
 }
 
 export async function fetchUserPublicProfile(uid: string): Promise<FirestoreUserProfile | null> {
+  if (!isFirebaseConfigured) return null;
   const path = `users_public/${uid}`;
   try {
     const snap = await getDoc(doc(db, 'users_public', uid));
@@ -186,6 +198,19 @@ export async function createOrRegisterUserProfile(params: {
   const isBootstrapAdmin = params.email.trim().toLowerCase() === BOOTSTRAPPED_ADMIN_EMAIL;
   const role: UserRole = isBootstrapAdmin ? 'admin' : 'user';
   const universityDomain = extractEmailDomain(params.email);
+
+  if (!isFirebaseConfigured) {
+    return {
+      uid: params.uid,
+      username: cleanUsername,
+      role,
+      avatarColor: cleanColor,
+      universityDomain,
+      isMutedChat: false,
+      isMutedVoice: false,
+      isBanned: false
+    };
+  }
 
   const publicPath = `users_public/${params.uid}`;
   try {
@@ -255,6 +280,7 @@ export async function updateCustomUsernameInFirestore(
 ): Promise<string> {
   const cleanUsername = sanitizeUsername(newUsername);
   const cleanColor = (avatarColor || '#3b82f6').slice(0, 16);
+  if (!isFirebaseConfigured) return cleanUsername;
   const path = `users_public/${uid}`;
 
   try {
@@ -273,6 +299,7 @@ export async function updateUserRoleInFirestore(
   targetUid: string,
   newRole: 'moderator' | 'user'
 ): Promise<void> {
+  if (!isFirebaseConfigured) return;
   const path = `users_public/${targetUid}`;
   try {
     await updateDoc(doc(db, 'users_public', targetUid), {
@@ -288,6 +315,7 @@ export async function updateUserModerationInFirestore(
   targetUid: string,
   updates: { isMutedChat?: boolean; isMutedVoice?: boolean; isBanned?: boolean }
 ): Promise<void> {
+  if (!isFirebaseConfigured) return;
   const path = `users_public/${targetUid}`;
   try {
     await updateDoc(doc(db, 'users_public', targetUid), {
@@ -300,7 +328,7 @@ export async function updateUserModerationInFirestore(
 }
 
 export async function fetchAllRegisteredUsersFromFirestore(): Promise<FirestoreUserProfile[]> {
-  if (!auth.currentUser) return [];
+  if (!isFirebaseConfigured || !auth.currentUser) return [];
   const path = 'users_public';
   try {
     const q = query(collection(db, 'users_public'), where('isBanned', '==', false));

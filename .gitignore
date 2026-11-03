@@ -20,6 +20,7 @@ server.js
 .env.test.local
 .env.production.local
 !.env.example
+firebase-applet-config.json
 
 # Logs & Debug Output
 npm-debug.log*
