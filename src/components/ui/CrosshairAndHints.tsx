@@ -145,21 +145,35 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
         </div>
       )}
 
-      {/* Near VIP Cinema Bed or Stadium Recliner Hint */}
+      {/* Near VIP Cinema Bed, Okey 101 Chair, or Stadium Recliner Hint */}
       {!isSeated && !isWatchOnlyMode && !nearBoothHint && !nearPopcorn && nearSeat && (
         <div className="fixed bottom-16 left-1/2 -translate-x-1/2 z-50 pointer-events-none select-none">
-          <div className="px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border border-white/[0.08] text-[#f4f4f6] flex items-center gap-2 text-xs font-medium">
-            {nearSeat.isBed ? (
+          <div
+            className={`px-3.5 py-1.5 rounded-[8px] bg-[#0c0c0e]/92 border text-[#f4f4f6] flex items-center gap-2 text-xs font-medium ${
+              nearSeat.isOkeySeat ? 'border-emerald-500/40 shadow-lg' : 'border-white/[0.08]'
+            }`}
+          >
+            {nearSeat.isOkeySeat ? (
+              <span className="text-sm">🎲</span>
+            ) : nearSeat.isBed ? (
               <BedDouble className="w-3.5 h-3.5 text-[#f59e0b]" />
             ) : (
               <Armchair className="w-3.5 h-3.5 text-[#8e8e93]" />
             )}
             <span>
               Press{' '}
-              <kbd className="px-1.5 py-0.5 bg-white/[0.08] text-[#f4f4f6] rounded font-mono text-[11px]">
+              <kbd
+                className={`px-1.5 py-0.5 rounded font-mono text-[11px] ${
+                  nearSeat.isOkeySeat
+                    ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-bold'
+                    : 'bg-white/[0.08] text-[#f4f4f6]'
+                }`}
+              >
                 E
               </kbd>{' '}
-              {nearSeat.isBed
+              {nearSeat.isOkeySeat
+                ? `Okey 101 Masasına Otur (${nearSeat.label || 'Okey Koltuğu'})`
+                : nearSeat.isBed
                 ? `to Lounge on ${nearSeat.label || 'VIP Cinema Bed'}`
                 : `to Sit (${nearSeat.label || `Row ${nearSeat.row}`})`}
             </span>

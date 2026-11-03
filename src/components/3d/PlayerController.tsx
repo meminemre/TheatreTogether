@@ -116,11 +116,13 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
   const seatEntryLerpTimer = useRef<number>(0);
 
   const isSeatedRef = useRef(isSeated);
+  const currentSeatRef = useRef<SeatInfo | null>(currentSeat);
   const cameraModeRef = useRef(cameraMode);
   const isModalOpenRef = useRef(isModalOpen || isEmojiRadialOpen);
   const isWatchOnlyModeRef = useRef(isWatchOnlyMode);
   const hasActiveEmoteRef = useRef(hasActiveEmote);
   isSeatedRef.current = isSeated;
+  currentSeatRef.current = currentSeat;
   cameraModeRef.current = cameraMode;
   isModalOpenRef.current = isModalOpen || isEmojiRadialOpen;
   isWatchOnlyModeRef.current = isWatchOnlyMode;
@@ -419,8 +421,13 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       yaw.current -= dx * sens;
       pitch.current -= dy * sens;
 
+      const baseSeatYaw = currentSeatRef.current?.rotation || 0;
       if (isSeatedRef.current && cameraModeRef.current === 'first') {
-        yaw.current = THREE.MathUtils.clamp(yaw.current, -SEATED_MAX_YAW, SEATED_MAX_YAW);
+        let relYaw = yaw.current - baseSeatYaw;
+        while (relYaw > Math.PI) relYaw -= Math.PI * 2;
+        while (relYaw < -Math.PI) relYaw += Math.PI * 2;
+        relYaw = THREE.MathUtils.clamp(relYaw, -SEATED_MAX_YAW, SEATED_MAX_YAW);
+        yaw.current = baseSeatYaw + relYaw;
         pitch.current = THREE.MathUtils.clamp(pitch.current, -SEATED_MAX_PITCH, SEATED_MAX_PITCH);
       } else if (isSeatedRef.current && cameraModeRef.current === 'third') {
         pitch.current = THREE.MathUtils.clamp(
@@ -498,6 +505,8 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
     if (isSeated && currentSeat) {
       const seatPos = currentSeat.position;
       const isBed = !!currentSeat.isBed;
+      const isOkeySeat = !!currentSeat.isOkeySeat;
+      const seatYaw = currentSeat.rotation || 0;
 
       if (lastNearSeatId.current !== null) {
         lastNearSeatId.current = null;
@@ -512,10 +521,15 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         wasSeated.current = true;
         lastSeatedId.current = currentSeat.id;
         seatEntryLerpTimer.current = 0.45;
+        if (isOkeySeat && document.pointerLockElement) {
+          try {
+            document.exitPointerLock?.();
+          } catch {}
+        }
       }
 
       pos.current.set(seatPos[0], seatPos[1] + (isBed ? 0.28 : 0.42), seatPos[2]);
-      bodyYaw.current = 0;
+      bodyYaw.current = seatYaw;
 
       if (!isWatchOnlyMode) {
         const hasTouchInput =
@@ -538,13 +552,21 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         }
       }
 
-      // Angle default seated camera pitch +6° upward toward the center of the giant IMAX screen (Y = 7.5)
-      const defaultSeatedPitch = isBed ? 0.26 : THREE.MathUtils.degToRad(6);
+      // Angle default seated camera pitch:
+      // - For Okey 101 Table chairs: comfortable -22° downward tabletop angle viewing the 3D tiles, wooden rack, and 3 seated opponents
+      // - For Auditorium seats: +6° upward toward the center of the giant IMAX screen (Y = 7.5)
+      const defaultSeatedPitch = isOkeySeat
+        ? THREE.MathUtils.degToRad(-22)
+        : isBed
+        ? 0.26
+        : THREE.MathUtils.degToRad(6);
+
       if (seatEntryLerpTimer.current > 0) {
         seatEntryLerpTimer.current = Math.max(0, seatEntryLerpTimer.current - delta);
-        while (yaw.current > Math.PI) yaw.current -= Math.PI * 2;
-        while (yaw.current < -Math.PI) yaw.current += Math.PI * 2;
-        yaw.current = THREE.MathUtils.damp(yaw.current, 0, 14, delta);
+        let diffYaw = seatYaw - yaw.current;
+        while (diffYaw > Math.PI) diffYaw -= Math.PI * 2;
+        while (diffYaw < -Math.PI) diffYaw += Math.PI * 2;
+        yaw.current = THREE.MathUtils.damp(yaw.current, yaw.current + diffYaw, 14, delta);
         pitch.current = THREE.MathUtils.damp(pitch.current, defaultSeatedPitch, 14, delta);
       }
 
@@ -563,17 +585,28 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         camQuat.current.setFromEuler(camEuler.current);
         camera.quaternion.copy(camQuat.current);
       } else if (cameraMode === 'first') {
-        yaw.current = THREE.MathUtils.clamp(yaw.current, -SEATED_MAX_YAW, SEATED_MAX_YAW);
+        let relYaw = yaw.current - seatYaw;
+        while (relYaw > Math.PI) relYaw -= Math.PI * 2;
+        while (relYaw < -Math.PI) relYaw += Math.PI * 2;
+        relYaw = THREE.MathUtils.clamp(relYaw, -SEATED_MAX_YAW, SEATED_MAX_YAW);
+        yaw.current = seatYaw + relYaw;
         pitch.current = THREE.MathUtils.clamp(
           pitch.current,
           -SEATED_MAX_PITCH,
           isBed ? THREE.MathUtils.degToRad(65) : SEATED_MAX_PITCH
         );
 
-        // Keep 1st-person seated eye height at seatCushionY + 0.75 (seatPos[1] + 0.42 + 0.75 = seatPos[1] + 1.17),
-        // slightly higher than the seated 3D avatar head mesh (seatCushionY + 0.65) for 100% unobstructed back-row sightlines
+        const forwardOffsetX = -Math.sin(seatYaw) * (isOkeySeat ? 0.08 : 0.12);
+        const forwardOffsetZ = -Math.cos(seatYaw) * (isOkeySeat ? 0.08 : 0.12);
+
         if (isBed) {
           desiredCamPos.current.set(seatPos[0], seatPos[1] + 0.94, seatPos[2] + 0.16);
+        } else if (isOkeySeat) {
+          desiredCamPos.current.set(
+            seatPos[0] + forwardOffsetX,
+            seatPos[1] + 1.24,
+            seatPos[2] + forwardOffsetZ
+          );
         } else {
           desiredCamPos.current.set(seatPos[0], seatPos[1] + 1.17, seatPos[2] - 0.12);
         }
@@ -597,9 +630,9 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         camera.position.lerp(desiredCamPos.current, 1 - Math.exp(-16 * delta));
 
         orbitLookTarget.current.set(
-          seatPos[0],
-          seatPos[1] + (isBed ? 0.68 : 1.05),
-          seatPos[2] - 0.1
+          seatPos[0] - Math.sin(seatYaw) * 0.35,
+          seatPos[1] + (isBed ? 0.68 : 0.95),
+          seatPos[2] - Math.cos(seatYaw) * 0.35
         );
         orbitLookMatrix.current.lookAt(
           camera.position,
@@ -615,7 +648,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
         if (!playersRef.current[key]) {
           playersRef.current[key] = {
             targetPos: pos.current.clone(),
-            targetRot: 0,
+            targetRot: seatYaw,
             isWalking: false,
             isSitting: true,
             isBed,
@@ -623,7 +656,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
           };
         } else {
           playersRef.current[key].targetPos.copy(pos.current);
-          playersRef.current[key].targetRot = 0;
+          playersRef.current[key].targetRot = seatYaw;
           playersRef.current[key].isWalking = false;
           playersRef.current[key].isSitting = true;
           playersRef.current[key].isBed = isBed;
@@ -639,16 +672,16 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       const now = performance.now();
       if (now - lastEmitTime.current >= 66) {
         const posDelta = pos.current.distanceTo(lastEmittedPos.current);
-        const rotDelta = Math.abs(0 - lastEmittedRot.current);
+        const rotDelta = Math.abs(seatYaw - lastEmittedRot.current);
         if (posDelta > 0.01 || rotDelta > 0.01 || !lastEmittedSitting.current) {
           lastEmitTime.current = now;
           lastEmittedPos.current.copy(pos.current);
-          lastEmittedRot.current = 0;
+          lastEmittedRot.current = seatYaw;
           lastEmittedSitting.current = true;
           lastEmittedWalking.current = false;
           onMoveEmit({
             position: [pos.current.x, pos.current.y, pos.current.z],
-            rotation: 0,
+            rotation: seatYaw,
             isWalking: false,
             isSitting: true,
             isBed,
@@ -661,8 +694,15 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     if (wasSeated.current) {
       wasSeated.current = false;
+      const prevId = lastSeatedId.current;
       lastSeatedId.current = null;
-      pos.current.z -= 0.55;
+      if (prevId && prevId.startsWith('okey-seat-')) {
+        // Step slightly outward away from the Okey table when standing up
+        pos.current.x += Math.sin(bodyYaw.current) * 0.48;
+        pos.current.z += Math.cos(bodyYaw.current) * 0.48;
+      } else {
+        pos.current.z -= 0.55;
+      }
       onMoveEmit({
         position: [pos.current.x, pos.current.y, pos.current.z],
         rotation: bodyYaw.current,

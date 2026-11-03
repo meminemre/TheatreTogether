@@ -4,6 +4,22 @@ import { Server, type Socket } from 'socket.io';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import {
+  createShuffledOkeyDeck,
+  decodeOkeyTile,
+  analyzeRackHand,
+  checkTileLayOffOrOkeySwap,
+  isTilePlayableOnTableMelds,
+  computeRoundScores,
+  sortRackTiles
+} from './src/utils/okey101Engine';
+import type {
+  OkeyTableState,
+  OkeySeatState,
+  OkeyTableMeld,
+  OkeySoundType,
+  AvatarConfig
+} from './src/types/cinema';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,7 +28,7 @@ const hasBuiltDist = fs.existsSync(path.resolve(__dirname, 'dist', 'index.html')
 const isProd = !isDevCommand && (process.env.NODE_ENV === 'production' || hasBuiltDist);
 const PORT = Number(process.env.PORT) || 3000;
 
-function sanitizeAvatarConfig(raw: any, fallbackColor: string) {
+function sanitizeAvatarConfig(raw: any, fallbackColor: string): AvatarConfig {
   if (!raw || typeof raw !== 'object') {
     return {
       characterType: 'custom',
@@ -35,18 +51,18 @@ function sanitizeAvatarConfig(raw: any, fallbackColor: string) {
   return {
     characterType: raw.characterType === 'preset' ? 'preset' : 'custom',
     gender: raw.gender === 'female' ? 'female' : 'male',
-    presetId: raw.presetId ? String(raw.presetId).slice(0, 24) : undefined,
-    archetype: String(raw.archetype || 'street_hoodie').slice(0, 24),
+    presetId: raw.presetId ? (String(raw.presetId).slice(0, 24) as any) : undefined,
+    archetype: String(raw.archetype || 'street_hoodie').slice(0, 24) as any,
     outfitStyle: String(raw.outfitStyle || raw.accentColor || '#f4f4f6').slice(0, 24),
     skinTone: String(raw.skinTone || raw.skinColor || '#fcd34d').slice(0, 12),
     skinColor: String(raw.skinColor || raw.skinTone || '#fcd34d').slice(0, 12),
     outfitColor: String(raw.outfitColor || fallbackColor).slice(0, 12),
     accentColor: String(raw.accentColor || raw.outfitStyle || '#f4f4f6').slice(0, 12),
-    hairStyle: String(raw.hairStyle || 'textured_quiff').slice(0, 24),
+    hairStyle: String(raw.hairStyle || 'textured_quiff').slice(0, 24) as any,
     hairColor: String(raw.hairColor || '#1e293b').slice(0, 12),
-    headwear: String(raw.headwear || 'none').slice(0, 24),
-    eyewear: String(raw.eyewear || raw.expression || 'none').slice(0, 24),
-    backBling: String(raw.backBling || 'none').slice(0, 24),
+    headwear: String(raw.headwear || 'none').slice(0, 24) as any,
+    eyewear: String(raw.eyewear || raw.expression || 'none').slice(0, 24) as any,
+    backBling: String(raw.backBling || 'none').slice(0, 24) as any,
     expression: String(raw.expression || raw.eyewear || 'happy').slice(0, 24)
   };
 }
@@ -194,9 +210,10 @@ interface BannedRecord {
 }
 
 const KNOWN_DURATIONS: Record<string, number> = {
-  'aqz-KE-bpKQ': 635,
+  'aqz-KE-bpKQ': 596,
   'qIcTM8WXFjk': 254,
-  'cWGEvYd8y_c': 602,
+  'cWGEvYd8y_c': 567,
+  'R6MlUcmOul8': 734,
   'eRsGyueVLvQ': 888,
   '93tK31YpZfU': 461
 };
@@ -205,12 +222,40 @@ const BOOTSTRAPPED_ADMIN_EMAIL = 'mehmeteminemre19@gmail.com';
 
 async function startServer() {
   const app = express();
+  const allowedOrigin = process.env.CORS_ORIGIN
+    ? process.env.CORS_ORIGIN.includes(',')
+      ? process.env.CORS_ORIGIN.split(',').map((o) => o.trim())
+      : process.env.CORS_ORIGIN.trim()
+    : '*';
+
+  app.use((req, res, next) => {
+    const requestOrigin = req.headers.origin;
+    if (allowedOrigin === '*') {
+      res.setHeader('Access-Control-Allow-Origin', '*');
+    } else if (Array.isArray(allowedOrigin)) {
+      if (requestOrigin && allowedOrigin.includes(requestOrigin)) {
+        res.setHeader('Access-Control-Allow-Origin', requestOrigin);
+      } else if (allowedOrigin[0]) {
+        res.setHeader('Access-Control-Allow-Origin', allowedOrigin[0]);
+      }
+    } else {
+      res.setHeader('Access-Control-Allow-Origin', allowedOrigin);
+    }
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
+
   app.use(express.json());
   const server = http.createServer(app);
 
   const io = new Server(server, {
     cors: {
-      origin: '*',
+      origin: allowedOrigin,
       methods: ['GET', 'POST']
     }
   });
@@ -227,6 +272,496 @@ async function startServer() {
     whitelistedIdentifiers: ['admin', BOOTSTRAPPED_ADMIN_EMAIL],
     lightingMode: 'auto'
   };
+
+  // Shared Auditorium Booth & Lighting State (Synchronized across all clients in the room)
+  let sharedBoothState: {
+    lightingOverride: 'auto' | 'dim' | 'intermission' | 'bright';
+    ltcgiIntensity: number;
+    doorsMode: 'auto' | 'locked_open';
+    autoPlayNext: boolean;
+  } = {
+    lightingOverride: 'auto',
+    ltcgiIntensity: 0.85,
+    doorsMode: 'auto',
+    autoPlayNext: true
+  };
+
+  // ===========================================================================
+  // AUTHORITATIVE TURKISH OKEY 101 (YÜZBİR OKEY) TABLE STATE & AI BOT ENGINE
+  // ===========================================================================
+  const OKEY_BOT_PROFILES = [
+    { name: 'Bot Ahmet', color: '#38bdf8', presetId: 'steve' },
+    { name: 'Bot Zeynep', color: '#f43f5e', presetId: 'alex' },
+    { name: 'Bot Can', color: '#10b981', presetId: 'noob' },
+    { name: 'Bot Elif', color: '#a855f7', presetId: 'cyber' }
+  ];
+
+  let okeyDeck: number[] = [];
+  let okeyBotTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function makeEmptyOkeySeat(idx: number): OkeySeatState {
+    return {
+      seatIndex: idx,
+      playerId: null,
+      username: null,
+      color: '#10b981',
+      isBot: false,
+      rackTileIds: [],
+      discards: [],
+      hasOpened: false,
+      openMode: 'none',
+      openedPoints: 0,
+      penaltyScore: 0,
+      totalScore: 0
+    };
+  }
+
+  function createEmptyOkeySeats(): [OkeySeatState, OkeySeatState, OkeySeatState, OkeySeatState] {
+    return [
+      makeEmptyOkeySeat(0),
+      makeEmptyOkeySeat(1),
+      makeEmptyOkeySeat(2),
+      makeEmptyOkeySeat(3)
+    ];
+  }
+
+  let okeyTableState: OkeyTableState = {
+    status: 'waiting',
+    roundNumber: 0,
+    dealerSeat: 0,
+    indicatorTileId: 0,
+    deckCount: 0,
+    currentTurnSeat: 0,
+    turnPhase: 'waiting',
+    lastDiscardTileId: null,
+    lastDiscardSeat: null,
+    mustUseTakenTileId: null,
+    seats: createEmptyOkeySeats(),
+    tableMelds: [],
+    lastActionText: 'Okey 101 Masası hazır — Oturmak için sandalyeye yaklaşıp [E] tuşuna basın.',
+    lastRoundResult: null,
+    updatedAt: Date.now()
+  };
+
+  function emitOkeyState(soundType?: OkeySoundType) {
+    okeyTableState.updatedAt = Date.now();
+    io.emit('okey:state_updated', okeyTableState);
+    if (soundType) {
+      io.emit('okey:sound', { type: soundType });
+    }
+  }
+
+  function clearBotsIfNoHumansSeated() {
+    const hasHuman = okeyTableState.seats.some((s) => s.playerId && !s.isBot);
+    if (!hasHuman) {
+      if (okeyBotTimer) {
+        clearTimeout(okeyBotTimer);
+        okeyBotTimer = null;
+      }
+      okeyTableState = {
+        status: 'waiting',
+        roundNumber: 0,
+        dealerSeat: 0,
+        indicatorTileId: 0,
+        deckCount: 0,
+        currentTurnSeat: 0,
+        turnPhase: 'waiting',
+        lastDiscardTileId: null,
+        lastDiscardSeat: null,
+        mustUseTakenTileId: null,
+        seats: createEmptyOkeySeats(),
+        tableMelds: [],
+        lastActionText: 'Okey 101 Masası hazır — Oturmak için sandalyeye yaklaşıp [E] tuşuna basın.',
+        lastRoundResult: null,
+        updatedAt: Date.now()
+      };
+    }
+  }
+
+  function startNewOkeyRound(starterSeatIdx?: number) {
+    if (okeyBotTimer) {
+      clearTimeout(okeyBotTimer);
+      okeyBotTimer = null;
+    }
+
+    const allSeated = okeyTableState.seats.every((s) => Boolean(s.playerId));
+    if (!allSeated) return;
+
+    const { deck: fullDeck, indicatorTileId } = createShuffledOkeyDeck();
+
+    const startSeat =
+      typeof starterSeatIdx === 'number'
+        ? starterSeatIdx % 4
+        : okeyTableState.roundNumber % 4;
+
+    // Deal 22 tiles to starter, 21 tiles to the other 3 seats
+    for (let s = 0; s < 4; s++) {
+      const count = s === startSeat ? 22 : 21;
+      const hand = fullDeck.splice(0, count);
+      const seat = okeyTableState.seats[s];
+      seat.rackTileIds = sortRackTiles(hand, indicatorTileId, 'series');
+      seat.discards = [];
+      seat.hasOpened = false;
+      seat.openMode = 'none';
+      seat.openedPoints = 0;
+      seat.penaltyScore = 0;
+      seat.openedThisTurn = false;
+    }
+
+    okeyDeck = fullDeck;
+    okeyTableState.status = 'playing';
+    okeyTableState.roundNumber += 1;
+    okeyTableState.dealerSeat = (startSeat + 3) % 4;
+    okeyTableState.indicatorTileId = indicatorTileId;
+    okeyTableState.deckCount = okeyDeck.length;
+    okeyTableState.currentTurnSeat = startSeat;
+    okeyTableState.turnPhase = 'need_discard';
+    okeyTableState.lastDiscardTileId = null;
+    okeyTableState.lastDiscardSeat = null;
+    okeyTableState.mustUseTakenTileId = null;
+    okeyTableState.tableMelds = [];
+    okeyTableState.lastRoundResult = null;
+    okeyTableState.lastActionText = `El #${okeyTableState.roundNumber} başladı! ${
+      okeyTableState.seats[startSeat].username || 'Oyuncu'
+    } 22 taşla başlıyor (Taş atacak).`;
+
+    emitOkeyState('shuffle_rattle');
+    scheduleBotTurnIfNeeded();
+  }
+
+  function finishOkeyRound(
+    winnerSeatIndex: number | null,
+    finishType: 'normal' | 'elden' | 'okey_discard' | 'deck_empty',
+    winningTileId: number | null = null
+  ) {
+    if (okeyBotTimer) {
+      clearTimeout(okeyBotTimer);
+      okeyBotTimer = null;
+    }
+
+    const effectiveWinner = winnerSeatIndex ?? 0;
+    const deltas = computeRoundScores(okeyTableState, effectiveWinner, finishType);
+
+    for (let s = 0; s < 4; s++) {
+      okeyTableState.seats[s].totalScore += deltas[s];
+    }
+
+    const winnerName =
+      winnerSeatIndex !== null
+        ? okeyTableState.seats[winnerSeatIndex]?.username || 'Oyuncu'
+        : 'Berabere';
+
+    const reasonMap: Record<typeof finishType, string> = {
+      normal: `${winnerName} elini bitirdi!`,
+      elden: `${winnerName} ELDEN BİTTİ! (Rakiplere 2x ceza)`,
+      okey_discard: `${winnerName} OKEY ATARAK BİTTİ! (Rakiplere 2x ceza)`,
+      deck_empty: 'Ortadaki taşlar bitti! El tamamlandı.'
+    };
+
+    okeyTableState.status = 'round_over';
+    okeyTableState.turnPhase = 'round_over';
+    okeyTableState.lastRoundResult = {
+      winnerSeat: effectiveWinner,
+      winnerUsername: winnerName,
+      finishType,
+      winningTileId,
+      scoreDeltas: deltas,
+      summaryText: reasonMap[finishType]
+    };
+    okeyTableState.lastActionText = reasonMap[finishType];
+
+    emitOkeyState('meld_open');
+  }
+
+  function performSeatOpenMelds(seatIndex: number, mode: 'series' | 'pairs'): boolean {
+    const seat = okeyTableState.seats[seatIndex];
+    if (!seat || okeyTableState.status !== 'playing') return false;
+    if (okeyTableState.currentTurnSeat !== seatIndex || okeyTableState.turnPhase !== 'need_discard') {
+      return false;
+    }
+
+    const analysis = analyzeRackHand(seat.rackTileIds, okeyTableState.indicatorTileId);
+
+    if (mode === 'series') {
+      if (seat.openMode === 'pairs') return false;
+      const minRequired = seat.hasOpened ? 1 : 101;
+      if (analysis.seriesMelds.length === 0) return false;
+      if (!seat.hasOpened && analysis.seriesTotalPoints < minRequired) return false;
+
+      const meldedIds = new Set<number>();
+      analysis.seriesMelds.forEach((m) => m.orderedTileIds.forEach((id) => meldedIds.add(id)));
+
+      // Never allow opening all remaining tiles leaving 0 tiles to discard (must keep at least 1 tile to discard)
+      if (seat.rackTileIds.length - meldedIds.size < 1) {
+        if (analysis.seriesMelds.length <= 1) return false;
+      }
+
+      const wasUnopened = !seat.hasOpened;
+      const newMelds: OkeyTableMeld[] = analysis.seriesMelds.map((m, idx) => ({
+        id: `meld-${Date.now()}-${seatIndex}-${idx}`,
+        ownerSeat: seatIndex,
+        type: m.type || 'run',
+        tileIds: m.orderedTileIds,
+        points: m.points
+      }));
+
+      okeyTableState.tableMelds.push(...newMelds);
+      seat.rackTileIds = seat.rackTileIds.filter((id) => !meldedIds.has(id));
+      seat.hasOpened = true;
+      seat.openMode = 'series';
+      seat.openedPoints += analysis.seriesTotalPoints;
+      if (wasUnopened) seat.openedThisTurn = true;
+
+      if (
+        okeyTableState.mustUseTakenTileId !== null &&
+        meldedIds.has(okeyTableState.mustUseTakenTileId)
+      ) {
+        okeyTableState.mustUseTakenTileId = null;
+      }
+
+      okeyTableState.lastActionText = wasUnopened
+        ? `${seat.username} ${analysis.seriesTotalPoints} sayı ile seri el açtı!`
+        : `${seat.username} masaya yeni per açtı (+${analysis.seriesTotalPoints} sayı).`;
+
+      emitOkeyState('meld_open');
+      return true;
+    } else {
+      // Pairs mode
+      if (seat.openMode === 'series') return false;
+      if (!seat.hasOpened && analysis.pairCount < 5) return false;
+      if (analysis.pairMelds.length === 0) return false;
+
+      const meldedIds = new Set<number>();
+      analysis.pairMelds.forEach((pair) => pair.orderedTileIds.forEach((id) => meldedIds.add(id)));
+      if (seat.rackTileIds.length - meldedIds.size < 1) return false;
+
+      const wasUnopened = !seat.hasOpened;
+      const newMelds: OkeyTableMeld[] = analysis.pairMelds.map((pair, idx) => ({
+        id: `pair-${Date.now()}-${seatIndex}-${idx}`,
+        ownerSeat: seatIndex,
+        type: 'pair',
+        tileIds: pair.orderedTileIds,
+        points: pair.points
+      }));
+
+      okeyTableState.tableMelds.push(...newMelds);
+      seat.rackTileIds = seat.rackTileIds.filter((id) => !meldedIds.has(id));
+      seat.hasOpened = true;
+      seat.openMode = 'pairs';
+      seat.openedPoints += analysis.pairCount;
+      if (wasUnopened) seat.openedThisTurn = true;
+
+      if (
+        okeyTableState.mustUseTakenTileId !== null &&
+        meldedIds.has(okeyTableState.mustUseTakenTileId)
+      ) {
+        okeyTableState.mustUseTakenTileId = null;
+      }
+
+      okeyTableState.lastActionText = `${seat.username} ${analysis.pairCount} çift ile el açtı!`;
+      emitOkeyState('meld_open');
+      return true;
+    }
+  }
+
+  function performSeatDiscard(seatIndex: number, tileId: number, wasEldenTurn: boolean = false): boolean {
+    const seat = okeyTableState.seats[seatIndex];
+    if (!seat || okeyTableState.status !== 'playing') return false;
+    if (okeyTableState.currentTurnSeat !== seatIndex || okeyTableState.turnPhase !== 'need_discard') {
+      return false;
+    }
+
+    const idxInRack = seat.rackTileIds.indexOf(tileId);
+    if (idxInRack === -1) return false;
+
+    // If player took from discard (Yandan Aldı) and didn't use that tile in a meld:
+    if (okeyTableState.mustUseTakenTileId !== null) {
+      seat.penaltyScore += 101;
+      okeyTableState.mustUseTakenTileId = null;
+    }
+
+    // Remove tile from rack and push to seat's discard pile
+    seat.rackTileIds.splice(idxInRack, 1);
+    seat.discards.push(tileId);
+    okeyTableState.lastDiscardTileId = tileId;
+    okeyTableState.lastDiscardSeat = seatIndex;
+
+    const decoded = decodeOkeyTile(tileId, okeyTableState.indicatorTileId);
+
+    // Check if player just emptied their rack (WON THE ROUND!)
+    if (seat.rackTileIds.length === 0) {
+      const finishType = decoded.isRealOkey
+        ? 'okey_discard'
+        : wasEldenTurn || seat.openedThisTurn
+        ? 'elden'
+        : 'normal';
+      emitOkeyState('discard_slap');
+      finishOkeyRound(seatIndex, finishType, tileId);
+      return true;
+    }
+
+    seat.openedThisTurn = false;
+
+    // Check İşlek Taş penalty (+101 penalty if discarded tile fits an existing table meld or is Real Okey)
+    let penaltyNote = '';
+    if (decoded.isRealOkey) {
+      seat.penaltyScore += 101;
+      penaltyNote = ' (Okey attığı için +101 ceza!)';
+    } else if (
+      okeyTableState.tableMelds.length > 0 &&
+      isTilePlayableOnTableMelds(tileId, okeyTableState.tableMelds, okeyTableState.indicatorTileId)
+    ) {
+      seat.penaltyScore += 101;
+      penaltyNote = ' (İşlek taş attığı için +101 ceza!)';
+    }
+
+    // Check if deck is empty
+    if (okeyDeck.length === 0) {
+      emitOkeyState('discard_slap');
+      finishOkeyRound(null, 'deck_empty');
+      return true;
+    }
+
+    // Advance turn counter-clockwise: 0 -> 1 -> 2 -> 3 -> 0
+    const nextSeat = (seatIndex + 1) % 4;
+    okeyTableState.currentTurnSeat = nextSeat;
+    okeyTableState.turnPhase = 'need_draw';
+    okeyTableState.lastActionText = `${seat.username} taş attı${penaltyNote}. Sıra: ${
+      okeyTableState.seats[nextSeat].username || `Koltuk ${nextSeat + 1}`
+    }`;
+
+    emitOkeyState('discard_slap');
+    scheduleBotTurnIfNeeded();
+    return true;
+  }
+
+  function scheduleBotTurnIfNeeded() {
+    if (okeyBotTimer) {
+      clearTimeout(okeyBotTimer);
+      okeyBotTimer = null;
+    }
+    if (okeyTableState.status !== 'playing') return;
+
+    const currentSeat = okeyTableState.seats[okeyTableState.currentTurnSeat];
+    if (!currentSeat || !currentSeat.isBot) return;
+
+    okeyBotTimer = setTimeout(() => {
+      if (okeyTableState.status !== 'playing') return;
+      const seatIdx = okeyTableState.currentTurnSeat;
+      const botSeat = okeyTableState.seats[seatIdx];
+      if (!botSeat || !botSeat.isBot) return;
+
+      // Step 1: If bot needs to draw, draw from deck
+      if (okeyTableState.turnPhase === 'need_draw') {
+        if (okeyDeck.length === 0) {
+          finishOkeyRound(null, 'deck_empty');
+          return;
+        }
+        const drawnTile = okeyDeck.shift()!;
+        botSeat.rackTileIds.push(drawnTile);
+        okeyTableState.deckCount = okeyDeck.length;
+        okeyTableState.turnPhase = 'need_discard';
+        okeyTableState.lastActionText = `${botSeat.username} ortadan taş çekti.`;
+        emitOkeyState('draw_clack');
+
+        // Schedule Step 2 (Open melds & discard) after short human-like pause
+        scheduleBotTurnIfNeeded();
+        return;
+      }
+
+      // Step 2: Bot is in 'need_discard' phase
+      const hadOpenedBefore = botSeat.hasOpened;
+      const analysis = analyzeRackHand(botSeat.rackTileIds, okeyTableState.indicatorTileId);
+
+      if (!botSeat.hasOpened) {
+        if (analysis.canOpenSeries) {
+          performSeatOpenMelds(seatIdx, 'series');
+        } else if (analysis.canOpenPairs) {
+          performSeatOpenMelds(seatIdx, 'pairs');
+        }
+      } else if (botSeat.openMode === 'series' && analysis.seriesMelds.length > 0) {
+        performSeatOpenMelds(seatIdx, 'series');
+      }
+
+      // If bot has opened in series mode, try laying off tiles onto table melds (keeping at least 1 tile to discard)
+      if (botSeat.hasOpened && botSeat.openMode === 'series' && botSeat.rackTileIds.length > 1) {
+        for (const tId of [...botSeat.rackTileIds]) {
+          if (botSeat.rackTileIds.length <= 1) break;
+          for (const meld of okeyTableState.tableMelds) {
+            const res = checkTileLayOffOrOkeySwap(tId, meld, okeyTableState.indicatorTileId);
+            if (res.canLayOff && res.newTileIds) {
+              meld.tileIds = res.newTileIds;
+              if (res.newPoints) meld.points = res.newPoints;
+              const idx = botSeat.rackTileIds.indexOf(tId);
+              if (idx !== -1) botSeat.rackTileIds.splice(idx, 1);
+              if (res.swappedOkeyTileId !== undefined) {
+                botSeat.rackTileIds.push(res.swappedOkeyTileId);
+              }
+              break;
+            }
+          }
+        }
+      }
+
+      // Pick best tile to discard (prefer unmelded, non-Okey, non-playable tile)
+      const postAnalysis = analyzeRackHand(botSeat.rackTileIds, okeyTableState.indicatorTileId);
+      const candidates =
+        postAnalysis.unmeldedSeriesTileIds.length > 0
+          ? postAnalysis.unmeldedSeriesTileIds
+          : botSeat.rackTileIds;
+
+      // Sort candidates so non-okey, non-playable tiles come first
+      const sortedCandidates = [...candidates].sort((a, b) => {
+        const da = decodeOkeyTile(a, okeyTableState.indicatorTileId);
+        const db = decodeOkeyTile(b, okeyTableState.indicatorTileId);
+        if (da.isRealOkey !== db.isRealOkey) return da.isRealOkey ? 1 : -1;
+        const pa = isTilePlayableOnTableMelds(a, okeyTableState.tableMelds, okeyTableState.indicatorTileId);
+        const pb = isTilePlayableOnTableMelds(b, okeyTableState.tableMelds, okeyTableState.indicatorTileId);
+        if (pa !== pb) return pa ? 1 : -1;
+        return db.effectiveNumber - da.effectiveNumber;
+      });
+
+      const discardTile = sortedCandidates[0] ?? botSeat.rackTileIds[0];
+      const wasEldenTurn = !hadOpenedBefore && botSeat.hasOpened && botSeat.rackTileIds.length === 1;
+      performSeatDiscard(seatIdx, discardTile, wasEldenTurn);
+    }, 850);
+  }
+
+  function removePlayerFromOkeySeats(socketId: string) {
+    let changed = false;
+    for (const seat of okeyTableState.seats) {
+      if (seat.playerId === socketId) {
+        if (okeyTableState.status === 'playing') {
+          // Convert mid-game disconnected human seat to AI bot so the other 3 players aren't disrupted
+          const profile = OKEY_BOT_PROFILES[seat.seatIndex % OKEY_BOT_PROFILES.length];
+          seat.playerId = `bot-seat-${seat.seatIndex}`;
+          seat.username = `${profile.name} (Oto)`;
+          seat.isBot = true;
+          seat.avatarConfig = sanitizeAvatarConfig(
+            { characterType: 'preset', presetId: profile.presetId, outfitColor: profile.color },
+            profile.color
+          );
+          okeyTableState.lastActionText = `Oyuncu ayrıldı — ${seat.username} koltuğu devraldı.`;
+          changed = true;
+        } else {
+          seat.playerId = null;
+          seat.username = null;
+          seat.isBot = false;
+          seat.rackTileIds = [];
+          seat.discards = [];
+          seat.hasOpened = false;
+          seat.openMode = 'none';
+          seat.openedPoints = 0;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      clearBotsIfNoHumansSeated();
+      emitOkeyState();
+      scheduleBotTurnIfNeeded();
+    }
+  }
 
   // Persistent storage for admin credentials and bans
   const DATA_DIR = path.resolve(__dirname, '.data');
@@ -769,7 +1304,7 @@ async function startServer() {
       videoId: 'aqz-KE-bpKQ',
       title: 'Big Buck Bunny (4K 60fps Blender Open Movie)',
       url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
-      duration: 635,
+      duration: 596,
       addedBy: 'Cinema Bot',
       addedByColor: '#ec4899'
     },
@@ -778,7 +1313,7 @@ async function startServer() {
       videoId: 'cWGEvYd8y_c',
       title: '1980s Retro Drive-In Movie Theater Intro & Countdowns',
       url: 'https://www.youtube.com/watch?v=cWGEvYd8y_c',
-      duration: 602,
+      duration: 567,
       addedBy: 'Cinema Bot',
       addedByColor: '#8b5cf6'
     }
@@ -964,8 +1499,9 @@ async function startServer() {
   }
 
   io.on('connection', (socket: Socket) => {
-    // Send initial server settings on socket connect
+    // Send initial server settings & auditorium booth lighting state on socket connect
     socket.emit('server:settings_updated', serverSettings);
+    socket.emit('booth:state_updated', sharedBoothState);
 
     // 1. User joins or seamlessly reconnects to cinema
     socket.on(
@@ -1133,7 +1669,9 @@ async function startServer() {
           cinemaState: getSyncedCinemaState(),
           queue: videoQueue,
           chatMessages: chatMessages.slice(-50),
-          serverSettings
+          serverSettings,
+          boothState: sharedBoothState,
+          okeyState: okeyTableState
         });
 
         socket.broadcast.emit('player:joined', newPlayer);
@@ -1247,6 +1785,44 @@ async function startServer() {
           io.emit('player-emote', { id: socket.id, emoteName: null });
         }
 
+        // Auto-sync Okey 101 seat when sitting on or standing up from 'okey-seat-0..3'
+        if (player.isSitting && player.seatId && player.seatId.startsWith('okey-seat-')) {
+          const idx = Number(player.seatId.replace('okey-seat-', ''));
+          if (idx >= 0 && idx <= 3) {
+            const targetSeat = okeyTableState.seats[idx];
+            if (targetSeat && (!targetSeat.playerId || targetSeat.isBot || targetSeat.playerId === socket.id)) {
+              // Remove player from any other Okey seat first
+              okeyTableState.seats.forEach((s) => {
+                if (s.playerId === socket.id && s.seatIndex !== idx) {
+                  s.playerId = null;
+                  s.username = null;
+                  s.isBot = false;
+                }
+              });
+              targetSeat.playerId = socket.id;
+              targetSeat.username = player.username;
+              targetSeat.color = player.color;
+              targetSeat.isBot = false;
+              targetSeat.avatarConfig = player.avatarConfig;
+              emitOkeyState();
+
+              if (
+                okeyTableState.status === 'waiting' &&
+                okeyTableState.seats.every((s) => Boolean(s.playerId))
+              ) {
+                startNewOkeyRound(0);
+              } else {
+                scheduleBotTurnIfNeeded();
+              }
+            }
+          }
+        } else if (!player.isSitting || !player.seatId?.startsWith('okey-seat-')) {
+          const wasSeatedAtOkey = okeyTableState.seats.some((s) => s.playerId === socket.id);
+          if (wasSeatedAtOkey) {
+            removePlayerFromOkeySeats(socket.id);
+          }
+        }
+
         socket.broadcast.emit('player:moved', {
           id: socket.id,
           position: player.position,
@@ -1260,6 +1836,218 @@ async function startServer() {
         });
       }
     );
+
+    // =========================================================================
+    // 2b. TURKISH OKEY 101 (YÜZBİR OKEY) MULTIPLAYER & ANTI-GRIEFING HANDLERS
+    // =========================================================================
+    socket.on('okey:sit', (data: { seatIndex: number }) => {
+      const player = players.get(socket.id);
+      if (!player) return;
+      const idx = Number(data?.seatIndex);
+      if (!Number.isInteger(idx) || idx < 0 || idx > 3) return;
+
+      const seat = okeyTableState.seats[idx];
+      if (!seat) return;
+      // Only allow sitting if seat is empty, occupied by a bot, or already held by this socket
+      if (seat.playerId && !seat.isBot && seat.playerId !== socket.id) return;
+
+      okeyTableState.seats.forEach((s) => {
+        if (s.playerId === socket.id && s.seatIndex !== idx) {
+          s.playerId = null;
+          s.username = null;
+          s.isBot = false;
+        }
+      });
+
+      seat.playerId = socket.id;
+      seat.username = player.username;
+      seat.color = player.color;
+      seat.isBot = false;
+      seat.avatarConfig = player.avatarConfig;
+      okeyTableState.lastActionText = `${player.username} Okey 101 masasına oturdu (Koltuk ${idx + 1}).`;
+      emitOkeyState('draw_clack');
+
+      if (
+        okeyTableState.status === 'waiting' &&
+        okeyTableState.seats.every((s) => Boolean(s.playerId))
+      ) {
+        startNewOkeyRound(0);
+      } else {
+        scheduleBotTurnIfNeeded();
+      }
+    });
+
+    socket.on('okey:leave', () => {
+      removePlayerFromOkeySeats(socket.id);
+    });
+
+    socket.on('okey:fill_bots', () => {
+      // Strictly require caller to be seated at the Okey table
+      const callerSeat = okeyTableState.seats.find((s) => s.playerId === socket.id);
+      if (!callerSeat) return;
+
+      okeyTableState.seats.forEach((seat, idx) => {
+        if (!seat.playerId) {
+          const profile = OKEY_BOT_PROFILES[idx % OKEY_BOT_PROFILES.length];
+          seat.playerId = `bot-seat-${idx}`;
+          seat.username = profile.name;
+          seat.color = profile.color;
+          seat.isBot = true;
+          seat.avatarConfig = sanitizeAvatarConfig(
+            {
+              characterType: 'preset',
+              presetId: profile.presetId,
+              outfitColor: profile.color
+            },
+            profile.color
+          );
+        }
+      });
+
+      startNewOkeyRound(callerSeat.seatIndex);
+    });
+
+    socket.on('okey:start_round', () => {
+      const callerSeat = okeyTableState.seats.find((s) => s.playerId === socket.id);
+      if (!callerSeat) return;
+      if (!okeyTableState.seats.every((s) => Boolean(s.playerId))) return;
+      startNewOkeyRound((okeyTableState.roundNumber + 1) % 4);
+    });
+
+    socket.on('okey:reorder_rack', (data: { rackTileIds: number[] }) => {
+      const callerSeat = okeyTableState.seats.find((s) => s.playerId === socket.id);
+      if (!callerSeat || !Array.isArray(data?.rackTileIds)) return;
+
+      // Verify identical multiset of tile IDs so client cannot forge tiles
+      if (data.rackTileIds.length !== callerSeat.rackTileIds.length) return;
+      const currentSorted = [...callerSeat.rackTileIds].sort((a, b) => a - b);
+      const nextSorted = [...data.rackTileIds].sort((a, b) => a - b);
+      for (let i = 0; i < currentSorted.length; i++) {
+        if (currentSorted[i] !== nextSorted[i]) return;
+      }
+
+      callerSeat.rackTileIds = [...data.rackTileIds];
+      emitOkeyState();
+    });
+
+    socket.on('okey:draw_deck', () => {
+      if (okeyTableState.status !== 'playing') return;
+      const turnSeat = okeyTableState.seats[okeyTableState.currentTurnSeat];
+      // Strict anti-griefing check: ONLY the seated active turn player can draw
+      if (!turnSeat || turnSeat.playerId !== socket.id) return;
+      if (okeyTableState.turnPhase !== 'need_draw') return;
+
+      if (okeyDeck.length === 0) {
+        finishOkeyRound(null, 'deck_empty');
+        return;
+      }
+
+      const drawnTile = okeyDeck.shift()!;
+      turnSeat.rackTileIds.push(drawnTile);
+      okeyTableState.deckCount = okeyDeck.length;
+      okeyTableState.turnPhase = 'need_discard';
+      okeyTableState.mustUseTakenTileId = null;
+      okeyTableState.lastActionText = `${turnSeat.username} ortadan taş çekti.`;
+
+      emitOkeyState('draw_clack');
+    });
+
+    socket.on('okey:take_discard', () => {
+      if (okeyTableState.status !== 'playing') return;
+      const turnSeat = okeyTableState.seats[okeyTableState.currentTurnSeat];
+      if (!turnSeat || turnSeat.playerId !== socket.id) return;
+      if (okeyTableState.turnPhase !== 'need_draw') return;
+      if (
+        okeyTableState.lastDiscardTileId === null ||
+        okeyTableState.lastDiscardSeat === null
+      ) {
+        return;
+      }
+
+      const takenTile = okeyTableState.lastDiscardTileId;
+      const prevSeat = okeyTableState.seats[okeyTableState.lastDiscardSeat];
+
+      // Verify player can legally open with this tile (or has already opened)
+      const testHand = [...turnSeat.rackTileIds, takenTile];
+      const testAnalysis = analyzeRackHand(testHand, okeyTableState.indicatorTileId);
+      const canLegallyUse =
+        turnSeat.hasOpened || testAnalysis.canOpenSeries || testAnalysis.canOpenPairs;
+
+      if (!canLegallyUse) {
+        turnSeat.penaltyScore += 101;
+        okeyTableState.lastActionText = `${turnSeat.username} yandan taşı açacak eli olmadan çekmek istedi (+101 ceza)!`;
+        emitOkeyState();
+        return;
+      }
+
+      if (prevSeat && prevSeat.discards.length > 0) {
+        prevSeat.discards.pop();
+      }
+
+      turnSeat.rackTileIds.push(takenTile);
+      okeyTableState.lastDiscardTileId =
+        prevSeat && prevSeat.discards.length > 0
+          ? prevSeat.discards[prevSeat.discards.length - 1]
+          : null;
+      okeyTableState.turnPhase = 'need_discard';
+      okeyTableState.mustUseTakenTileId = turnSeat.hasOpened ? null : takenTile;
+      okeyTableState.lastActionText = `${turnSeat.username} yandan atılan taşı aldı!`;
+
+      emitOkeyState('draw_clack');
+    });
+
+    socket.on('okey:open_melds', (data: { mode: 'series' | 'pairs' }) => {
+      if (okeyTableState.status !== 'playing') return;
+      const turnSeat = okeyTableState.seats[okeyTableState.currentTurnSeat];
+      if (!turnSeat || turnSeat.playerId !== socket.id) return;
+
+      const mode = data?.mode === 'pairs' ? 'pairs' : 'series';
+      const ok = performSeatOpenMelds(turnSeat.seatIndex, mode);
+      if (!ok && !turnSeat.hasOpened) {
+        turnSeat.penaltyScore += 101;
+        okeyTableState.lastActionText = `${turnSeat.username} geçersiz el açma denemesi yaptı (+101 ceza)!`;
+        emitOkeyState();
+      }
+    });
+
+    socket.on('okey:lay_off', (data: { tileId: number; meldId: string }) => {
+      if (okeyTableState.status !== 'playing') return;
+      const turnSeat = okeyTableState.seats[okeyTableState.currentTurnSeat];
+      if (!turnSeat || turnSeat.playerId !== socket.id) return;
+      if (okeyTableState.turnPhase !== 'need_discard' || !turnSeat.hasOpened) return;
+      if (turnSeat.openMode === 'pairs') return; // Pairs openers cannot lay off onto series melds
+      if (turnSeat.rackTileIds.length <= 1) return; // Must keep 1 tile to discard
+
+      const tileId = Number(data?.tileId);
+      const meld = okeyTableState.tableMelds.find((m) => m.id === data?.meldId);
+      if (!meld || !turnSeat.rackTileIds.includes(tileId)) return;
+
+      const check = checkTileLayOffOrOkeySwap(tileId, meld, okeyTableState.indicatorTileId);
+      if (!check.canLayOff || !check.newTileIds) return;
+
+      meld.tileIds = check.newTileIds;
+      if (check.newPoints) meld.points = check.newPoints;
+      const idx = turnSeat.rackTileIds.indexOf(tileId);
+      if (idx !== -1) turnSeat.rackTileIds.splice(idx, 1);
+
+      if (check.swappedOkeyTileId !== undefined) {
+        turnSeat.rackTileIds.push(check.swappedOkeyTileId);
+        okeyTableState.lastActionText = `${turnSeat.username} yerdeki Okey'i gerçek taşıyla değiştirdi!`;
+      } else {
+        okeyTableState.lastActionText = `${turnSeat.username} yerdeki pere taş işledi.`;
+      }
+
+      emitOkeyState('draw_clack');
+    });
+
+    socket.on('okey:discard', (data: { tileId: number }) => {
+      if (okeyTableState.status !== 'playing') return;
+      const turnSeat = okeyTableState.seats[okeyTableState.currentTurnSeat];
+      if (!turnSeat || turnSeat.playerId !== socket.id) return;
+
+      const tileId = Number(data?.tileId);
+      performSeatDiscard(turnSeat.seatIndex, tileId, false);
+    });
 
     // 3. Video state & playback synchronization (Enforces Queue Control Mode)
     socket.on(
@@ -1328,11 +2116,13 @@ async function startServer() {
       if (
         data.videoId === cinemaState.videoId &&
         typeof data.duration === 'number' &&
-        data.duration > 5 &&
-        cinemaState.duration === 0
+        data.duration > 5
       ) {
-        cinemaState.duration = Math.ceil(data.duration);
-        KNOWN_DURATIONS[data.videoId] = cinemaState.duration;
+        const cleanDur = Math.ceil(data.duration);
+        if (cinemaState.duration === 0 || Math.abs(cinemaState.duration - cleanDur) > 2) {
+          cinemaState.duration = cleanDur;
+          KNOWN_DURATIONS[data.videoId] = cleanDur;
+        }
       }
     });
 
@@ -1379,6 +2169,7 @@ async function startServer() {
         cinemaState.pausedAtElapsed = elapsed;
         cinemaState.currentTime = elapsed;
       }
+      cinemaState.serverTime = now;
 
       io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
@@ -1416,6 +2207,12 @@ async function startServer() {
       cinemaState.startedAt = now - target * 1000;
       cinemaState.serverTime = now;
 
+      // Ensure ongoing playback continues counting forward from the seeked point unless an intermission break is active
+      if (!cinemaState.scheduledBreak?.isActive) {
+        cinemaState.playing = true;
+        cinemaState.isPaused = false;
+      }
+
       const synced = getSyncedCinemaState();
       io.emit('media:seek', { targetSeconds: target, cinemaState: synced });
       io.emit('video:updated', { cinemaState: synced });
@@ -1423,6 +2220,48 @@ async function startServer() {
 
     socket.on('media:seek', handleMediaSeek);
     socket.on('video:seek', handleMediaSeek);
+
+    // Synchronize Auditorium Booth & House Lighting State across all connected players
+    socket.on(
+      'booth:update_state',
+      (data: {
+        lightingOverride?: 'auto' | 'dim' | 'intermission' | 'bright';
+        ltcgiIntensity?: number;
+        doorsMode?: 'auto' | 'locked_open';
+        autoPlayNext?: boolean;
+      }) => {
+        const player = players.get(socket.id);
+        if (!canControlMedia(player)) {
+          socket.emit('permission:denied', {
+            message:
+              'Queue Control Mode is set to Staff Only (Admins & Moderators). Only staff can adjust auditorium lights & booth controls.'
+          });
+          return;
+        }
+
+        const validOverrides = ['auto', 'dim', 'intermission', 'bright'] as const;
+        if (data.lightingOverride && validOverrides.includes(data.lightingOverride)) {
+          sharedBoothState.lightingOverride = data.lightingOverride;
+          // Reset server lightingMode to 'auto' so the booth lighting override applies cleanly across all clients
+          if (serverSettings.lightingMode !== 'auto') {
+            serverSettings.lightingMode = 'auto';
+            io.emit('server:lighting_updated', { lightingMode: 'auto' });
+            io.emit('server:settings_updated', serverSettings);
+          }
+        }
+        if (typeof data.ltcgiIntensity === 'number' && Number.isFinite(data.ltcgiIntensity)) {
+          sharedBoothState.ltcgiIntensity = Math.max(0, Math.min(1, data.ltcgiIntensity));
+        }
+        if (data.doorsMode === 'auto' || data.doorsMode === 'locked_open') {
+          sharedBoothState.doorsMode = data.doorsMode;
+        }
+        if (typeof data.autoPlayNext === 'boolean') {
+          sharedBoothState.autoPlayNext = data.autoPlayNext;
+        }
+
+        io.emit('booth:state_updated', sharedBoothState);
+      }
+    );
 
     socket.on(
       'queue:add',
@@ -1531,7 +2370,9 @@ async function startServer() {
           const validModes: CinemaLightingMode[] = ['auto', 'cinema_dim', 'concert_mode', 'maintenance'];
           if (validModes.includes(data.lightingMode)) {
             serverSettings.lightingMode = data.lightingMode;
+            sharedBoothState.lightingOverride = 'auto';
             io.emit('server:lighting_updated', { lightingMode: data.lightingMode });
+            io.emit('booth:state_updated', sharedBoothState);
           }
         }
 
@@ -1563,7 +2404,9 @@ async function startServer() {
       if (!validModes.includes(data.lightingMode)) return;
 
       serverSettings.lightingMode = data.lightingMode;
+      sharedBoothState.lightingOverride = 'auto';
       io.emit('server:lighting_updated', { lightingMode: data.lightingMode });
+      io.emit('booth:state_updated', sharedBoothState);
       io.emit('server:settings_updated', serverSettings);
       broadcastAdminSync();
 
@@ -1633,7 +2476,7 @@ async function startServer() {
         pauseCinemaVideoForBreak();
       }
 
-      io.emit('video:updated', { cinemaState });
+      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
       addAuditLog({
         actorUid: caller.uid,
@@ -1680,7 +2523,7 @@ async function startServer() {
       if (wasActive) {
         resumeCinemaVideoAfterBreak();
       }
-      io.emit('video:updated', { cinemaState });
+      io.emit('video:updated', { cinemaState: getSyncedCinemaState() });
 
       addAuditLog({
         actorUid: caller.uid,
@@ -2144,6 +2987,7 @@ async function startServer() {
 
     // 8. Disconnect
     socket.on('disconnect', () => {
+      removePlayerFromOkeySeats(socket.id);
       const player = players.get(socket.id);
       if (player) {
         players.delete(socket.id);

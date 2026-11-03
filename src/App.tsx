@@ -30,7 +30,9 @@ import {
   DEFAULT_BOOTH_CONTROL_STATE,
   DEFAULT_AVATAR_CONFIG,
   DEFAULT_AUDIO_SETTINGS,
-  TheaterOccupancy
+  TheaterOccupancy,
+  OkeyTableState,
+  OkeySoundType
 } from './types/cinema';
 import { CinemaMap, SEATS_CONFIG } from './components/3d/CinemaMap';
 import { CinemaScreen, localYouTubeMediaController } from './components/3d/CinemaScreen';
@@ -52,6 +54,7 @@ import {
 import { AdminPage } from './components/ui/AdminPage';
 import { ScreenProximityAlert } from './components/ui/ScreenProximityAlert';
 import { LobbyOccupancyBadge } from './components/ui/LobbyOccupancyBadge';
+import { Okey101HudOverlay } from './components/ui/Okey101HudOverlay';
 import { updateCustomUsernameInFirestore } from './firebase';
 import { spatialVoice } from './audio/spatialVoiceEngine';
 import {
@@ -63,6 +66,8 @@ import {
   playPopcornCrunchSound,
   playVideoPlaySound,
   playVideoPauseSound,
+  playOkeySound,
+  setSoundListenerPosition,
   setSoundEffectsMuted,
   setMasterAudioVolume,
   theaterAmbience
@@ -123,6 +128,7 @@ function SpatialVoiceUpdater({
       sittingMap
     );
 
+    setSoundListenerPosition(localPos);
     theaterAmbience.updateProximity(localPos, isWatchOnlyMode);
 
     const isFar = !isWatchOnlyMode && isVideoPlaying && localPos[2] >= -1.0;
@@ -162,7 +168,6 @@ function CinemaLightingController({
   const ambientRef = useRef<THREE.AmbientLight>(null);
   const hemiRef = useRef<THREE.HemisphereLight>(null);
   const dirRef = useRef<THREE.DirectionalLight>(null);
-  const concertTimeRef = useRef(0);
 
   const isVideoPlaying = Boolean(
     cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive
@@ -340,8 +345,8 @@ function CinemaLightingController({
     const dt = Math.min(delta, 0.1);
 
     if (lightingMode === 'concert_mode' && boothOverride === 'auto') {
-      concertTimeRef.current += dt;
-      const t = concertTimeRef.current;
+      // Use epoch time so concert light hues and pulses are 100% synchronized across all connected players
+      const t = Date.now() * 0.001;
 
       const hue1 = (t * 0.15) % 1;
       const hue2 = (hue1 + 0.38) % 1;
@@ -565,6 +570,40 @@ export default function App() {
   const [queue, setQueue] = useState<QueueItem[]>([]);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [isChatFocused, setIsChatFocused] = useState(false);
+
+  const [okeyState, setOkeyState] = useState<OkeyTableState>(() => {
+    const makeSeat = (seatIndex: number) => ({
+      seatIndex,
+      playerId: null,
+      username: null,
+      color: '#10b981',
+      isBot: false,
+      rackTileIds: [],
+      discards: [],
+      hasOpened: false,
+      openMode: 'none' as const,
+      openedPoints: 0,
+      penaltyScore: 0,
+      totalScore: 0
+    });
+    return {
+      status: 'waiting',
+      roundNumber: 0,
+      dealerSeat: 0,
+      currentTurnSeat: 0,
+      turnPhase: 'waiting',
+      indicatorTileId: 0,
+      deckCount: 0,
+      lastDiscardTileId: null,
+      lastDiscardSeat: null,
+      mustUseTakenTileId: null,
+      seats: [makeSeat(0), makeSeat(1), makeSeat(2), makeSeat(3)],
+      tableMelds: [],
+      lastActionText: 'Okey 101 Masası hazır — Oturmak için sandalyeye yaklaşıp [E] tuşuna basın.',
+      lastRoundResult: null,
+      updatedAt: Date.now()
+    };
+  });
 
   const [isMuted, setIsMuted] = useState(false);
   const [micPermission, setMicPermission] = useState<MicPermissionState>(
@@ -809,8 +848,9 @@ export default function App() {
   const handleResyncVideo = useCallback(() => {
     if (socketRef.current && socketRef.current.connected) {
       socketRef.current.emit('video:request_sync');
+    } else {
+      setResyncTrigger((prev) => prev + 1);
     }
-    setResyncTrigger((prev) => prev + 1);
     playVideoPlaySound();
   }, []);
 
@@ -837,6 +877,7 @@ export default function App() {
       let bestDistSq = Infinity;
 
       for (const seat of SEATS_CONFIG) {
+        if (seat.isOkeySeat) continue;
         const occupier = occupiedSeats.current[seat.id];
         if (occupier && occupier !== currentUser?.username) {
           continue;
@@ -881,6 +922,7 @@ export default function App() {
       }
 
       if ((isSeated && !targetSeat) || targetSeat === null) {
+        const wasOkeySeat = Boolean(currentSeat?.isOkeySeat);
         if (isWatchOnlyMode) {
           setIsWatchOnlyMode(false);
           spatialVoice.setWatchOnlyMode(false);
@@ -898,6 +940,9 @@ export default function App() {
           }
         }
         if (socketRef.current) {
+          if (wasOkeySeat) {
+            socketRef.current.emit('okey:leave');
+          }
           socketRef.current.emit('player:move', {
             position: curPos,
             rotation: curRot,
@@ -910,19 +955,20 @@ export default function App() {
         setIsSeated(true);
         setCurrentSeat(targetSeat);
         playSitSound();
+        const seatRot = typeof targetSeat.rotation === 'number' ? targetSeat.rotation : 0;
         const seatPos: [number, number, number] = [
           targetSeat.position[0],
           targetSeat.position[1] + (targetSeat.isBed ? 0.28 : 0.42),
           targetSeat.position[2]
         ];
         sessionCacheRef.current.position = seatPos;
-        sessionCacheRef.current.rotation = 0;
+        sessionCacheRef.current.rotation = seatRot;
         sessionCacheRef.current.isSitting = true;
         sessionCacheRef.current.seatId = targetSeat.id;
         for (const key of ['__local__', selfId, selfIdRef.current]) {
           if (key && playersRef.current[key]) {
             playersRef.current[key].targetPos.set(...seatPos);
-            playersRef.current[key].targetRot = 0;
+            playersRef.current[key].targetRot = seatRot;
             playersRef.current[key].isWalking = false;
             playersRef.current[key].isSitting = true;
             playersRef.current[key].isBed = !!targetSeat.isBed;
@@ -932,16 +978,19 @@ export default function App() {
         if (socketRef.current) {
           socketRef.current.emit('player:move', {
             position: seatPos,
-            rotation: 0,
+            rotation: seatRot,
             isWalking: false,
             isSitting: true,
             isBed: !!targetSeat.isBed,
             seatId: targetSeat.id
           });
+          if (targetSeat.isOkeySeat && typeof targetSeat.okeySeatIndex === 'number') {
+            socketRef.current.emit('okey:sit', { seatIndex: targetSeat.okeySeatIndex });
+          }
         }
       }
     },
-    [isSeated, isWatchOnlyMode, selfId, selfActiveEmote, handleTriggerEmote]
+    [isSeated, currentSeat, isWatchOnlyMode, selfId, selfActiveEmote, handleTriggerEmote]
   );
 
   const handleToggleWatchOnlyMode = useCallback(
@@ -1177,7 +1226,10 @@ export default function App() {
         socketRef.current.disconnect();
       }
 
-      const socketUrl = import.meta.env.VITE_SOCKET_URL || window.location.origin;
+      const socketUrl =
+        import.meta.env.VITE_SOCKET_SERVER_URL ||
+        import.meta.env.VITE_SOCKET_URL ||
+        window.location.origin;
 
       const isSecurePage =
         typeof window !== 'undefined' && window.location.protocol === 'https:';
@@ -1303,6 +1355,8 @@ export default function App() {
           queue: QueueItem[];
           chatMessages: ChatMessage[];
           serverSettings?: ServerSettings;
+          boothState?: Partial<BoothControlState>;
+          okeyState?: OkeyTableState;
           auditLogs?: AuditLogItem[];
           registeredUsers?: RegisteredUserRecord[];
         }) => {
@@ -1382,6 +1436,12 @@ export default function App() {
               setLightingMode(data.serverSettings.lightingMode);
             }
           }
+          if (data.boothState) {
+            setBoothState((prev) => ({ ...prev, ...data.boothState }));
+          }
+          if (data.okeyState) {
+            setOkeyState(data.okeyState);
+          }
           if (data.auditLogs) setAuditLogs(data.auditLogs);
           if (data.registeredUsers) setRegisteredUsers(data.registeredUsers);
           setResyncTrigger((prev) => prev + 1);
@@ -1433,6 +1493,12 @@ export default function App() {
       socket.on('server:lighting_updated', (data: { lightingMode: CinemaLightingMode }) => {
         if (data?.lightingMode) {
           setLightingMode(data.lightingMode);
+        }
+      });
+
+      socket.on('booth:state_updated', (updatedBooth: Partial<BoothControlState>) => {
+        if (updatedBooth) {
+          setBoothState((prev) => ({ ...prev, ...updatedBooth }));
         }
       });
 
@@ -1744,10 +1810,31 @@ export default function App() {
       });
 
       socket.on('video:sync', (data: { cinemaState: CinemaState }) => {
-        setCinemaState({
+        const now = Date.now();
+        const syncedState: CinemaState = {
           ...data.cinemaState,
-          clientReceivedAt: Date.now()
-        });
+          clientReceivedAt: now
+        };
+        setCinemaState(syncedState);
+
+        // Immediately jump local player to the live ongoing server timestamp
+        const liveTarget =
+          syncedState.isPaused || !syncedState.playing
+            ? Math.max(0, syncedState.pausedAtElapsed || syncedState.currentTime || 0)
+            : syncedState.serverTime
+            ? Math.max(0, (syncedState.serverTime - syncedState.startedAt) / 1000)
+            : Math.max(0, syncedState.currentTime || 0);
+        const dur = syncedState.duration || 0;
+        const clampedLive = dur > 5 ? liveTarget % dur : liveTarget;
+        localYouTubeMediaController.seekToImmediately(clampedLive);
+        localYouTubeMediaController.setPlaybackImmediately(
+          Boolean(
+            syncedState.playing &&
+              !syncedState.isPaused &&
+              !syncedState.scheduledBreak?.isActive
+          )
+        );
+        setResyncTrigger((prev) => prev + 1);
       });
 
       socket.on(
@@ -1764,9 +1851,12 @@ export default function App() {
           } else {
             setCinemaState((prev) => ({
               ...prev,
+              playing: prev.scheduledBreak?.isActive ? prev.playing : true,
+              isPaused: prev.scheduledBreak?.isActive ? prev.isPaused : false,
               currentTime: target,
               pausedAtElapsed: target,
               startedAt: now - target * 1000,
+              serverTime: now,
               clientReceivedAt: now
             }));
           }
@@ -1779,6 +1869,18 @@ export default function App() {
 
       socket.on('chat:new_message', (msg: ChatMessage) => {
         setMessages((prev) => [...prev.slice(-70), msg]);
+      });
+
+      socket.on('okey:state_updated', (updatedOkey: OkeyTableState) => {
+        if (updatedOkey) {
+          setOkeyState(updatedOkey);
+        }
+      });
+
+      socket.on('okey:sound', (data: { type: OkeySoundType }) => {
+        if (data?.type) {
+          playOkeySound(data.type);
+        }
       });
     },
     [getNearestAvailableSeat]
@@ -1938,9 +2040,12 @@ export default function App() {
       // 2. Optimistic Local State Update
       setCinemaState((prev) => ({
         ...prev,
+        playing: prev.scheduledBreak?.isActive ? prev.playing : true,
+        isPaused: prev.scheduledBreak?.isActive ? prev.isPaused : false,
         currentTime: cleanTarget,
         pausedAtElapsed: cleanTarget,
         startedAt: now - cleanTarget * 1000,
+        serverTime: now,
         clientReceivedAt: now
       }));
 
@@ -2129,8 +2234,42 @@ export default function App() {
     []
   );
 
+  const handleUpdateBoothState = useCallback(
+    (updates: Partial<BoothControlState>) => {
+      const hasSharedLightingOrRoomUpdate =
+        updates.lightingOverride !== undefined ||
+        updates.ltcgiIntensity !== undefined ||
+        updates.doorsMode !== undefined ||
+        updates.autoPlayNext !== undefined;
+
+      if (
+        hasSharedLightingOrRoomUpdate &&
+        serverSettings.queueControlMode === 'staff_only' &&
+        !isStaff
+      ) {
+        setPermissionBanner(
+          'Salon Işık ve Projeksiyon Kontrolleri şu anda Yalnızca Yetkililer (Staff Only) modundadır.'
+        );
+        return;
+      }
+
+      setBoothState((prev) => ({ ...prev, ...updates }));
+
+      if (hasSharedLightingOrRoomUpdate && socketRef.current && socketRef.current.connected) {
+        socketRef.current.emit('booth:update_state', {
+          lightingOverride: updates.lightingOverride,
+          ltcgiIntensity: updates.ltcgiIntensity,
+          doorsMode: updates.doorsMode,
+          autoPlayNext: updates.autoPlayNext
+        });
+      }
+    },
+    [serverSettings.queueControlMode, isStaff]
+  );
+
   const handleSetLighting = useCallback((mode: CinemaLightingMode) => {
     setLightingMode(mode);
+    setBoothState((prev) => ({ ...prev, lightingOverride: 'auto' }));
     if (socketRef.current && socketRef.current.connected) {
       socketRef.current.emit('admin:set_lighting', { lightingMode: mode });
     }
@@ -2145,6 +2284,11 @@ export default function App() {
   players.forEach((p) => {
     if (p.isSitting && p.seatId) {
       occupiedSeats.current[p.seatId] = p.username;
+    }
+  });
+  okeyState.seats.forEach((s) => {
+    if (s.playerId && !s.isBot && s.username) {
+      occupiedSeats.current[`okey-seat-${s.seatIndex}`] = s.username;
     }
   });
 
@@ -2419,10 +2563,9 @@ export default function App() {
                 isVideoPlaying={Boolean(
                   cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive
                 )}
+                lightingMode={lightingMode}
                 boothState={boothState}
-                onUpdateBoothState={(updates) =>
-                  setBoothState((prev) => ({ ...prev, ...updates }))
-                }
+                onUpdateBoothState={handleUpdateBoothState}
                 cinemaState={cinemaState}
                 queue={queue}
                 onPlayVideo={handlePlayVideo}
@@ -2438,6 +2581,7 @@ export default function App() {
                 }
                 doorsOpenAmountRef={doorsOpenAmountRef}
                 occupancy={occupancy}
+                okeyState={okeyState}
               />
 
               <CinemaScreen
@@ -2537,6 +2681,29 @@ export default function App() {
             occupancy={occupancy}
             isInLobby={isInLobby && !isWatchOnlyMode}
           />
+
+          {/* Turkish Okey 101 Tabletop HUD Overlay (Rendered when seated at an Okey 101 chair) */}
+          {isSeated &&
+            currentSeat?.isOkeySeat &&
+            typeof currentSeat.okeySeatIndex === 'number' && (
+              <Okey101HudOverlay
+                okeyState={okeyState}
+                mySeatIndex={currentSeat.okeySeatIndex}
+                onDrawDeck={() => socketRef.current?.emit('okey:draw_deck')}
+                onTakeDiscard={() => socketRef.current?.emit('okey:take_discard')}
+                onOpenMelds={(mode) => socketRef.current?.emit('okey:open_melds', { mode })}
+                onDiscardTile={(tileId) => socketRef.current?.emit('okey:discard', { tileId })}
+                onLayOffTile={(tileId, meldId) =>
+                  socketRef.current?.emit('okey:lay_off', { tileId, meldId })
+                }
+                onReorderRack={(rackTileIds) =>
+                  socketRef.current?.emit('okey:reorder_rack', { rackTileIds })
+                }
+                onFillBots={() => socketRef.current?.emit('okey:fill_bots')}
+                onStartRound={() => socketRef.current?.emit('okey:start_round')}
+                onLeaveTable={() => handleSitToggle(null)}
+              />
+            )}
 
           {/* Fortnite-Style Radial Emote & Dance Wheel ([B] Key or Mobile 💃 Button) */}
           <EmojiReactionRadialMenu
@@ -2801,9 +2968,7 @@ export default function App() {
             videoVolume={audioSettings.videoVolume ?? 1.0}
             onChangeVideoVolume={(vol) => handleUpdateAudioSettings({ videoVolume: vol })}
             boothState={boothState}
-            onUpdateBoothState={(updates) =>
-              setBoothState((prev) => ({ ...prev, ...updates }))
-            }
+            onUpdateBoothState={handleUpdateBoothState}
             onResyncVideo={handleResyncVideo}
             onSeekVideo={handleSeekVideo}
             onPlayVideo={handlePlayVideo}

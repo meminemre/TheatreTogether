@@ -310,8 +310,71 @@ export interface SeatInfo {
   position: [number, number, number];
   rotation: number;
   isBed?: boolean;
+  isOkeySeat?: boolean;
+  okeySeatIndex?: number; // 0: South, 1: East, 2: North, 3: West
   label?: string;
   occupiedBy?: string;
+}
+
+export type OkeyTileColor = 'red' | 'black' | 'blue' | 'yellow';
+
+export type OkeyMeldType = 'run' | 'group' | 'pair';
+
+export interface OkeyTableMeld {
+  id: string;
+  ownerSeat: number; // 0..3
+  type: OkeyMeldType;
+  tileIds: number[]; // Compact tile IDs 0..105 in display order
+  points: number;
+}
+
+export interface OkeySeatState {
+  seatIndex: number; // 0: South, 1: East, 2: North, 3: West
+  playerId: string | null; // socket.id or 'bot-0'..'bot-3'
+  uid?: string;
+  username: string | null;
+  color: string;
+  isBot: boolean;
+  avatarConfig?: AvatarConfig;
+  rackTileIds: number[]; // Visible in 3D on the wooden Istaka rack for external spectators
+  discards: number[]; // Corner discard pile (top tile is last element)
+  hasOpened: boolean;
+  openMode: 'none' | 'series' | 'pairs';
+  openedPoints: number;
+  penaltyScore: number; // Accumulated penalty points (+101 penalties)
+  totalScore: number; // Total score across rounds (lowest wins)
+  openedThisTurn?: boolean;
+}
+
+export type OkeyTurnPhase = 'waiting' | 'need_draw' | 'need_discard' | 'round_over';
+
+export type OkeySoundType = 'discard_slap' | 'draw_clack' | 'meld_open' | 'shuffle_rattle';
+
+export interface OkeyRoundResult {
+  winnerSeat: number;
+  winnerUsername: string;
+  finishType: 'normal' | 'elden' | 'okey_discard' | 'deck_empty';
+  winningTileId: number | null;
+  scoreDeltas: [number, number, number, number];
+  summaryText: string;
+}
+
+export interface OkeyTableState {
+  status: 'waiting' | 'playing' | 'round_over';
+  roundNumber: number;
+  dealerSeat: number;
+  currentTurnSeat: number;
+  turnPhase: OkeyTurnPhase;
+  indicatorTileId: number;
+  deckCount: number;
+  lastDiscardTileId: number | null;
+  lastDiscardSeat: number | null;
+  mustUseTakenTileId: number | null;
+  seats: [OkeySeatState, OkeySeatState, OkeySeatState, OkeySeatState];
+  tableMelds: OkeyTableMeld[];
+  lastActionText: string;
+  lastRoundResult: OkeyRoundResult | null;
+  updatedAt: number;
 }
 
 export interface AuditLogItem {
@@ -361,3 +424,4 @@ export interface BannedRecord {
   bannedByUid: string;
   bannedAt: number;
 }
+

@@ -13,8 +13,10 @@ import {
 } from '../../utils/proceduralTextures';
 import {
   BoothControlState,
+  CinemaLightingMode,
   CinemaState,
   MutablePlayerTarget,
+  OkeyTableState,
   QueueItem,
   SeatInfo,
   SideDoorsMode,
@@ -23,6 +25,11 @@ import {
 } from '../../types/cinema';
 import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
 import { playSitSound } from '../../audio/soundEffects';
+import {
+  Okey101Table3D,
+  OKEY_SEATS_CONFIG,
+  OKEY_TABLE_WORLD_POS
+} from './Okey101Table3D';
 
 // Interactive popcorn bucket position on the Concession & Ticket Stand on the left lobby side (facing +X inward toward center walkway)
 export const POPCORN_BUCKET_WORLD_POS: [number, number, number] = [-10.1, 1.3, 12.25];
@@ -204,6 +211,7 @@ interface CinemaMapProps {
   selfId?: string;
   playersRef?: React.MutableRefObject<Record<string, MutablePlayerTarget>>;
   isVideoPlaying?: boolean;
+  lightingMode?: CinemaLightingMode;
   boothState?: BoothControlState;
   onUpdateBoothState?: (updates: Partial<BoothControlState>) => void;
   cinemaState?: CinemaState;
@@ -215,6 +223,7 @@ interface CinemaMapProps {
   onTriggerBreak5m?: () => void;
   doorsOpenAmountRef?: React.MutableRefObject<number>;
   occupancy?: TheaterOccupancy;
+  okeyState?: OkeyTableState;
 }
 
 /**
@@ -334,6 +343,12 @@ export function checkPlayerCollision(x: number, z: number, currentY = 0): boolea
     if (x >= -13.8 && x <= -9.8 && z >= 10.0 && z <= 17.0) {
       return false;
     }
+    // Collide with Right-Side Okey 101 Table Center (X = 10.4, Z = 13.5, radius 0.88m)
+    if (
+      Math.hypot(x - OKEY_TABLE_WORLD_POS[0], z - OKEY_TABLE_WORLD_POS[2]) < 0.88
+    ) {
+      return false;
+    }
     return true;
   }
 
@@ -436,8 +451,13 @@ TIERS.forEach((t) => {
   });
 });
 
-const STADIUM_RECLINER_SEATS = SEATS_CONFIG.filter((s) => !s.isBed);
+const STADIUM_RECLINER_SEATS = SEATS_CONFIG.filter((s) => !s.isBed && !s.isOkeySeat);
 const CINEMA_BED_SEATS = SEATS_CONFIG.filter((s) => s.isBed);
+
+// 4. Populate 4 Turkish Café Okey 101 Table Chairs in the Lobby opposite the Popcorn Stand
+OKEY_SEATS_CONFIG.forEach((oSeat) => {
+  SEATS_CONFIG.push(oSeat);
+});
 
 // Recessed Ceiling Spotlight Grid Coordinates in the Grand Lobby (Z > 0)
 const LOBBY_SPOTLIGHT_GRID: [number, number][] = [
@@ -517,6 +537,7 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
   currentSeatId,
   playersRef,
   isVideoPlaying = false,
+  lightingMode = 'auto',
   boothState,
   onUpdateBoothState,
   cinemaState,
@@ -527,7 +548,8 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
   onTogglePlayback,
   onTriggerBreak5m,
   doorsOpenAmountRef,
-  occupancy
+  occupancy,
+  okeyState
 }) => {
   const { camera, gl } = useThree();
 
@@ -841,26 +863,38 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
       rightEntranceRightLeafRef.current.rotation.y = -rightDoorOpenAngleRef.current;
     }
 
-    // 2. Automated House / Sconce Lights inside the Auditorium
+    // 2. Automated & Synchronized House / Sconce Lights inside the Auditorium
     const override = boothState?.lightingOverride ?? 'auto';
-    let targetHouseIntensity = 0.65;
-    if (override === 'dim') {
-      targetHouseIntensity = 0.02;
-    } else if (override === 'intermission') {
-      targetHouseIntensity = 0.65;
-    } else if (override === 'bright') {
-      targetHouseIntensity = 1.35;
+    if (override === 'auto' && lightingMode === 'concert_mode') {
+      if (sconceGlowMatRef.current) {
+        const t = Date.now() * 0.001;
+        const hue = (t * 0.15) % 1;
+        sconceGlowMatRef.current.color.setHSL(hue, 0.95, 0.58);
+      }
     } else {
-      targetHouseIntensity = isVideoPlaying ? 0.02 : 0.65;
-    }
+      let targetHouseIntensity = 0.65;
+      if (override === 'dim') {
+        targetHouseIntensity = 0.02;
+      } else if (override === 'intermission') {
+        targetHouseIntensity = 0.65;
+      } else if (override === 'bright') {
+        targetHouseIntensity = 1.35;
+      } else if (lightingMode === 'cinema_dim') {
+        targetHouseIntensity = 0.08;
+      } else if (lightingMode === 'maintenance') {
+        targetHouseIntensity = 1.35;
+      } else {
+        targetHouseIntensity = isVideoPlaying ? 0.02 : 0.65;
+      }
 
-    if (sconceGlowMatRef.current) {
-      const glowScalar = THREE.MathUtils.clamp(targetHouseIntensity / 0.65, 0.08, 1.0);
-      sconceGlowMatRef.current.color.setRGB(
-        0.99 * glowScalar,
-        0.92 * glowScalar,
-        0.52 * glowScalar
-      );
+      if (sconceGlowMatRef.current) {
+        const glowScalar = THREE.MathUtils.clamp(targetHouseIntensity / 0.65, 0.08, 1.0);
+        sconceGlowMatRef.current.color.setRGB(
+          0.99 * glowScalar,
+          0.92 * glowScalar,
+          0.52 * glowScalar
+        );
+      }
     }
 
     // 3. Crosshair Raycast onto Sloped Projection Booth Console ([0, 8.76, -2.63], rotX = 0.24)
@@ -1857,6 +1891,17 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
           </mesh>
         </group>
       </group>
+
+      {/* ========================================================================= */}
+      {/* 3B. TURKISH "OKEY 101" 4-PLAYER TABLETOP GAME ZONE (OPPOSITE POPCORN)     */}
+      {/* ========================================================================= */}
+      {okeyState && (
+        <Okey101Table3D
+          okeyState={okeyState}
+          currentSeatId={currentSeatId}
+          onSelectOkeySeat={onSeatSelect}
+        />
+      )}
 
       {/* ========================================================================= */}
       {/* 4. 4 ILLUMINATED MOVIE POSTER LIGHTBOXES ON LOBBY SIDE WALLS              */}

@@ -17,7 +17,7 @@ export const DIRECT_CORS_VIDEO_STREAMS: Record<string, string> = {
   eRsGyueVLvQ: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/Sintel.mp4',
   'aqz-KE-bpKQ': 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/BigBuckBunny.mp4',
   R6MlUcmOul8: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/TearsOfSteel.mp4',
-  cWGEvYd8y_c: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4'
+  cWGEvYd8y_c: 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/WhatCarCanYouGetForAGrand.mp4'
 };
 
 export const PRESET_VIDEOS: PresetVideo[] = [
@@ -37,7 +37,7 @@ export const PRESET_VIDEOS: PresetVideo[] = [
     videoId: 'aqz-KE-bpKQ',
     url: 'https://www.youtube.com/watch?v=aqz-KE-bpKQ',
     directStreamUrl: DIRECT_CORS_VIDEO_STREAMS['aqz-KE-bpKQ'],
-    duration: 635
+    duration: 596
   },
   {
     id: 'preset-tos',
@@ -71,7 +71,7 @@ export const PRESET_VIDEOS: PresetVideo[] = [
     videoId: 'cWGEvYd8y_c',
     url: 'https://www.youtube.com/watch?v=cWGEvYd8y_c',
     directStreamUrl: DIRECT_CORS_VIDEO_STREAMS['cWGEvYd8y_c'],
-    duration: 602
+    duration: 567
   },
   {
     id: 'preset-gmod',

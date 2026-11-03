@@ -1,7 +1,16 @@
 {
   "name": "theatretogether",
-  "private": true,
+  "private": false,
   "version": "1.0.0",
+  "license": "MIT",
+  "keywords": [
+    "webgl",
+    "threejs",
+    "react-three-fiber",
+    "multiplayer-cinema",
+    "webrtc",
+    "okey-101"
+  ],
   "type": "module",
   "scripts": {
     "dev": "tsx server.ts",

@@ -158,6 +158,8 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   const [liveDuration, setLiveDuration] = useState<number>(cinemaState.duration || 0);
   const [isScrubbing, setIsScrubbing] = useState<boolean>(false);
   const [scrubPreviewTime, setScrubPreviewTime] = useState<number>(0);
+  const isPointerDownRef = useRef<boolean>(false);
+  const scrubPreviewRef = useRef<number>(0);
   const [hoverTimePreview, setHoverTimePreview] = useState<{
     seconds: number;
     percent: number;
@@ -168,6 +170,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) {
+      isPointerDownRef.current = false;
       setIsScrubbing(false);
       setHoverTimePreview(null);
       setIsEditingJumpTime(false);
@@ -176,7 +179,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
 
     const pollPlaybackProgress = () => {
       const progress = localYouTubeMediaController.getPlaybackProgress(cinemaState);
-      if (!isScrubbing) {
+      if (!isPointerDownRef.current && !isScrubbing) {
         setLiveCurrentTime(progress.currentTime);
       }
       if (progress.duration > 0) {
@@ -237,6 +240,8 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   const showHoursFormat = effectiveDuration >= 3600;
 
   const commitSeekTo = (targetSec: number) => {
+    isPointerDownRef.current = false;
+    setIsScrubbing(false);
     if (!canModifyQueue) {
       triggerStaffOnlyBanner();
       return;
@@ -244,6 +249,7 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
     const clamped = Math.max(0, Math.min(effectiveDuration, Math.floor(targetSec)));
     setLiveCurrentTime(clamped);
     setScrubPreviewTime(clamped);
+    scrubPreviewRef.current = clamped;
     if (onSeekVideo) {
       onSeekVideo(clamped);
     } else {
@@ -890,12 +896,14 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      isPointerDownRef.current = false;
+                      setIsScrubbing(false);
                       onResyncVideo();
-                      setSuccessMsg('Video sunucu zamanıyla senkronize edildi');
+                      setSuccessMsg('Video canlı sunucu süresiyle senkronize edildi');
                       setTimeout(() => setSuccessMsg(''), 2000);
                     }}
                     className="h-[36px] px-2.5 rounded-[8px] bg-[#0c0c0e] border border-white/[0.08] text-[#f4f4f6] hover:bg-white/[0.06] flex items-center gap-1.5 text-xs font-medium transition cursor-pointer"
-                    title="Videoyu Senkronize Et [R]"
+                    title="Videoyu Canlı Süreye Senkronize Et [R]"
                   >
                     <RefreshCw className="w-3.5 h-3.5 text-[#10b981]" />
                     <span>Resync</span>
@@ -1048,28 +1056,36 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                   step={1}
                   value={Math.floor(displayedTime)}
                   disabled={!canModifyQueue}
-                  onMouseDown={() => {
+                  onPointerDown={() => {
+                    isPointerDownRef.current = true;
                     setIsScrubbing(true);
                     setScrubPreviewTime(displayedTime);
-                  }}
-                  onTouchStart={() => {
-                    setIsScrubbing(true);
-                    setScrubPreviewTime(displayedTime);
+                    scrubPreviewRef.current = displayedTime;
                   }}
                   onChange={(e) => {
                     const nextVal = Number(e.target.value);
-                    setIsScrubbing(true);
                     setScrubPreviewTime(nextVal);
+                    scrubPreviewRef.current = nextVal;
+                    if (isPointerDownRef.current) {
+                      setIsScrubbing(true);
+                    } else {
+                      commitSeekTo(nextVal);
+                    }
                   }}
-                  onMouseUp={(e) => {
+                  onPointerUp={(e) => {
+                    if (!isPointerDownRef.current && !isScrubbing) return;
                     const finalVal = Number((e.target as HTMLInputElement).value);
-                    setIsScrubbing(false);
                     commitSeekTo(finalVal);
                   }}
-                  onTouchEnd={(e) => {
-                    const finalVal = Number((e.target as HTMLInputElement).value);
-                    setIsScrubbing(false);
-                    commitSeekTo(finalVal);
+                  onPointerCancel={() => {
+                    if (isPointerDownRef.current || isScrubbing) {
+                      commitSeekTo(scrubPreviewRef.current);
+                    }
+                  }}
+                  onBlur={() => {
+                    if (isPointerDownRef.current || isScrubbing) {
+                      commitSeekTo(scrubPreviewRef.current);
+                    }
                   }}
                   onKeyUp={(e) => {
                     if (

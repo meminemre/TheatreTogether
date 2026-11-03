@@ -449,7 +449,175 @@ export const playPopcornCrunchSound = () => {
 };
 
 /**
- * 9. Theater Area Ambience Manager (Background noise disabled for clean cinema audio)
+ * 9. Procedural Melamine & Wood Audio Synthesizer for Turkish Okey 101 Table
+ * Zero external audio files, zero server overhead, with 3D Lobby Spatial Proximity Attenuation.
+ */
+export const OKEY_TABLE_SOUND_WORLD_POS: [number, number, number] = [10.4, 0, 13.5];
+
+let currentListenerPos: [number, number, number] = [0, 0, 19.5];
+
+export const setSoundListenerPosition = (pos: [number, number, number]) => {
+  currentListenerPos = [pos[0], pos[1], pos[2]];
+};
+
+function getOkeySpatialAttenuation(overridePos?: [number, number, number]): number {
+  const pos = overridePos || currentListenerPos;
+  // Players inside the Cinema Auditorium (Z < 0) hear 0% of the Okey table sounds so movie audio is never disturbed
+  if (pos[2] < 0) {
+    return 0;
+  }
+  const dist = Math.hypot(
+    pos[0] - OKEY_TABLE_SOUND_WORLD_POS[0],
+    pos[2] - OKEY_TABLE_SOUND_WORLD_POS[2]
+  );
+  // Seated players and spectators within 6m hear crisp melamine tile clacks clearly
+  if (dist <= 6.0) {
+    return 1.0 - (dist / 6.0) * 0.22;
+  }
+  // Smooth lobby attenuation beyond 6m up to 22m
+  if (dist >= 22.0) {
+    return 0;
+  }
+  const t = (dist - 6.0) / 16.0;
+  return 0.78 * Math.pow(1 - t, 1.85);
+}
+
+function triggerSingleMelamineClack(
+  ctx: AudioContext,
+  startTime: number,
+  spatialGain: number,
+  pitchScale = 1.0,
+  volumeScale = 1.0
+) {
+  const noiseDur = 0.025;
+  const noiseLen = Math.max(1, Math.floor(ctx.sampleRate * noiseDur));
+  const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
+  const data = noiseBuf.getChannelData(0);
+  for (let i = 0; i < noiseLen; i++) {
+    const sec = i / ctx.sampleRate;
+    data[i] = (Math.random() * 2 - 1) * Math.exp(-sec * 135);
+  }
+
+  const noiseSrc = ctx.createBufferSource();
+  noiseSrc.buffer = noiseBuf;
+
+  const bandpass = ctx.createBiquadFilter();
+  bandpass.type = 'bandpass';
+  bandpass.frequency.setValueAtTime(2900 * pitchScale, startTime);
+  bandpass.Q.setValueAtTime(3.8, startTime);
+
+  const noiseGain = ctx.createGain();
+  noiseGain.gain.setValueAtTime(0.32 * spatialGain * volumeScale, startTime);
+  noiseGain.gain.exponentialRampToValueAtTime(0.0008, startTime + noiseDur);
+
+  noiseSrc.connect(bandpass);
+  bandpass.connect(noiseGain);
+  noiseGain.connect(getMasterGainNode(ctx));
+  noiseSrc.start(startTime);
+
+  // High-density melamine sine ping (1200Hz -> 400Hz over 0.02s)
+  const osc = ctx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(1200 * pitchScale, startTime);
+  osc.frequency.exponentialRampToValueAtTime(400 * pitchScale, startTime + 0.02);
+
+  const oscGain = ctx.createGain();
+  oscGain.gain.setValueAtTime(0.24 * spatialGain * volumeScale, startTime);
+  oscGain.gain.exponentialRampToValueAtTime(0.0008, startTime + 0.022);
+
+  osc.connect(oscGain);
+  oscGain.connect(getMasterGainNode(ctx));
+  osc.start(startTime);
+  osc.stop(startTime + 0.024);
+}
+
+export const playOkeySound = (
+  type: 'discard_slap' | 'draw_clack' | 'meld_open' | 'shuffle_rattle',
+  listenerPos?: [number, number, number]
+) => {
+  const spatialGain = getOkeySpatialAttenuation(listenerPos);
+  if (spatialGain <= 0.005) return;
+
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+
+  if (type === 'discard_slap') {
+    // 1. Classic Loud "Şak!" Tile Discard onto Table Corner:
+    // Crisp short white-noise burst (duration: 0.045s, BiquadFilterNode bandpass at 1800Hz, Q: 3.5)
+    const noiseDur = 0.045;
+    const noiseLen = Math.max(1, Math.floor(ctx.sampleRate * noiseDur));
+    const noiseBuf = ctx.createBuffer(1, noiseLen, ctx.sampleRate);
+    const data = noiseBuf.getChannelData(0);
+    for (let i = 0; i < noiseLen; i++) {
+      const sec = i / ctx.sampleRate;
+      data[i] = (Math.random() * 2 - 1) * Math.exp(-sec * 85);
+    }
+
+    const noiseSrc = ctx.createBufferSource();
+    noiseSrc.buffer = noiseBuf;
+
+    const bandpass = ctx.createBiquadFilter();
+    bandpass.type = 'bandpass';
+    bandpass.frequency.setValueAtTime(1800, now);
+    bandpass.Q.setValueAtTime(3.5, now);
+
+    const noiseGain = ctx.createGain();
+    noiseGain.gain.setValueAtTime(0.55 * spatialGain, now);
+    noiseGain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
+
+    noiseSrc.connect(bandpass);
+    bandpass.connect(noiseGain);
+    noiseGain.connect(getMasterGainNode(ctx));
+    noiseSrc.start(now);
+
+    // Punchy wooden-table resonant thud (OscillatorNode triangle wave dropping rapidly from 260Hz to 65Hz over 0.06s)
+    const thudOsc = ctx.createOscillator();
+    thudOsc.type = 'triangle';
+    thudOsc.frequency.setValueAtTime(260, now);
+    thudOsc.frequency.exponentialRampToValueAtTime(65, now + 0.06);
+
+    const thudGain = ctx.createGain();
+    thudGain.gain.setValueAtTime(0.48 * spatialGain, now);
+    thudGain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+
+    thudOsc.connect(thudGain);
+    thudGain.connect(getMasterGainNode(ctx));
+    thudOsc.start(now);
+    thudOsc.stop(now + 0.068);
+    return;
+  }
+
+  if (type === 'draw_clack') {
+    // 2. Crisp Melamine Tile Draw / Rack Click
+    triggerSingleMelamineClack(ctx, now, spatialGain, 1.0, 1.0);
+    return;
+  }
+
+  if (type === 'meld_open') {
+    // 3. Rapid Cascade Clack When Opening 101 / Pairs onto Felt (5 clacks 35ms apart with ±8% pitch variation)
+    for (let i = 0; i < 5; i++) {
+      const offset = i * 0.035;
+      const pitchVar = 0.92 + Math.random() * 0.16;
+      triggerSingleMelamineClack(ctx, now + offset, spatialGain, pitchVar, 0.95);
+    }
+    return;
+  }
+
+  if (type === 'shuffle_rattle') {
+    // 4. Tile Mixing at Round Start (0.6-second rhythmic cluster of randomized low-volume melamine clicks)
+    const clickCount = 14;
+    for (let i = 0; i < clickCount; i++) {
+      const offset = (i / clickCount) * 0.56 + Math.random() * 0.025;
+      const pitchVar = 0.86 + Math.random() * 0.28;
+      const env = Math.sin(((i + 0.5) / clickCount) * Math.PI);
+      triggerSingleMelamineClack(ctx, now + offset, spatialGain, pitchVar, 0.55 * env);
+    }
+  }
+};
+
+/**
+ * 10. Theater Area Ambience Manager (Background noise disabled for clean cinema audio)
  */
 class TheaterAmbienceManager {
   public start() {
@@ -457,10 +625,10 @@ class TheaterAmbienceManager {
   }
 
   public updateProximity(
-    _playerPos: [number, number, number],
+    playerPos: [number, number, number],
     _isWatchOnlyMode = false
   ) {
-    // Intentionally silent — no background static or projector hum noise
+    setSoundListenerPosition(playerPos);
   }
 
   public stop() {
@@ -469,3 +637,4 @@ class TheaterAmbienceManager {
 }
 
 export const theaterAmbience = new TheaterAmbienceManager();
+

@@ -94,7 +94,7 @@ class LocalYouTubeMediaController {
 
   public seekToImmediately(targetSeconds: number) {
     const cleanSec = Math.max(0, Number.isFinite(targetSeconds) ? targetSeconds : 0);
-    if (this.videoEl && this.videoEl.src) {
+    if (this.videoEl && this.videoEl.getAttribute('src')) {
       try {
         const dur = Number(this.videoEl.duration) || 0;
         this.videoEl.currentTime =
@@ -117,7 +117,7 @@ class LocalYouTubeMediaController {
     let cur = -1;
     let dur = 0;
 
-    if (this.videoEl && this.videoEl.src) {
+    if (this.videoEl && this.videoEl.getAttribute('src')) {
       try {
         const vCur = Number(this.videoEl.currentTime);
         const vDur = Number(this.videoEl.duration);
@@ -140,9 +140,13 @@ class LocalYouTubeMediaController {
     if (cur < 0 && fallbackState) {
       if (fallbackState.isPaused || !fallbackState.playing) {
         cur = Math.max(0, fallbackState.pausedAtElapsed || fallbackState.currentTime || 0);
-      } else if (fallbackState.clientReceivedAt) {
+      } else if (fallbackState.serverTime && fallbackState.clientReceivedAt) {
+        const clockOffset = fallbackState.clientReceivedAt - fallbackState.serverTime;
+        const estimatedServerNow = Date.now() - clockOffset;
+        cur = Math.max(0, (estimatedServerNow - fallbackState.startedAt) / 1000);
+      } else if (fallbackState.clientReceivedAt && typeof fallbackState.currentTime === 'number') {
         const delta = Math.max(0, (Date.now() - fallbackState.clientReceivedAt) / 1000);
-        cur = Math.max(0, (fallbackState.currentTime || 0) + delta);
+        cur = Math.max(0, fallbackState.currentTime + delta);
       } else {
         cur = Math.max(0, (Date.now() - fallbackState.startedAt) / 1000);
       }
@@ -665,15 +669,14 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     let rawElapsed = 0;
     if (state.isPaused || !state.playing) {
       rawElapsed = Math.max(0, state.pausedAtElapsed || state.currentTime || 0);
-    } else if (state.clientReceivedAt) {
+    } else if (state.serverTime && state.clientReceivedAt) {
+      // Calculate live ongoing elapsed time directly from startedAt using clock offset
+      const clockOffset = state.clientReceivedAt - state.serverTime;
+      const estimatedServerNow = Date.now() - clockOffset;
+      rawElapsed = Math.max(0, (estimatedServerNow - state.startedAt) / 1000);
+    } else if (state.clientReceivedAt && typeof state.currentTime === 'number') {
       const localDeltaSec = Math.max(0, (Date.now() - state.clientReceivedAt) / 1000);
-      const baseElapsed =
-        typeof state.currentTime === 'number' && state.currentTime >= 0
-          ? state.currentTime
-          : state.serverTime
-          ? Math.max(0, (state.serverTime - state.startedAt) / 1000)
-          : 0;
-      rawElapsed = Math.max(0, baseElapsed + localDeltaSec);
+      rawElapsed = Math.max(0, state.currentTime + localDeltaSec);
     } else if (state.serverTime) {
       rawElapsed = Math.max(0, (state.serverTime - state.startedAt) / 1000);
     } else {
@@ -710,8 +713,6 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
 
   // Attach offscreen HTMLVideoElement to LocalYouTubeMediaController & bind lifecycle listeners
   useEffect(() => {
-    localYouTubeMediaController.attachVideoElement(videoElement);
-
     const handleLoadedMetadata = () => {
       if (!directStreamUrlRef.current) return;
       const dur = Number(videoElement.duration) || 0;
@@ -747,6 +748,12 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       if (!directStreamUrlRef.current) return;
       // Seamless fallback to YouTube <iframe> if direct stream fails or lacks CORS
       loadedDirectSrcRef.current = '';
+      localYouTubeMediaController.attachVideoElement(null);
+      try {
+        videoElement.pause();
+        videoElement.removeAttribute('src');
+        videoElement.load();
+      } catch {}
       setDirectStreamUrl(null);
     };
 
@@ -770,7 +777,8 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   // Sync offscreen HTMLVideoElement when directStreamUrl or cinemaState changes
   useEffect(() => {
     if (!directStreamUrl) {
-      if (loadedDirectSrcRef.current) {
+      localYouTubeMediaController.attachVideoElement(null);
+      if (loadedDirectSrcRef.current || videoElement.getAttribute('src')) {
         loadedDirectSrcRef.current = '';
         try {
           videoElement.pause();
@@ -781,6 +789,8 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       }
       return;
     }
+
+    localYouTubeMediaController.attachVideoElement(videoElement);
 
     // Pause & mute fallback YouTube player if it was active
     if (ytPlayerRef.current && isPlayerReadyRef.current) {
