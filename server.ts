@@ -4,6 +4,7 @@ import { Server, type Socket } from 'socket.io';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
+import { Readable } from 'stream';
 import {
   createShuffledOkeyDeck,
   decodeOkeyTile,
@@ -13,12 +14,22 @@ import {
   computeRoundScores,
   sortRackTiles
 } from './src/utils/okey101Engine';
+import {
+  discoverSeriesMedia,
+  rewriteAndSanitizeM3u8ForProxy,
+  safeFetchWithRedirects,
+  verifySignedProxyToken,
+  type SeriesDiscoveryResult
+} from './src/utils/seriesExtractor';
 import type {
   OkeyTableState,
   OkeySeatState,
   OkeyTableMeld,
   OkeySoundType,
-  AvatarConfig
+  AvatarConfig,
+  MediaSourceType,
+  MediaAlternativeSource,
+  MediaSubtitleTrack
 } from './src/types/cinema';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -129,6 +140,15 @@ interface CinemaState {
   videoId: string;
   title: string;
   url: string;
+  sourceType?: MediaSourceType;
+  resolvedStreamUrl?: string;
+  proxyStreamUrl?: string;
+  preferProxyStream?: boolean;
+  detectedProvider?: string;
+  embedUrl?: string;
+  alternatives?: MediaAlternativeSource[];
+  subtitles?: MediaSubtitleTrack[];
+  detectionSummary?: string;
   duration: number;
   playing: boolean;
   isPaused: boolean;
@@ -156,6 +176,15 @@ interface QueueItem {
   videoId: string;
   title: string;
   url: string;
+  sourceType?: MediaSourceType;
+  resolvedStreamUrl?: string;
+  proxyStreamUrl?: string;
+  preferProxyStream?: boolean;
+  detectedProvider?: string;
+  embedUrl?: string;
+  alternatives?: MediaAlternativeSource[];
+  subtitles?: MediaSubtitleTrack[];
+  detectionSummary?: string;
   duration?: number;
   addedBy: string;
   addedByColor: string;
@@ -930,6 +959,259 @@ async function startServer() {
     });
   });
 
+  // ===========================================================================
+  // SYNC WATCH-STYLE MULTI-HOP SERIES/MOVIE DISCOVERY + AD-FREE STREAM BRIDGE
+  // SSRF/DNS-Hardened · Zero-Eval Unpacker · uBlock Origin HLS Ad Stripper
+  // HMAC-Signed Stream Tokens · Bounded Cache & Concurrency Cap (Low RAM/CPU)
+  // ===========================================================================
+  interface MediaResolveCacheEntry {
+    cachedAt: number;
+    payload: SeriesDiscoveryResult;
+  }
+  const mediaResolveCache = new Map<string, MediaResolveCacheEntry>();
+  const MEDIA_CACHE_TTL_MS = 10 * 60 * 1000;
+  const MEDIA_CACHE_MAX_ENTRIES = 100;
+
+  const isSafeClientMediaUrl = (raw?: string): boolean => {
+    if (!raw || typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('/api/media/stream-proxy?token=')) return true;
+    return /^https?:\/\//i.test(trimmed);
+  };
+
+  const sanitizeMediaAlternatives = (raw: unknown): MediaAlternativeSource[] | undefined => {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    const clean: MediaAlternativeSource[] = [];
+    for (const item of raw.slice(0, 6)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const sourceType = obj.sourceType as MediaSourceType;
+      if (!['youtube', 'direct', 'hls', 'shielded_embed'].includes(sourceType)) continue;
+      clean.push({
+        id: String(obj.id || `alt-${clean.length}`).slice(0, 48),
+        label: String(obj.label || 'Kaynak').slice(0, 64),
+        host: String(obj.host || '').slice(0, 64),
+        sourceType,
+        videoId: String(obj.videoId || '').slice(0, 1200),
+        resolvedStreamUrl: isSafeClientMediaUrl(String(obj.resolvedStreamUrl || ''))
+          ? String(obj.resolvedStreamUrl).slice(0, 1400)
+          : undefined,
+        proxyStreamUrl: isSafeClientMediaUrl(String(obj.proxyStreamUrl || ''))
+          ? String(obj.proxyStreamUrl).slice(0, 2048)
+          : undefined,
+        embedUrl: isSafeClientMediaUrl(String(obj.embedUrl || ''))
+          ? String(obj.embedUrl).slice(0, 1400)
+          : undefined,
+        adFree: Boolean(obj.adFree)
+      });
+    }
+    return clean.length > 0 ? clean : undefined;
+  };
+
+  const sanitizeMediaSubtitles = (raw: unknown): MediaSubtitleTrack[] | undefined => {
+    if (!Array.isArray(raw) || raw.length === 0) return undefined;
+    const clean: MediaSubtitleTrack[] = [];
+    for (const item of raw.slice(0, 6)) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as Record<string, unknown>;
+      const url = String(obj.url || '');
+      if (!isSafeClientMediaUrl(url)) continue;
+      clean.push({
+        url: url.slice(0, 2048),
+        label: String(obj.label || 'Altyazı').slice(0, 40),
+        lang: String(obj.lang || 'tr').slice(0, 12)
+      });
+    }
+    return clean.length > 0 ? clean : undefined;
+  };
+
+  app.post('/api/media/resolve', async (req, res) => {
+    const rawUrl = String(req.body?.url || '').trim();
+    if (!rawUrl || rawUrl.length > 2048) {
+      res.status(400).json({ error: 'Geçerli bir video veya dizi/film sayfası bağlantısı girin.' });
+      return;
+    }
+
+    let parsedUrl: URL;
+    try {
+      parsedUrl = new URL(/^https?:\/\//i.test(rawUrl) ? rawUrl : `https://${rawUrl}`);
+    } catch {
+      res.status(400).json({ error: 'Geçersiz URL biçimi.' });
+      return;
+    }
+
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+      res.status(400).json({ error: 'Yalnızca http ve https bağlantıları desteklenir.' });
+      return;
+    }
+
+    const normalizedUrl = parsedUrl.href;
+    const cached = mediaResolveCache.get(normalizedUrl);
+    if (cached && Date.now() - cached.cachedAt < MEDIA_CACHE_TTL_MS) {
+      res.json(cached.payload);
+      return;
+    }
+
+    try {
+      const payload = await discoverSeriesMedia(normalizedUrl);
+      if (mediaResolveCache.size >= MEDIA_CACHE_MAX_ENTRIES) {
+        const oldestKey = mediaResolveCache.keys().next().value;
+        if (oldestKey) mediaResolveCache.delete(oldestKey);
+      }
+      mediaResolveCache.set(normalizedUrl, { cachedAt: Date.now(), payload });
+      res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bağlantı çözümlenemedi.';
+      const status = msg.includes('özel ağ') || msg.includes('engellendi') ? 403 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  // Lightweight HMAC-Signed CORS/Referer HLS & Media Passthrough Bridge (Zero Full-File Buffering)
+  let activeMediaProxies = 0;
+  const MAX_CONCURRENT_MEDIA_PROXIES = 24;
+
+  app.get('/api/media/stream-proxy', async (req, res) => {
+    const token = String(req.query.token || '').trim();
+    const verified = verifySignedProxyToken(token);
+    if (!verified) {
+      res.status(403).json({ error: 'Geçersiz veya süresi dolmuş akış anahtarı.' });
+      return;
+    }
+
+    if (activeMediaProxies >= MAX_CONCURRENT_MEDIA_PROXIES) {
+      res.status(503).json({ error: 'Akış köprüsü yoğun, lütfen tekrar deneyin.' });
+      return;
+    }
+
+    activeMediaProxies++;
+    let released = false;
+    const releaseSlot = () => {
+      if (!released) {
+        released = true;
+        activeMediaProxies = Math.max(0, activeMediaProxies - 1);
+      }
+    };
+
+    try {
+      const { response: upstream, finalUrl } = await safeFetchWithRedirects(verified.u, {
+        referer: verified.r,
+        range: typeof req.headers.range === 'string' ? req.headers.range : undefined,
+        accept: '*/*',
+        timeoutMs: 12000,
+        maxRedirects: 4,
+        blockAds: true
+      });
+
+      if (!upstream.ok && upstream.status !== 206) {
+        try {
+          await upstream.body?.cancel();
+        } catch {}
+        releaseSlot();
+        res.status(upstream.status >= 400 && upstream.status < 600 ? upstream.status : 502).end();
+        return;
+      }
+
+      const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
+
+      // Reject HTML or JS pages so the proxy never acts as a generic web page proxy
+      if (
+        contentType.includes('text/html') ||
+        contentType.includes('application/javascript') ||
+        contentType.includes('text/javascript')
+      ) {
+        try {
+          await upstream.body?.cancel();
+        } catch {}
+        releaseSlot();
+        res.status(415).json({ error: 'Desteklenmeyen medya içerik türü.' });
+        return;
+      }
+
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Length, Content-Range, Accept-Ranges, X-UBlock-Stripped'
+      );
+      res.setHeader('Cache-Control', 'private, max-age=30');
+
+      const looksLikeM3u8 =
+        contentType.includes('mpegurl') ||
+        /\.m3u8(\?.*|#.*)?$/i.test(finalUrl) ||
+        /\.m3u8(\?.*|#.*)?$/i.test(verified.u);
+
+      if (looksLikeM3u8) {
+        const reader = upstream.body?.getReader();
+        const chunks: Uint8Array[] = [];
+        let totalBytes = 0;
+        const MAX_MANIFEST_BYTES = 512 * 1024;
+        if (reader) {
+          while (totalBytes < MAX_MANIFEST_BYTES) {
+            const { done, value } = await reader.read();
+            if (done || !value) break;
+            chunks.push(value);
+            totalBytes += value.byteLength;
+          }
+          try {
+            await reader.cancel();
+          } catch {}
+        }
+        const rawManifest = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8');
+        if (!rawManifest.includes('#EXTM3U')) {
+          releaseSlot();
+          res.status(415).json({ error: 'Geçerli HLS oynatma listesi bulunamadı.' });
+          return;
+        }
+        const { rewrittenManifest, strippedCount } = rewriteAndSanitizeM3u8ForProxy(
+          rawManifest,
+          finalUrl,
+          verified.r
+        );
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl; charset=utf-8');
+        if (strippedCount > 0) {
+          res.setHeader('X-UBlock-Stripped', String(strippedCount));
+        }
+        releaseSlot();
+        res.status(200).send(rewrittenManifest);
+        return;
+      }
+
+      // Direct passthrough stream for video/audio/TS/M4S/VTT/Key chunks (zero RAM buffering)
+      res.status(upstream.status);
+      if (contentType) res.setHeader('Content-Type', contentType);
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+
+      if (!upstream.body) {
+        releaseSlot();
+        res.end();
+        return;
+      }
+
+      const nodeStream = Readable.fromWeb(upstream.body as any);
+      req.on('close', () => {
+        nodeStream.destroy();
+        releaseSlot();
+      });
+      nodeStream.on('end', releaseSlot);
+      nodeStream.on('error', () => {
+        releaseSlot();
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      releaseSlot();
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Medya akışı aktarılamadı.' });
+      }
+    }
+  });
+
   app.post('/api/auth/login', (req, res) => {
     const { identifier, password, desiredUsername, color } = req.body || {};
     const rawId = String(identifier || desiredUsername || '').trim();
@@ -1369,6 +1651,15 @@ async function startServer() {
         videoId: nextVideo.videoId,
         title: nextVideo.title,
         url: nextVideo.url,
+        sourceType: nextVideo.sourceType,
+        resolvedStreamUrl: nextVideo.resolvedStreamUrl,
+        proxyStreamUrl: nextVideo.proxyStreamUrl,
+        preferProxyStream: nextVideo.preferProxyStream,
+        detectedProvider: nextVideo.detectedProvider,
+        embedUrl: nextVideo.embedUrl,
+        alternatives: nextVideo.alternatives,
+        subtitles: nextVideo.subtitles,
+        detectionSummary: nextVideo.detectionSummary,
         duration: dur,
         playing: true,
         isPaused: false,
@@ -2054,7 +2345,21 @@ async function startServer() {
     // 3. Video state & playback synchronization (Enforces Queue Control Mode)
     socket.on(
       'video:set',
-      (data: { videoId: string; title: string; url: string; duration?: number }) => {
+      (data: {
+        videoId: string;
+        title: string;
+        url: string;
+        sourceType?: MediaSourceType;
+        resolvedStreamUrl?: string;
+        proxyStreamUrl?: string;
+        preferProxyStream?: boolean;
+        detectedProvider?: string;
+        embedUrl?: string;
+        alternatives?: MediaAlternativeSource[];
+        subtitles?: MediaSubtitleTrack[];
+        detectionSummary?: string;
+        duration?: number;
+      }) => {
         const player = players.get(socket.id);
         if (!player) return;
 
@@ -2073,9 +2378,28 @@ async function startServer() {
         const now = Date.now();
         lastAdvanceAt = now;
         cinemaState = {
-          videoId: data.videoId,
-          title: data.title || 'Custom Video',
-          url: data.url,
+          videoId: String(data.videoId || '').slice(0, 1200),
+          title: String(data.title || 'Custom Video').slice(0, 120),
+          url: isSafeClientMediaUrl(data.url) ? data.url.slice(0, 2048) : '',
+          sourceType: data.sourceType,
+          resolvedStreamUrl: isSafeClientMediaUrl(data.resolvedStreamUrl)
+            ? data.resolvedStreamUrl?.slice(0, 1400)
+            : undefined,
+          proxyStreamUrl: isSafeClientMediaUrl(data.proxyStreamUrl)
+            ? data.proxyStreamUrl?.slice(0, 2048)
+            : undefined,
+          preferProxyStream: Boolean(data.preferProxyStream),
+          detectedProvider: data.detectedProvider
+            ? String(data.detectedProvider).slice(0, 64)
+            : undefined,
+          embedUrl: isSafeClientMediaUrl(data.embedUrl)
+            ? data.embedUrl?.slice(0, 1400)
+            : undefined,
+          alternatives: sanitizeMediaAlternatives(data.alternatives),
+          subtitles: sanitizeMediaSubtitles(data.subtitles),
+          detectionSummary: data.detectionSummary
+            ? String(data.detectionSummary).slice(0, 140)
+            : undefined,
           duration: dur,
           playing: true,
           isPaused: false,
@@ -2267,7 +2591,21 @@ async function startServer() {
 
     socket.on(
       'queue:add',
-      (data: { videoId: string; title: string; url: string; duration?: number }) => {
+      (data: {
+        videoId: string;
+        title: string;
+        url: string;
+        sourceType?: MediaSourceType;
+        resolvedStreamUrl?: string;
+        proxyStreamUrl?: string;
+        preferProxyStream?: boolean;
+        detectedProvider?: string;
+        embedUrl?: string;
+        alternatives?: MediaAlternativeSource[];
+        subtitles?: MediaSubtitleTrack[];
+        detectionSummary?: string;
+        duration?: number;
+      }) => {
         const player = players.get(socket.id);
         if (!canControlMedia(player)) {
           socket.emit('permission:denied', {
@@ -2279,9 +2617,28 @@ async function startServer() {
 
         const item: QueueItem = {
           id: `q-${Date.now()}-${Math.random().toString(36).substring(2, 6)}`,
-          videoId: data.videoId,
-          title: data.title || 'Queued Video',
-          url: data.url,
+          videoId: String(data.videoId || '').slice(0, 1200),
+          title: String(data.title || 'Queued Video').slice(0, 120),
+          url: isSafeClientMediaUrl(data.url) ? data.url.slice(0, 2048) : '',
+          sourceType: data.sourceType,
+          resolvedStreamUrl: isSafeClientMediaUrl(data.resolvedStreamUrl)
+            ? data.resolvedStreamUrl?.slice(0, 1400)
+            : undefined,
+          proxyStreamUrl: isSafeClientMediaUrl(data.proxyStreamUrl)
+            ? data.proxyStreamUrl?.slice(0, 2048)
+            : undefined,
+          preferProxyStream: Boolean(data.preferProxyStream),
+          detectedProvider: data.detectedProvider
+            ? String(data.detectedProvider).slice(0, 64)
+            : undefined,
+          embedUrl: isSafeClientMediaUrl(data.embedUrl)
+            ? data.embedUrl?.slice(0, 1400)
+            : undefined,
+          alternatives: sanitizeMediaAlternatives(data.alternatives),
+          subtitles: sanitizeMediaSubtitles(data.subtitles),
+          detectionSummary: data.detectionSummary
+            ? String(data.detectionSummary).slice(0, 140)
+            : undefined,
           duration: data.duration || KNOWN_DURATIONS[data.videoId] || 0,
           addedBy: player ? player.username : 'Anonymous',
           addedByColor: player ? player.color : '#3b82f6'

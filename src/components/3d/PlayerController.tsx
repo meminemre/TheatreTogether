@@ -8,6 +8,7 @@ import {
   POPCORN_BUCKET_WORLD_POS,
   BOOTH_CONSOLE_WORLD_POS,
   BOOTH_ACCESS_LOWER_POS,
+  BOOTH_ACCESS_TIER6_POS,
   BOOTH_ACCESS_UPPER_POS,
   boothConsoleAimController
 } from './CinemaMap';
@@ -187,8 +188,8 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
           return;
         }
 
-        // Check Master Control Desk on Open-Front Balcony (Y = 7.8)
-        if (pos.current.y >= 6.2) {
+        // Check Master Control Desk & Quick-Exit on Open-Front Balcony (Y = 7.8)
+        if (pos.current.y >= 6.4) {
           const distToConsole = Math.hypot(
             pos.current.x - BOOTH_CONSOLE_WORLD_POS[0],
             pos.current.z - BOOTH_CONSOLE_WORLD_POS[2]
@@ -203,15 +204,17 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
             return;
           }
 
-          // Check Balcony Quick-Exit Point (returns player to Auditorium Side Concourse)
+          // Check Balcony Quick-Exit Panel (returns player cleanly to Ground-Floor Kiosk in Auditorium)
           const distToUpperExit = Math.hypot(
             pos.current.x - BOOTH_ACCESS_UPPER_POS[0],
             pos.current.z - BOOTH_ACCESS_UPPER_POS[2]
           );
-          if (distToUpperExit < 2.4) {
+          if (distToUpperExit < 2.2) {
             e.preventDefault();
             clearAllMovementKeys();
-            pos.current.set(10.0, 0.0, -1.6);
+            pos.current.set(-12.6, 0.0, -1.85);
+            verticalVel.current = 0;
+            isGrounded.current = true;
             yaw.current = 0;
             bodyYaw.current = 0;
             onMoveEmit({
@@ -224,15 +227,24 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
             return;
           }
         } else {
-          // Check Balcony Quick-Access Point in Auditorium Concourse (teleports player to Open-Front Control Balcony Y = 7.8)
-          const distToLowerBoothDoor = Math.hypot(
+          // Check Quick-Access Portals (Ground-Floor Wall Kiosk OR Tier 6 Mezzanine Stair Landing)
+          const distToGroundKiosk = Math.hypot(
             pos.current.x - BOOTH_ACCESS_LOWER_POS[0],
             pos.current.z - BOOTH_ACCESS_LOWER_POS[2]
           );
-          if (distToLowerBoothDoor < 2.4 && pos.current.y < 3.5) {
+          const distToTier6Landing = Math.hypot(
+            pos.current.x - BOOTH_ACCESS_TIER6_POS[0],
+            pos.current.z - BOOTH_ACCESS_TIER6_POS[2]
+          );
+          const canEnterFromGround = pos.current.y < 1.6 && distToGroundKiosk < 2.3;
+          const canEnterFromTier6 = pos.current.y >= 4.2 && distToTier6Landing < 2.1;
+
+          if (canEnterFromGround || canEnterFromTier6) {
             e.preventDefault();
             clearAllMovementKeys();
-            pos.current.set(0.0, 7.8, -1.3);
+            pos.current.set(0.0, 7.8, -1.35);
+            verticalVel.current = 0;
+            isGrounded.current = true;
             yaw.current = 0;
             bodyYaw.current = 0;
             pitch.current = -0.05;
@@ -799,7 +811,7 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
 
     // Check Open-Front Balcony Control Desk & Quick-Access proximity hints
     let nextBoothHint: BoothProximityHint = null;
-    if (pos.current.y >= 6.2) {
+    if (pos.current.y >= 6.4) {
       const distConsole = Math.hypot(
         pos.current.x - BOOTH_CONSOLE_WORLD_POS[0],
         pos.current.z - BOOTH_CONSOLE_WORLD_POS[2]
@@ -811,15 +823,22 @@ export const PlayerController: React.FC<PlayerControllerProps> = ({
       if (distConsole < 2.6) {
         const aimed = boothConsoleAimController.getAimedButton();
         nextBoothHint = aimed ? aimed.label : 'console';
-      } else if (distUpperExit < 2.4) {
+      } else if (distUpperExit < 2.2) {
         nextBoothHint = 'exit_booth';
       }
-    } else if (pos.current.y < 3.5) {
-      const distLowerDoor = Math.hypot(
+    } else {
+      const distGroundKiosk = Math.hypot(
         pos.current.x - BOOTH_ACCESS_LOWER_POS[0],
         pos.current.z - BOOTH_ACCESS_LOWER_POS[2]
       );
-      if (distLowerDoor < 2.4) {
+      const distTier6Landing = Math.hypot(
+        pos.current.x - BOOTH_ACCESS_TIER6_POS[0],
+        pos.current.z - BOOTH_ACCESS_TIER6_POS[2]
+      );
+      if (
+        (pos.current.y < 1.6 && distGroundKiosk < 2.3) ||
+        (pos.current.y >= 4.2 && distTier6Landing < 2.1)
+      ) {
         nextBoothHint = 'enter_booth';
       }
     }

@@ -31,12 +31,23 @@ export type AvatarOutfitStyle =
   | string;
 
 export type AvatarPresetId =
+  | 'gmod_citizen'
+  | 'gmod_agent'
+  | 'gmod_rebel'
+  | 'gmod_scientist'
   | 'blocky_builder'
   | 'blocky_explorer'
   | 'brick_classic'
   | 'cyber_runner'
   | 'star_plumber'
   | 'tomb_adventurer';
+
+export type AvatarFacialHair =
+  | 'none'
+  | 'stubble'
+  | 'mustache'
+  | 'goatee'
+  | 'full_beard';
 
 export type AvatarHairStyle =
   | 'none'
@@ -148,6 +159,8 @@ export interface AvatarConfig {
   accentColor?: string;
   hairStyle: AvatarHairStyle;
   hairColor: string;
+  facialHair?: AvatarFacialHair;
+  eyeColor?: string;
   headwear: AvatarHeadwear;
   eyewear?: AvatarEyewear;
   backBling?: AvatarBackBling;
@@ -177,16 +190,18 @@ export const DEFAULT_AVATAR_CONFIG: AvatarConfig = {
   presetId: undefined,
   archetype: 'street_hoodie',
   outfitStyle: '#f4f4f6',
-  skinTone: '#fcd34d',
-  skinColor: '#fcd34d',
-  outfitColor: '#e50914',
+  skinTone: '#e8be9e',
+  skinColor: '#e8be9e',
+  outfitColor: '#2563eb',
   accentColor: '#f4f4f6',
   hairStyle: 'textured_quiff',
-  hairColor: '#1e293b',
+  hairColor: '#2c1e16',
+  facialHair: 'stubble',
+  eyeColor: '#3b6e8c',
   headwear: 'none',
-  eyewear: 'retro_3d_glasses',
+  eyewear: 'none',
   backBling: 'none',
-  expression: 'retro_3d_glasses',
+  expression: 'none',
   customGlbUrl: ''
 };
 
@@ -265,10 +280,52 @@ export interface TheaterOccupancy {
   total: number;
 }
 
+export type MediaSourceType = 'youtube' | 'direct' | 'hls' | 'shielded_embed';
+
+export interface MediaAlternativeSource {
+  id: string;
+  label: string;
+  host: string;
+  sourceType: MediaSourceType;
+  videoId: string;
+  resolvedStreamUrl?: string;
+  proxyStreamUrl?: string;
+  embedUrl?: string;
+  adFree?: boolean;
+}
+
+export interface MediaSubtitleTrack {
+  url: string;
+  label: string;
+  lang: string;
+}
+
+export interface MediaPlayExtra {
+  sourceType?: MediaSourceType;
+  resolvedStreamUrl?: string;
+  proxyStreamUrl?: string;
+  preferProxyStream?: boolean;
+  detectedProvider?: string;
+  embedUrl?: string;
+  duration?: number;
+  alternatives?: MediaAlternativeSource[];
+  subtitles?: MediaSubtitleTrack[];
+  detectionSummary?: string;
+}
+
 export interface CinemaState {
   videoId: string;
   title: string;
   url: string;
+  sourceType?: MediaSourceType;
+  resolvedStreamUrl?: string;
+  proxyStreamUrl?: string;
+  preferProxyStream?: boolean;
+  detectedProvider?: string;
+  embedUrl?: string;
+  alternatives?: MediaAlternativeSource[];
+  subtitles?: MediaSubtitleTrack[];
+  detectionSummary?: string;
   duration: number;
   playing: boolean;
   isPaused: boolean;
@@ -287,6 +344,15 @@ export interface QueueItem {
   videoId: string;
   title: string;
   url: string;
+  sourceType?: MediaSourceType;
+  resolvedStreamUrl?: string;
+  proxyStreamUrl?: string;
+  preferProxyStream?: boolean;
+  detectedProvider?: string;
+  embedUrl?: string;
+  alternatives?: MediaAlternativeSource[];
+  subtitles?: MediaSubtitleTrack[];
+  detectionSummary?: string;
   duration?: number;
   addedBy: string;
   addedByColor: string;

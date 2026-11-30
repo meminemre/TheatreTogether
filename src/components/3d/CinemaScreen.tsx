@@ -1,13 +1,86 @@
 import React, { useRef, useEffect, useCallback, useState } from 'react';
 import * as THREE from 'three';
+import Hls from 'hls.js';
 import { useFrame, useThree } from '@react-three/fiber';
 import { SafeHtml as Html } from './SafeHtml';
 import { BoothControlState, CinemaState, MutablePlayerTarget } from '../../types/cinema';
 import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
 import {
   getImmediateDirectStreamUrl,
-  resolveDirectVideoStream
+  isHlsStreamUrl,
+  isYouTubeId,
+  resolveDirectVideoStream,
+  resolveMediaBridgeUrl
 } from '../../utils/youtube';
+import {
+  matchUBlockFilter,
+  stripAdsFromM3u8Manifest,
+  ublockShield,
+  UBlockShieldSnapshot
+} from '../../utils/ublockEngine';
+import {
+  classifyStreamingUrl,
+  isAdDeliveryEndpoint
+} from '../../utils/smartUrlResolver';
+
+/**
+ * Custom hls.js Playlist Loader powered by the open-source uBlock Origin M3U8 Ad-Stripper.
+ * Intercepts every .m3u8 manifest in the browser, strips SSAI ad pods & ad-domain segments
+ * before decoding, and reports live blocked counts to the [U] Shield Strip.
+ */
+function createUBlockHlsPlaylistLoader(): any {
+  const BaseLoader = (Hls.DefaultConfig as any).loader;
+  return class UBlockHlsPlaylistLoader extends BaseLoader {
+    load(context: any, config: any, callbacks: any) {
+      const targetUrl = String(context?.url || '');
+      const shieldState = ublockShield.getState();
+
+      if (shieldState.enabled && targetUrl && !targetUrl.includes('/api/media/stream-proxy')) {
+        const match = matchUBlockFilter(targetUrl);
+        if (match.blocked || isAdDeliveryEndpoint(targetUrl)) {
+          ublockShield.recordBlock('ad', 1, match.host || 'ad-endpoint');
+          localYouTubeMediaController.recordProxySanitizedAds(1);
+          callbacks?.onError?.({ code: 403, text: 'Blocked by uBlock Origin Filter' }, context, null);
+          return;
+        }
+      }
+
+      const wrappedCallbacks = {
+        ...callbacks,
+        onSuccess: (response: any, stats: any, ctx: any, networkDetails: any) => {
+          // Track ad injectors stripped server-side by the Proxy Stream bridge
+          try {
+            const headerVal = networkDetails?.getResponseHeader?.('X-UBlock-Stripped');
+            const serverStripped = Number(headerVal || 0);
+            if (Number.isFinite(serverStripped) && serverStripped > 0) {
+              localYouTubeMediaController.recordProxySanitizedAds(serverStripped);
+              ublockShield.recordBlock('hls_segment', serverStripped, 'server-proxy');
+            }
+          } catch {}
+
+          if (
+            ublockShield.getState().enabled &&
+            typeof response?.data === 'string' &&
+            response.data.includes('#EXTM3U')
+          ) {
+            const { cleanedManifest, strippedCount, blockedHosts } = stripAdsFromM3u8Manifest(
+              response.data,
+              response.url || targetUrl
+            );
+            if (strippedCount > 0) {
+              ublockShield.recordBlock('hls_segment', strippedCount, blockedHosts[0]);
+              localYouTubeMediaController.recordProxySanitizedAds(strippedCount);
+              response = { ...response, data: cleanedManifest };
+            }
+          }
+          callbacks?.onSuccess?.(response, stats, ctx, networkDetails);
+        }
+      };
+
+      super.load(context, config, wrappedCallbacks);
+    }
+  };
+}
 
 declare global {
   interface Window {
@@ -31,6 +104,10 @@ export interface AudioTrackOption {
 
 export type PlaybackQualityOption = 'default' | 'hd1080' | 'hd720' | 'large';
 
+export type ProxyStreamMode = 'auto' | 'always' | 'off';
+
+const PROXY_MODE_STORAGE_KEY = 'theatretogether_proxy_stream_mode_v1';
+
 export interface LocalPlaybackPreferencesState {
   ccEnabled: boolean;
   ccLanguage: string; // 'off' | 'tr' | 'en' | 'auto_tr' | 'auto_en' | etc.
@@ -38,6 +115,10 @@ export interface LocalPlaybackPreferencesState {
   selectedAudioTrackId: string;
   availableAudioTracks: AudioTrackOption[];
   playbackQuality: PlaybackQualityOption;
+  proxyStreamMode: ProxyStreamMode;
+  isProxyStreamActive: boolean;
+  proxyProviderName: string | null;
+  proxySanitizedAdsCount: number;
 }
 
 class LocalYouTubeMediaController {
@@ -59,8 +140,80 @@ class LocalYouTubeMediaController {
       { id: 'tr', name: 'Turkish Dub / Audio (Türkçe Dublaj)', languageCode: 'tr' },
       { id: 'en', name: 'English Dub / Audio', languageCode: 'en' }
     ],
-    playbackQuality: 'default'
+    playbackQuality: 'default',
+    proxyStreamMode: 'auto',
+    isProxyStreamActive: false,
+    proxyProviderName: null,
+    proxySanitizedAdsCount: 0
   };
+
+  constructor() {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        const saved = window.localStorage.getItem(PROXY_MODE_STORAGE_KEY);
+        if (saved === 'auto' || saved === 'always' || saved === 'off') {
+          this.state.proxyStreamMode = saved;
+        }
+      } catch {}
+    }
+  }
+
+  public setProxyStreamMode(mode: ProxyStreamMode) {
+    if (this.state.proxyStreamMode === mode) return;
+    this.state = {
+      ...this.state,
+      proxyStreamMode: mode
+    };
+    if (typeof window !== 'undefined' && window.localStorage) {
+      try {
+        window.localStorage.setItem(PROXY_MODE_STORAGE_KEY, mode);
+      } catch {}
+    }
+    this.emitChange();
+  }
+
+  public shouldUseProxyForMedia(cinemaState: CinemaState): boolean {
+    if (!cinemaState.proxyStreamUrl) return false;
+    const mode = this.state.proxyStreamMode;
+    if (mode === 'off') return false;
+    if (mode === 'always') return true;
+    // 'auto': proactively route known streaming sites & HLS playlists through server sanitizer
+    if (cinemaState.preferProxyStream) return true;
+    const classified = classifyStreamingUrl(cinemaState.url || cinemaState.videoId || '');
+    return classified.shouldProxySanitize;
+  }
+
+  public updateProxyRuntimeState(updates: {
+    isProxyStreamActive?: boolean;
+    proxyProviderName?: string | null;
+  }) {
+    const nextActive = updates.isProxyStreamActive ?? this.state.isProxyStreamActive;
+    const nextProvider =
+      updates.proxyProviderName !== undefined
+        ? updates.proxyProviderName
+        : this.state.proxyProviderName;
+    if (
+      nextActive === this.state.isProxyStreamActive &&
+      nextProvider === this.state.proxyProviderName
+    ) {
+      return;
+    }
+    this.state = {
+      ...this.state,
+      isProxyStreamActive: nextActive,
+      proxyProviderName: nextProvider
+    };
+    this.emitChange();
+  }
+
+  public recordProxySanitizedAds(count: number) {
+    if (!Number.isFinite(count) || count <= 0) return;
+    this.state = {
+      ...this.state,
+      proxySanitizedAdsCount: this.state.proxySanitizedAdsCount + Math.floor(count)
+    };
+    this.emitChange();
+  }
 
   public attachPlayer(playerInstance: any) {
     this.player = playerInstance;
@@ -73,7 +226,7 @@ class LocalYouTubeMediaController {
   }
 
   public setPlaybackImmediately(playing: boolean) {
-    if (this.videoEl && this.videoEl.src) {
+    if (this.videoEl && (this.videoEl.src || this.videoEl.readyState > 0)) {
       try {
         if (playing) {
           this.videoEl.play().catch(() => {});
@@ -94,7 +247,7 @@ class LocalYouTubeMediaController {
 
   public seekToImmediately(targetSeconds: number) {
     const cleanSec = Math.max(0, Number.isFinite(targetSeconds) ? targetSeconds : 0);
-    if (this.videoEl && this.videoEl.getAttribute('src')) {
+    if (this.videoEl && (this.videoEl.src || this.videoEl.readyState > 0)) {
       try {
         const dur = Number(this.videoEl.duration) || 0;
         this.videoEl.currentTime =
@@ -117,7 +270,7 @@ class LocalYouTubeMediaController {
     let cur = -1;
     let dur = 0;
 
-    if (this.videoEl && this.videoEl.getAttribute('src')) {
+    if (this.videoEl && (this.videoEl.src || this.videoEl.readyState > 0)) {
       try {
         const vCur = Number(this.videoEl.currentTime);
         const vDur = Number(this.videoEl.duration);
@@ -595,7 +748,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
   const needsUserGestureUnmuteRef = useRef<boolean>(false);
   const camDirRef = useRef<THREE.Vector3>(new THREE.Vector3());
 
-  // Offscreen in-memory HTML5 <video> element for true WebGL <videoTexture> rendering
+  // Offscreen in-memory HTML5 <video> element for true WebGL <videoTexture> rendering (MP4 + HLS.js)
   const [videoElement] = useState<HTMLVideoElement>(() => {
     const el = document.createElement('video');
     el.crossOrigin = 'anonymous';
@@ -608,8 +761,65 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     return el;
   });
 
+  // Explicit managed Three.js VideoTexture with proper sRGB colorSpace and unmount disposal
+  const [videoTexture] = useState<THREE.VideoTexture>(() => {
+    const tex = new THREE.VideoTexture(videoElement);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    return tex;
+  });
+
+  useEffect(() => {
+    return () => {
+      videoTexture.dispose();
+    };
+  }, [videoTexture]);
+
+  const hlsInstanceRef = useRef<Hls | null>(null);
+  const [shieldSnapshot, setShieldSnapshot] = useState<UBlockShieldSnapshot>(() =>
+    ublockShield.getState()
+  );
+  const [proxyStreamMode, setProxyStreamMode] = useState<ProxyStreamMode>(
+    () => localYouTubeMediaController.getState().proxyStreamMode
+  );
+
+  useEffect(() => {
+    return ublockShield.subscribe(() => {
+      setShieldSnapshot(ublockShield.getState());
+    });
+  }, []);
+
+  useEffect(() => {
+    return localYouTubeMediaController.subscribe(() => {
+      setProxyStreamMode(localYouTubeMediaController.getState().proxyStreamMode);
+    });
+  }, []);
+
+  const [streamFallbackEmbedUrl, setStreamFallbackEmbedUrl] = useState<string | null>(null);
+  const usedProxyFallbackRef = useRef<boolean>(false);
+  const shieldedIframeRef = useRef<HTMLIFrameElement | null>(null);
+
+  const rawShieldedEmbedCandidate =
+    (cinemaState.sourceType === 'shielded_embed' && (cinemaState.embedUrl || cinemaState.url)) ||
+    streamFallbackEmbedUrl ||
+    null;
+  const shieldedEmbedUrl =
+    rawShieldedEmbedCandidate && /^https?:\/\//i.test(rawShieldedEmbedCandidate)
+      ? rawShieldedEmbedCandidate
+      : null;
+  const isExternalShieldedEmbed = Boolean(shieldedEmbedUrl);
+
   const [directStreamUrl, setDirectStreamUrl] = useState<string | null>(() =>
-    getImmediateDirectStreamUrl(cinemaState.videoId, cinemaState.url)
+    cinemaState.sourceType === 'shielded_embed'
+      ? null
+      : getImmediateDirectStreamUrl(
+          cinemaState.videoId,
+          cinemaState.url,
+          cinemaState.resolvedStreamUrl,
+          cinemaState.proxyStreamUrl
+        )
   );
   const directStreamUrlRef = useRef<string | null>(directStreamUrl);
   directStreamUrlRef.current = directStreamUrl;
@@ -689,39 +899,197 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     return rawElapsed;
   }, []);
 
-  // Resolve direct CORS stream URL when videoId or url changes
+  // Reset stream fallback whenever media item changes
+  useEffect(() => {
+    setStreamFallbackEmbedUrl(null);
+    usedProxyFallbackRef.current = false;
+  }, [
+    cinemaState.videoId,
+    cinemaState.url,
+    cinemaState.resolvedStreamUrl,
+    cinemaState.proxyStreamUrl
+  ]);
+
+  // Resolve direct or server-sanitized Proxy Stream URL when media state or Proxy Stream Mode changes
   useEffect(() => {
     let cancelled = false;
-    const immediate = getImmediateDirectStreamUrl(cinemaState.videoId, cinemaState.url);
+
+    if (cinemaState.sourceType === 'shielded_embed' || streamFallbackEmbedUrl) {
+      setDirectStreamUrl(null);
+      localYouTubeMediaController.updateProxyRuntimeState({
+        isProxyStreamActive: false,
+        proxyProviderName: cinemaState.detectedProvider || null
+      });
+      ublockShield.setActiveEngine('shielded_embed', 'Pop-up Korumalı Kalkanlı Oynatıcı');
+      return;
+    }
+
+    const bridgeUrl = resolveMediaBridgeUrl(cinemaState.proxyStreamUrl);
+    const shouldRouteThroughProxy = Boolean(
+      bridgeUrl && localYouTubeMediaController.shouldUseProxyForMedia(cinemaState)
+    );
+
+    // Proactive Proxy Stream Mode: route known streaming sites through the server sanitizer
+    // before delivery to the 3D cinema screen so ad injectors are removed upstream!
+    if (shouldRouteThroughProxy && bridgeUrl) {
+      usedProxyFallbackRef.current = true;
+      setDirectStreamUrl(bridgeUrl);
+      const hlsMode =
+        cinemaState.sourceType === 'hls' ||
+        isHlsStreamUrl(cinemaState.resolvedStreamUrl) ||
+        isHlsStreamUrl(cinemaState.url);
+      const providerLabel =
+        cinemaState.detectedProvider ||
+        classifyStreamingUrl(cinemaState.url || cinemaState.videoId).providerName ||
+        'Akış Proxy';
+      localYouTubeMediaController.updateProxyRuntimeState({
+        isProxyStreamActive: true,
+        proxyProviderName: providerLabel
+      });
+      ublockShield.setActiveEngine(
+        hlsMode ? 'webgl_hls' : 'webgl_direct',
+        hlsMode
+          ? `Proxy Akış Modu · ${providerLabel} (HLS Temizleyici)`
+          : `Proxy Akış Modu · ${providerLabel} (Sunucu Temizleyici)`
+      );
+      return;
+    }
+
+    const immediate = getImmediateDirectStreamUrl(
+      cinemaState.videoId,
+      cinemaState.url,
+      cinemaState.resolvedStreamUrl,
+      cinemaState.proxyStreamUrl
+    );
     if (immediate) {
       setDirectStreamUrl(immediate);
+      const isUsingBridge = immediate.includes('/api/media/stream-proxy');
+      const hlsMode =
+        cinemaState.sourceType === 'hls' ||
+        isHlsStreamUrl(immediate) ||
+        isHlsStreamUrl(cinemaState.resolvedStreamUrl);
+      localYouTubeMediaController.updateProxyRuntimeState({
+        isProxyStreamActive: isUsingBridge,
+        proxyProviderName: cinemaState.detectedProvider || null
+      });
+      ublockShield.setActiveEngine(
+        hlsMode ? 'webgl_hls' : 'webgl_direct',
+        isUsingBridge
+          ? 'Proxy Akış Modu (Sunucu Reklam Temizleyici)'
+          : hlsMode
+          ? 'WebGL HLS (m3u8) Reklamsız Senkron Akış'
+          : 'WebGL Doğrudan Reklamsız Akış'
+      );
+      return;
+    }
+
+    localYouTubeMediaController.updateProxyRuntimeState({
+      isProxyStreamActive: false,
+      proxyProviderName: cinemaState.detectedProvider || null
+    });
+
+    if (!shieldSnapshot.preferAdFreeDirectStream) {
+      setDirectStreamUrl(null);
+      ublockShield.setActiveEngine('youtube_nocookie', 'YouTube No-Cookie (Korumalı)');
       return;
     }
 
     setDirectStreamUrl(null);
-    resolveDirectVideoStream(cinemaState.videoId, cinemaState.url).then((resolved) => {
+    ublockShield.setActiveEngine('youtube_nocookie', 'YouTube No-Cookie (Reklamsız Akış Aranıyor)');
+
+    resolveDirectVideoStream(
+      cinemaState.videoId,
+      cinemaState.url,
+      cinemaState.resolvedStreamUrl
+    ).then((resolved) => {
       if (cancelled) return;
       if (resolved) {
         setDirectStreamUrl(resolved);
+        const hlsMode = isHlsStreamUrl(resolved);
+        ublockShield.setActiveEngine(
+          hlsMode ? 'webgl_hls' : 'webgl_direct',
+          hlsMode ? 'WebGL HLS (m3u8) Reklamsız Akış' : 'WebGL Doğrudan Reklamsız Akış'
+        );
+      } else {
+        ublockShield.setActiveEngine('youtube_nocookie', 'YouTube No-Cookie (Korumalı)');
       }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [cinemaState.videoId, cinemaState.url]);
+  }, [
+    cinemaState.videoId,
+    cinemaState.url,
+    cinemaState.sourceType,
+    cinemaState.resolvedStreamUrl,
+    cinemaState.proxyStreamUrl,
+    cinemaState.preferProxyStream,
+    cinemaState.detectedProvider,
+    isExternalShieldedEmbed,
+    streamFallbackEmbedUrl,
+    shieldSnapshot.preferAdFreeDirectStream,
+    proxyStreamMode
+  ]);
+
+  const destroyHlsInstance = useCallback(() => {
+    if (hlsInstanceRef.current) {
+      try {
+        hlsInstanceRef.current.destroy();
+      } catch {}
+      hlsInstanceRef.current = null;
+    }
+  }, []);
+
+  // Helper: Attempts our signed CORS/Referer Proxy Stream bridge before falling back to shielded embed
+  const handleDirectStreamFailure = useCallback(() => {
+    const st = cinemaStateRef.current;
+    destroyHlsInstance();
+    loadedDirectSrcRef.current = '';
+
+    const bridgeUrl = resolveMediaBridgeUrl(st.proxyStreamUrl);
+    if (bridgeUrl && !usedProxyFallbackRef.current && directStreamUrlRef.current !== bridgeUrl) {
+      usedProxyFallbackRef.current = true;
+      const hlsMode = st.sourceType === 'hls' || isHlsStreamUrl(st.resolvedStreamUrl);
+      localYouTubeMediaController.updateProxyRuntimeState({
+        isProxyStreamActive: true,
+        proxyProviderName: st.detectedProvider || 'Proxy Akış Köprüsü'
+      });
+      ublockShield.setActiveEngine(
+        hlsMode ? 'webgl_hls' : 'webgl_direct',
+        hlsMode ? 'Proxy Akış Modu (HLS/CORS Temizleyici)' : 'Proxy Akış Modu (CORS Temizleyici)'
+      );
+      setDirectStreamUrl(bridgeUrl);
+      return;
+    }
+
+    localYouTubeMediaController.updateProxyRuntimeState({
+      isProxyStreamActive: false,
+      proxyProviderName: st.detectedProvider || null
+    });
+    localYouTubeMediaController.attachVideoElement(null);
+    try {
+      videoElement.pause();
+      videoElement.removeAttribute('src');
+      videoElement.load();
+    } catch {}
+    if (!isYouTubeId(st.videoId) && (st.embedUrl || st.url)) {
+      setStreamFallbackEmbedUrl(st.embedUrl || st.url);
+    }
+    setDirectStreamUrl(null);
+  }, [videoElement, destroyHlsInstance]);
 
   // Attach offscreen HTMLVideoElement to LocalYouTubeMediaController & bind lifecycle listeners
   useEffect(() => {
     const handleLoadedMetadata = () => {
       if (!directStreamUrlRef.current) return;
       const dur = Number(videoElement.duration) || 0;
-      if (dur > 5 && onVideoDurationRef.current) {
+      if (dur > 5 && Number.isFinite(dur) && onVideoDurationRef.current) {
         onVideoDurationRef.current(cinemaStateRef.current.videoId, dur);
       }
       const st = cinemaStateRef.current;
       const targetSec = computeTargetSeconds(st);
-      const clampedSec = dur > 5 ? targetSec % dur : targetSec;
+      const clampedSec = dur > 5 && Number.isFinite(dur) ? targetSec % dur : targetSec;
       try {
         if (Math.abs(videoElement.currentTime - clampedSec) > 1.0) {
           videoElement.currentTime = Math.max(0, clampedSec);
@@ -746,15 +1114,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
 
     const handleError = () => {
       if (!directStreamUrlRef.current) return;
-      // Seamless fallback to YouTube <iframe> if direct stream fails or lacks CORS
-      loadedDirectSrcRef.current = '';
-      localYouTubeMediaController.attachVideoElement(null);
-      try {
-        videoElement.pause();
-        videoElement.removeAttribute('src');
-        videoElement.load();
-      } catch {}
-      setDirectStreamUrl(null);
+      handleDirectStreamFailure();
     };
 
     videoElement.addEventListener('loadedmetadata', handleLoadedMetadata);
@@ -762,6 +1122,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     videoElement.addEventListener('error', handleError);
 
     return () => {
+      destroyHlsInstance();
       localYouTubeMediaController.attachVideoElement(null);
       videoElement.removeEventListener('loadedmetadata', handleLoadedMetadata);
       videoElement.removeEventListener('ended', handleEnded);
@@ -772,11 +1133,18 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         videoElement.load();
       } catch {}
     };
-  }, [videoElement, computeTargetSeconds, getEffectiveYouTubeVolume]);
+  }, [
+    videoElement,
+    destroyHlsInstance,
+    computeTargetSeconds,
+    getEffectiveYouTubeVolume,
+    handleDirectStreamFailure
+  ]);
 
-  // Sync offscreen HTMLVideoElement when directStreamUrl or cinemaState changes
+  // Sync offscreen HTMLVideoElement (MP4 / WebM or HLS.js .m3u8 with uBlock Ad-Stripper)
   useEffect(() => {
     if (!directStreamUrl) {
+      destroyHlsInstance();
       localYouTubeMediaController.attachVideoElement(null);
       if (loadedDirectSrcRef.current || videoElement.getAttribute('src')) {
         loadedDirectSrcRef.current = '';
@@ -808,17 +1176,53 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
 
     try {
       if (loadedDirectSrcRef.current !== directStreamUrl) {
+        destroyHlsInstance();
         loadedDirectSrcRef.current = directStreamUrl;
         theaterSurroundSound.notifyVideoTransition(cinemaState.videoId);
-        videoElement.src = directStreamUrl;
-        videoElement.load();
+
+        const useHls =
+          cinemaState.sourceType === 'hls' ||
+          isHlsStreamUrl(directStreamUrl) ||
+          (directStreamUrl.includes('/api/media/stream-proxy') &&
+            isHlsStreamUrl(cinemaState.resolvedStreamUrl));
+        if (useHls && Hls.isSupported()) {
+          const hls = new Hls({
+            enableWorker: true,
+            lowLatencyMode: false,
+            capLevelToPlayerSize: true,
+            maxBufferLength: isLowPowerDevice ? 12 : 20,
+            maxMaxBufferLength: isLowPowerDevice ? 24 : 40,
+            backBufferLength: 10,
+            pLoader: createUBlockHlsPlaylistLoader()
+          });
+          hlsInstanceRef.current = hls;
+          hls.loadSource(directStreamUrl);
+          hls.attachMedia(videoElement);
+          hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            if (isActive) {
+              videoElement.play().catch(() => {});
+            }
+          });
+          hls.on(Hls.Events.ERROR, (_evt, data) => {
+            if (data?.fatal) {
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                hls.recoverMediaError();
+              } else {
+                handleDirectStreamFailure();
+              }
+            }
+          });
+        } else {
+          videoElement.src = directStreamUrl;
+          videoElement.load();
+        }
       }
 
       videoElement.volume = THREE.MathUtils.clamp(effVol / 100, 0, 1);
       videoElement.muted = effVol === 0;
 
       const dur = Number(videoElement.duration) || cinemaState.duration || 0;
-      const clampedTarget = dur > 5 ? targetSec % dur : targetSec;
+      const clampedTarget = dur > 5 && Number.isFinite(dur) ? targetSec % dur : targetSec;
       if (
         videoElement.readyState >= 1 &&
         Math.abs(videoElement.currentTime - clampedTarget) > 2.2
@@ -840,6 +1244,8 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     directStreamUrl,
     cinemaState,
     videoElement,
+    isLowPowerDevice,
+    destroyHlsInstance,
     computeTargetSeconds,
     getEffectiveYouTubeVolume
   ]);
@@ -1192,10 +1598,10 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
     };
   }, [getEffectiveYouTubeVolume, videoElement]);
 
-  // Load YouTube IFrame API when fallback <iframe> mode is active (when directStreamUrl is null)
-  const isFallbackIframeMode = !directStreamUrl;
+  // Load privacy-hardened YouTube No-Cookie IFrame API ONLY when neither directStreamUrl nor shieldedEmbedUrl is active
+  const isFallbackYouTubeMode = !directStreamUrl && !shieldedEmbedUrl && isYouTubeId(sanitizeEmbedVideoId(cinemaState.videoId));
   useEffect(() => {
-    if (!isFallbackIframeMode) {
+    if (!isFallbackYouTubeMode) {
       if (ytPlayerRef.current) {
         try {
           ytPlayerRef.current.destroy?.();
@@ -1235,6 +1641,7 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       container.appendChild(mountEl);
 
       ytPlayerRef.current = new YT.Player(mountEl, {
+        host: 'https://www.youtube-nocookie.com',
         width: '100%',
         height: '100%',
         videoId: initialVid,
@@ -1416,11 +1823,11 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       if (pollTimer) clearTimeout(pollTimer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isFallbackIframeMode]);
+  }, [isFallbackYouTubeMode]);
 
   // Handle videoId changes or play/pause updates without destroying the YT.Player instance
   useEffect(() => {
-    if (directStreamUrl) return;
+    if (directStreamUrl || shieldedEmbedUrl) return;
     const player = ytPlayerRef.current;
     if (!player || !isPlayerReadyRef.current) return;
 
@@ -1495,6 +1902,35 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
       syncPlayerWithServer(true);
     }
   }, [resyncTrigger, syncPlayerWithServer]);
+
+  // Sync Watch postMessage playback bridge for supported shielded embeds (Vimeo / Dailymotion)
+  useEffect(() => {
+    if (!shieldedEmbedUrl || !shieldedIframeRef.current?.contentWindow) return;
+    const win = shieldedIframeRef.current.contentWindow;
+    const isActive = Boolean(
+      cinemaState.playing && !cinemaState.isPaused && !cinemaState.scheduledBreak?.isActive
+    );
+    const targetSec = Math.max(0, Math.floor(computeTargetSeconds(cinemaState)));
+    try {
+      const host = new URL(shieldedEmbedUrl).hostname.toLowerCase();
+      if (host.includes('vimeo.com')) {
+        win.postMessage(JSON.stringify({ method: 'setCurrentTime', value: targetSec }), 'https://player.vimeo.com');
+        win.postMessage(JSON.stringify({ method: isActive ? 'play' : 'pause' }), 'https://player.vimeo.com');
+      } else if (host.includes('dailymotion.com')) {
+        win.postMessage({ command: 'seek', parameters: [targetSec] }, 'https://geo.dailymotion.com');
+        win.postMessage({ command: isActive ? 'play' : 'pause' }, 'https://geo.dailymotion.com');
+      }
+    } catch {}
+  }, [
+    shieldedEmbedUrl,
+    cinemaState.playing,
+    cinemaState.isPaused,
+    cinemaState.startedAt,
+    cinemaState.pausedAtElapsed,
+    cinemaState.scheduledBreak?.isActive,
+    resyncTrigger,
+    computeTargetSeconds
+  ]);
 
   return (
     <group>
@@ -1579,18 +2015,12 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
         />
       )}
 
-      {/* 4. 3D IMAX Screen at Z = -25.72: True WebGL <videoTexture> Primary Path or Coplanar <Html transform> Fallback */}
+      {/* 4. 3D IMAX Screen at Z = -25.72: WebGL <videoTexture> (MP4/HLS) OR Shielded Sandboxed Embed / YT No-Cookie */}
       <group position={[0, 7.5, -25.80]}>
         {directStreamUrl ? (
           <mesh position={[0, 0, 0.08]}>
             <planeGeometry args={[SCREEN_WIDTH, SCREEN_HEIGHT]} />
-            <meshBasicMaterial toneMapped={false}>
-              <videoTexture
-                attach="map"
-                args={[videoElement]}
-                colorSpace={THREE.SRGBColorSpace}
-              />
-            </meshBasicMaterial>
+            <meshBasicMaterial map={videoTexture} toneMapped={false} />
           </mesh>
         ) : (
           <>
@@ -1606,7 +2036,9 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
               position={[0, 0, 0.08]}
               rotation={[0, 0, 0]}
               distanceFactor={SCREEN_DISTANCE_FACTOR}
-              pointerEvents="none"
+              pointerEvents={
+                shieldedEmbedUrl && shieldSnapshot.interactiveEmbedUnlocked ? 'auto' : 'none'
+              }
               style={{
                 width: `${SCREEN_CSS_PX_WIDTH}px`,
                 height: `${SCREEN_CSS_PX_HEIGHT}px`,
@@ -1614,7 +2046,8 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
                 padding: 0,
                 backgroundColor: '#000000',
                 overflow: 'hidden',
-                pointerEvents: 'none'
+                pointerEvents:
+                  shieldedEmbedUrl && shieldSnapshot.interactiveEmbedUnlocked ? 'auto' : 'none'
               }}
             >
               <div
@@ -1626,20 +2059,47 @@ export const CinemaScreen: React.FC<CinemaScreenProps> = ({
                   padding: 0,
                   backgroundColor: '#000000',
                   overflow: 'hidden',
-                  pointerEvents: 'none'
+                  pointerEvents:
+                    shieldedEmbedUrl && shieldSnapshot.interactiveEmbedUnlocked ? 'auto' : 'none'
                 }}
               >
-                <div
-                  ref={playerContainerRef}
-                  style={{
-                    width: '100%',
-                    height: '100%',
-                    margin: 0,
-                    padding: 0,
-                    border: 0,
-                    pointerEvents: 'none'
-                  }}
-                />
+                {shieldedEmbedUrl ? (
+                  <iframe
+                    ref={shieldedIframeRef}
+                    key={`${shieldedEmbedUrl}-${shieldSnapshot.blockPopups ? 'shield' : 'open'}`}
+                    src={shieldedEmbedUrl}
+                    title={cinemaState.title || 'Shielded Cinema Player'}
+                    referrerPolicy="no-referrer"
+                    allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+                    sandbox={
+                      shieldSnapshot.enabled && shieldSnapshot.blockPopups
+                        ? 'allow-scripts allow-same-origin allow-presentation allow-forms'
+                        : undefined
+                    }
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      margin: 0,
+                      padding: 0,
+                      border: 0,
+                      display: 'block',
+                      backgroundColor: '#000000',
+                      pointerEvents: shieldSnapshot.interactiveEmbedUnlocked ? 'auto' : 'none'
+                    }}
+                  />
+                ) : (
+                  <div
+                    ref={playerContainerRef}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      margin: 0,
+                      padding: 0,
+                      border: 0,
+                      pointerEvents: 'none'
+                    }}
+                  />
+                )}
               </div>
             </Html>
           </>

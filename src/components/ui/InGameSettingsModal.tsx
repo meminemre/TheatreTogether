@@ -14,7 +14,7 @@ import { AvatarStudioPreview } from '../3d/AvatarStudioPreview';
 import { AdvancedVoiceSettingsModal } from './AdvancedVoiceSettingsModal';
 import { spatialVoice } from '../../audio/spatialVoiceEngine';
 import { setMasterAudioVolume } from '../../audio/soundEffects';
-import { ICONIC_PRESETS } from './OnboardingWizard';
+import { ICONIC_PRESETS, FACIAL_HAIR_OPTIONS, EYE_COLORS } from './OnboardingWizard';
 
 interface InGameSettingsModalProps {
   isOpen: boolean;
@@ -75,21 +75,21 @@ const BACK_BLING_OPTIONS: { id: AvatarBackBling; label: string }[] = [
 ];
 
 const SKIN_TONES = [
-  { name: 'Porcelain', hex: '#fde6d8' },
-  { name: 'Peach', hex: '#fed7aa' },
-  { name: 'Warm Tan', hex: '#fcd34d' },
-  { name: 'Golden Bronze', hex: '#d97706' },
-  { name: 'Rich Mocha', hex: '#92400e' },
-  { name: 'Deep Espresso', hex: '#451a03' }
+  { name: 'Fair', hex: '#f4d6c4' },
+  { name: 'Light Warm', hex: '#e8be9e' },
+  { name: 'Olive Tan', hex: '#d8a47f' },
+  { name: 'Warm Bronze', hex: '#b9815a' },
+  { name: 'Rich Chestnut', hex: '#8c593b' },
+  { name: 'Deep Umber', hex: '#543422' }
 ];
 
 const HAIR_COLORS = [
-  { name: 'Espresso Black', hex: '#1e293b' },
-  { name: 'Chestnut Brown', hex: '#78350f' },
-  { name: 'Honey Blonde', hex: '#fbbf24' },
-  { name: 'Copper Auburn', hex: '#ea580c' },
-  { name: 'Crimson Rose', hex: '#e11d48' },
-  { name: 'Frost Silver', hex: '#e2e8f0' },
+  { name: 'Natural Black', hex: '#1b1817' },
+  { name: 'Dark Brown', hex: '#2c1e16' },
+  { name: 'Chestnut', hex: '#5c3d28' },
+  { name: 'Dirty Blonde', hex: '#b88b4a' },
+  { name: 'Auburn Red', hex: '#8f3d26' },
+  { name: 'Silver Gray', hex: '#b8bec8' },
   { name: 'Cyber Cyan', hex: '#06b6d4' }
 ];
 
@@ -397,6 +397,10 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                       characterType: 'custom',
                       presetId: undefined,
                       archetype: [
+                        'gmod_citizen',
+                        'gmod_agent',
+                        'gmod_rebel',
+                        'gmod_scientist',
                         'blocky_builder',
                         'blocky_explorer',
                         'brick_classic',
@@ -420,7 +424,7 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    const defaultPreset = localAvatar.presetId || 'blocky_builder';
+                    const defaultPreset = localAvatar.presetId || 'gmod_citizen';
                     const found =
                       ICONIC_PRESETS.find((p) => p.id === defaultPreset) || ICONIC_PRESETS[0];
                     setLocalAvatar((prev) => ({
@@ -438,17 +442,17 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                   }`}
                 >
                   <span>⭐</span>
-                  Iconic Presets
+                  GMod & Iconic
                 </button>
               </div>
 
               {localAvatar.characterType === 'preset' ? (
                 <div className="space-y-2.5">
-                  {/* 6 Iconic Preset Cards Grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                  {/* 10 GMod & Iconic Preset Cards Grid */}
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-[190px] overflow-y-auto pr-1">
                     {ICONIC_PRESETS.map((preset) => {
                       const isSelected =
-                        (localAvatar.presetId || 'blocky_builder') === preset.id;
+                        (localAvatar.presetId || 'gmod_citizen') === preset.id;
                       return (
                         <button
                           key={preset.id}
@@ -548,7 +552,7 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                     {(
                       [
                         { id: 'outfit', label: 'Outfit' },
-                        { id: 'hair', label: 'Hair & Skin' },
+                        { id: 'hair', label: 'Hair & Face' },
                         { id: 'headwear', label: 'Headwear' },
                         { id: 'eyewear', label: 'Eyewear' },
                         { id: 'backbling', label: 'Back Bling' }
@@ -702,6 +706,48 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
                             ))}
                           </div>
                         </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-[11px] text-[#8e8e93] mr-0.5">Göz:</span>
+                            {EYE_COLORS.map((ec) => (
+                              <button
+                                key={ec.hex}
+                                type="button"
+                                onClick={() =>
+                                  setLocalAvatar((prev) => ({ ...prev, eyeColor: ec.hex }))
+                                }
+                                title={ec.name}
+                                className={`w-5 h-5 rounded-[5px] border transition cursor-pointer ${
+                                  (localAvatar.eyeColor || '#3b6e8c') === ec.hex
+                                    ? 'border-white scale-110'
+                                    : 'border-white/[0.12] opacity-75 hover:opacity-100'
+                                }`}
+                                style={{ backgroundColor: ec.hex }}
+                              />
+                            ))}
+                          </div>
+                          {localAvatar.gender !== 'female' && (
+                            <div className="flex flex-wrap items-center gap-1">
+                              <span className="text-[11px] text-[#8e8e93] mr-0.5">Sakal:</span>
+                              {FACIAL_HAIR_OPTIONS.map((fh) => (
+                                <button
+                                  key={fh.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setLocalAvatar((prev) => ({ ...prev, facialHair: fh.id }))
+                                  }
+                                  className={`h-[24px] px-2 rounded-[5px] text-[11px] font-medium border transition cursor-pointer ${
+                                    (localAvatar.facialHair || 'none') === fh.id
+                                      ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
+                                      : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                                  }`}
+                                >
+                                  {fh.label}
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
                       </>
                     )}
 
@@ -787,7 +833,7 @@ export const InGameSettingsModal: React.FC<InGameSettingsModalProps> = ({
               </div>
             </div>
 
-            <div className="md:col-span-5 h-72 rounded-[8px] overflow-hidden border border-white/[0.08] bg-[#0c0c0e]">
+            <div className="md:col-span-5 h-72 md:h-[340px] rounded-[8px] overflow-hidden border border-white/[0.08] bg-[#0c0c0e]">
               <AvatarStudioPreview
                 avatarConfig={localAvatar}
                 speakingLevel={speakingLevel}

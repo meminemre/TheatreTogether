@@ -34,10 +34,11 @@ import {
 // Interactive popcorn bucket position on the Concession & Ticket Stand on the left lobby side (facing +X inward toward center walkway)
 export const POPCORN_BUCKET_WORLD_POS: [number, number, number] = [-10.1, 1.3, 12.25];
 
-// Kept exported for backwards-compatibility if referenced elsewhere
+// Projection Balcony console & quick-access portal coordinates
 export const BOOTH_CONSOLE_WORLD_POS: [number, number, number] = [0.0, 7.8, -2.55];
-export const BOOTH_ACCESS_LOWER_POS: [number, number, number] = [-8.2, 5.1, -2.6];
-export const BOOTH_ACCESS_UPPER_POS: [number, number, number] = [-5.8, 7.8, -1.8];
+export const BOOTH_ACCESS_LOWER_POS: [number, number, number] = [-12.6, 0.0, -0.85];
+export const BOOTH_ACCESS_TIER6_POS: [number, number, number] = [-7.8, 5.1, -0.85];
+export const BOOTH_ACCESS_UPPER_POS: [number, number, number] = [-4.65, 7.8, -0.85];
 
 export interface BoothAimedButtonInfo {
   id: string;
@@ -264,15 +265,19 @@ export function getFloorHeight(x: number, z: number, currentY = 0): number {
     return 0;
   }
 
-  // 2. Open-Front VIP Control Balcony at Top-Rear of Auditorium (Y = 7.80)
-  if (currentY >= 5.8 && z >= -3.35 && z <= -0.15 && Math.abs(x) <= 6.2) {
+  // 2. Open-Front VIP Control Balcony at Top-Rear of Auditorium (Y = 7.80, X in [-5.25, +5.25], Z in [-3.22, -0.18])
+  if (currentY >= 6.4 && Math.abs(x) <= 5.25 && z >= -3.22 && z <= -0.18) {
     return 7.8;
   }
 
-  // 3. Balcony Access Stairs connecting Tier 6 (Y = 5.10 at |X| = 7.8) up to Control Balcony (Y = 7.80 at |X| = 5.8)
-  if (z >= -3.4 && z <= -0.8 && Math.abs(x) >= 5.6 && Math.abs(x) <= 8.2 && currentY >= 4.2) {
-    const stairProgress = Math.max(0, Math.min(1, (7.8 - Math.abs(x)) / 2.0));
-    return 5.1 + stairProgress * 2.7;
+  // 3. Mezzanine Balcony Access Stairs along rear wall (Z in [-1.45, -0.18], |X| from 7.20 -> 5.20, Y from 5.10 -> 7.80)
+  // Guard prevents upward teleportation if player walks underneath from Tier 6 center.
+  if (currentY >= 4.4 && z >= -1.45 && z <= -0.18 && Math.abs(x) >= 5.08 && Math.abs(x) <= 7.32) {
+    const stairProgress = Math.max(0, Math.min(1, (7.20 - Math.abs(x)) / 2.0));
+    const stairY = 5.1 + stairProgress * 2.7;
+    if (currentY >= 6.4 || Math.abs(stairY - currentY) <= 1.25) {
+      return stairY;
+    }
   }
 
   // 4. Deep Recessed IMAX Stage Platform (Z < -24.2)
@@ -285,31 +290,26 @@ export function getFloorHeight(x: number, z: number, currentY = 0): number {
     return 0;
   }
 
-  // 6. Side Entrance Aisles from Left Door (X = -10) and Right Door (X = +10):
-  // Completely flat at Y = 0 all the way from Z = 0 into the Front Lounge area (Z = -15)!
-  // No rising ramps or elevated platforms at the entrance doors!
+  // 6. Flat Side Entrance Aisles from Left Door (X = -10) and Right Door (X = +10) strictly at Y = 0
   if (Math.abs(x) >= 8.4) {
     return 0;
   }
 
-  // 7. Top-Rear Riser Deck Behind Seats (Z in [-1.5, 0], |X| <= 7.0)
+  // 7. Continuous Top-Rear Tier 6 Deck & Corner Landings (Z in [-1.5, 0], |X| <= 8.4)
+  // Connects both Center Stairs and Left/Right Side Stairs seamlessly at Y = 5.10 with zero cliff drop.
   if (z > -1.5) {
-    if (Math.abs(x) <= 7.0) {
-      return 5.1;
-    }
-    return 0;
+    return 5.1;
   }
 
   // 8. Continuous Stair Ramp Collider for Center Stairs (|X| <= 1.0) and Side Stairs (|X| in [7.0, 8.4]):
-  // Smoothly slopes from VIP floor (Y = 0 at Z = -14.7) all the way up to Tier 6 deck (Y = 5.10 at Z = -1.5)
-  // Guarantees player walks up and down smoothly without micro-stutters or snagging on step edges!
+  // Smoothly slopes from VIP floor (Y = 0 at Z = -14.7) up to Tier 6 deck (Y = 5.10 at Z = -1.5)
   const isCenterAisle = Math.abs(x) <= 1.0;
   const isSideAisle = Math.abs(x) >= 7.0 && Math.abs(x) <= 8.4;
   if ((isCenterAisle || isSideAisle) && z >= -14.7 && z <= -1.5) {
-    return ((z - -14.7) / 13.2) * 5.10;
+    return ((z - -14.7) / 13.2) * 5.1;
   }
 
-  // 9. 6 Steep IMAX Stadium Seating Risers (Flat platforms for rows at +0.85m elevation per tier)
+  // 9. 6 Steep IMAX Stadium Seating Risers (+0.85m elevation per tier)
   for (const t of TIERS) {
     if (z <= t.zMax && z >= t.zMin) {
       return t.y;
@@ -330,11 +330,24 @@ export function checkPlayerCollision(x: number, z: number, currentY = 0): boolea
   // Exterior walls boundary: X is [-14.3, 14.3]
   if (x < -14.3 || x > 14.3) return false;
 
-  // If player is on the Elevated Open-Front Control Balcony or its Side Stairs (Y >= 5.6)
-  if (currentY >= 5.6) {
-    const inBalcony = Math.abs(x) <= 6.0 && z >= -3.15 && z <= -0.3;
-    const onBalconyStairs = Math.abs(x) >= 5.5 && Math.abs(x) <= 8.8 && z >= -3.5 && z <= -0.6;
+  // Elevated Open-Front Control Balcony & Upper Mezzanine Stairs (Y >= 6.3)
+  if (currentY >= 6.3) {
+    const inBalcony = Math.abs(x) <= 5.12 && z >= -3.05 && z <= -0.22;
+    const onBalconyStairs =
+      Math.abs(x) >= 5.02 && Math.abs(x) <= 7.45 && z >= -1.38 && z <= -0.22;
     return inBalcony || onBalconyStairs;
+  }
+
+  // Tier 6 Rear Deck & Lower Mezzanine Stair Transition Guard (4.4 <= Y < 6.3)
+  if (currentY >= 4.4) {
+    // Protective outer balustrade along |X| = 8.4 separating Tier 6 Corner Landings from Y = 0 hallways
+    if (z >= -1.55 && Math.abs(x) > 8.28) {
+      return false;
+    }
+    // Closed stair flank wall beneath upper mezzanine steps (forces clean entry from the foot at |X| >= 6.7)
+    if (z >= -1.46 && Math.abs(x) >= 4.95 && Math.abs(x) <= 6.65 && currentY < 5.5) {
+      return false;
+    }
   }
 
   // 1. Grand Lobby bounds: Z from 0.4 to 24.5
@@ -353,7 +366,6 @@ export function checkPlayerCollision(x: number, z: number, currentY = 0): boolea
   }
 
   // 2. Automated Side-Aisle Acoustic Double Doorways at Z = 0 (Left Door at X = -10.0, Right Door at X = +10.0)
-  // Per user request, doors are NEVER locked and always passable!
   if (z >= -0.42 && z <= 0.42) {
     const inLeftDoorway = x >= -11.85 && x <= -8.15;
     const inRightDoorway = x >= 8.15 && x <= 11.85;
@@ -686,6 +698,36 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
           borderColor: '#fbbf24',
           textColor: '#fffaed',
           glowColor: '#f59e0b'
+        }
+      ),
+    []
+  );
+
+  const boothEnterSignTex = useMemo(
+    () =>
+      createGlowingSignTexture(
+        'PROJEKSİYON BALKONU',
+        '[E] HIZLI GEÇİŞ • MERDİVEN VEYA ASANSÖR',
+        {
+          bgColor: '#07131f',
+          borderColor: '#38bdf8',
+          textColor: '#f0f9ff',
+          glowColor: '#0ea5e9'
+        }
+      ),
+    []
+  );
+
+  const boothExitSignTex = useMemo(
+    () =>
+      createGlowingSignTexture(
+        'SALONA İN',
+        '[E] ZEMİN KATA DÖN • VEYA MERDİVENDEN İN',
+        {
+          bgColor: '#07131f',
+          borderColor: '#10b981',
+          textColor: '#ecfdf5',
+          glowColor: '#10b981'
         }
       ),
     []
@@ -2284,13 +2326,27 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
       {/* 10. 6 STEEP IMAX STADIUM RISERS (+0.85m PER ROW FOR CLEAR SIGHTLINES)     */}
       {/* ========================================================================= */}
 
-      {/* Solid Rear Riser Backing Deck (Z: -1.5 to 0, X: -7.0 to +7.0, Y: 0 to 5.10) */}
+      {/* Continuous Solid Rear Riser Backing Deck (Z: -1.5 to 0, X: -8.4 to +8.4, Y: 0 to 5.10) */}
+      {/* Extends cleanly across both Side Stairs so Tier 6 Corner Landings have zero cliff drop */}
       <mesh
         position={[0, 2.55, -0.75]}
-        scale={[14.0, 5.1, 1.5]}
+        scale={[16.8, 5.1, 1.5]}
         geometry={STEP_BOX_GEO}
         material={theaterCarpetMat}
       />
+
+      {/* Protective Outer Balustrades on Left & Right Tier 6 Side Landings (|X| = 8.36, Y = 5.10) */}
+      {[-1, 1].map((side) => (
+        <group key={`tier6-landing-guard-${side}`} position={[side * 8.34, 5.1, -0.82]}>
+          <mesh position={[0, 0.45, 0]} scale={[0.1, 0.9, 1.38]} geometry={STEP_BOX_GEO}>
+            <meshStandardMaterial color="#0f172a" roughness={0.5} metalness={0.55} />
+          </mesh>
+          <mesh position={[0, 0.92, 0]} scale={[0.14, 0.04, 1.42]} geometry={STEP_BOX_GEO} material={CHROME_METAL_MAT} />
+          <mesh position={[0, 0.88, 0]} scale={[0.12, 0.025, 1.34]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+          {/* Subtle Glowing Floor Guide Leading Into Mezzanine Stairs */}
+          <mesh position={[-side * 0.52, 0.014, 0]} scale={[0.92, 0.012, 0.06]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+        </group>
+      ))}
 
       {TIERS.map((t, tierIdx) => {
         const depth = t.zMax - t.zMin;
@@ -2411,72 +2467,147 @@ export const CinemaMap: React.FC<CinemaMapProps> = ({
       })}
 
       {/* ========================================================================= */}
-      {/* 11. OPEN-FRONT VIP CONTROL BALCONY (Y = 7.8, Z = -3.2..0) & 3D DESK       */}
+      {/* 11. OPEN-FRONT VIP CONTROL BALCONY (Y = 7.8) & CONFLICT-FREE MEZZANINE    */}
       {/* ========================================================================= */}
 
-      {/* Left & Right Balcony Access Steps from Tier 6 (Y = 5.10 at |X|=8.4) up to Balcony (Y = 7.80 at |X|=5.8) */}
-      {[0, 1, 2, 3, 4, 5].map((stepIdx) => {
-        const stepY = 5.1 + (stepIdx + 1) * 0.45;
-        const stepOffsetX = 8.2 - stepIdx * 0.44;
+      {/* Left & Right 9-Step Mezzanine Balcony Stairs strictly along rear wall (Z in [-1.42, -0.22]) */}
+      {/* Rises cleanly ONLY above Tier 6 Deck (Y = 5.10 -> 7.80, |X| = 7.20 -> 5.20), zero clipping! */}
+      {[-1, 1].map((side) => {
+        const numSteps = 9;
+        const stepRun = 2.0 / numSteps;
+        const stepRise = 2.7 / numSteps;
         return (
-          <group key={`balcony-access-${stepIdx}`}>
-            {/* Left Balcony Stair */}
+          <group key={`mezzanine-staircase-${side}`}>
+            {Array.from({ length: numSteps }).map((_, stepIdx) => {
+              const stepHeight = (stepIdx + 1) * stepRise;
+              const stepTopY = 5.1 + stepHeight;
+              const stepCenterX = side * (7.2 - (stepIdx + 0.5) * stepRun);
+              const stepOuterEdgeX = side * (7.2 - stepIdx * stepRun - 0.025);
+              return (
+                <group key={`mezz-step-${side}-${stepIdx}`}>
+                  {/* Step Block seated strictly on Y = 5.10 deck */}
+                  <mesh
+                    position={[stepCenterX, 5.1 + stepHeight / 2, -0.82]}
+                    scale={[stepRun + 0.015, stepHeight, 1.2]}
+                    geometry={STEP_BOX_GEO}
+                    material={theaterCarpetMat}
+                  />
+                  {/* Crisp Cyan LED Tread Nosing */}
+                  <mesh
+                    position={[stepOuterEdgeX, stepTopY + 0.012, -0.82]}
+                    scale={[0.045, 0.024, 1.14]}
+                    geometry={STEP_BOX_GEO}
+                    material={LED_CYAN_MAT}
+                  />
+                </group>
+              );
+            })}
+
+            {/* Closed Front Architectural Stringer Wall under upper steps (separates Tier 6 cleanly) */}
             <mesh
-              position={[-stepOffsetX, stepY / 2, -2.0]}
-              scale={[0.46, stepY, 2.2]}
+              position={[side * 5.95, 5.1 + 1.35, -1.44]}
+              scale={[1.55, 2.7, 0.08]}
               geometry={STEP_BOX_GEO}
-              material={theaterCarpetMat}
+            >
+              <meshStandardMaterial color="#0b1120" roughness={0.55} metalness={0.45} />
+            </mesh>
+
+            {/* Sloped Front Safety Handrail along Mezzanine Stairs (Z = -1.44, Y = 5.1 -> 7.8) */}
+            <mesh
+              position={[side * 6.2, 5.1 + 1.35 + 0.88, -1.44]}
+              rotation={[0, 0, -side * Math.atan2(2.7, 2.0)]}
+              scale={[3.38, 0.045, 0.075]}
+              geometry={STEP_BOX_GEO}
+              material={CHROME_METAL_MAT}
             />
             <mesh
-              position={[-stepOffsetX, stepY + 0.015, -2.0]}
-              scale={[0.06, 0.03, 2.1]}
+              position={[side * 6.2, 5.1 + 1.35 + 0.84, -1.47]}
+              rotation={[0, 0, -side * Math.atan2(2.7, 2.0)]}
+              scale={[3.34, 0.02, 0.02]}
               geometry={STEP_BOX_GEO}
               material={LED_CYAN_MAT}
             />
-            {/* Right Balcony Stair */}
-            <mesh
-              position={[stepOffsetX, stepY / 2, -2.0]}
-              scale={[0.46, stepY, 2.2]}
-              geometry={STEP_BOX_GEO}
-              material={theaterCarpetMat}
-            />
-            <mesh
-              position={[stepOffsetX, stepY + 0.015, -2.0]}
-              scale={[0.06, 0.03, 2.1]}
-              geometry={STEP_BOX_GEO}
-              material={LED_CYAN_MAT}
-            />
+            {/* Handrail Vertical Baluster Posts */}
+            {[0, 0.5, 1].map((frac, pIdx) => {
+              const postX = side * (7.2 - frac * 2.0);
+              const postBaseY = 5.1 + frac * 2.7;
+              return (
+                <mesh
+                  key={`post-${side}-${pIdx}`}
+                  position={[postX, postBaseY + 0.44, -1.44]}
+                  scale={[0.06, 0.88, 0.06]}
+                  geometry={STEP_BOX_GEO}
+                  material={BRUSHED_METAL_MAT}
+                />
+              );
+            })}
           </group>
         );
       })}
 
-      {/* OPEN-FRONT VIP CONTROL & PROJECTION BALCONY (Y = 7.8, Z = -3.2 to -0.25, X = -5.8 to +5.8) */}
-      {/* Completely open front — NO glass window, NO glare, NO volumetric projector beam! */}
+      {/* 3D Illuminated Quick-Access Portal Kiosk on Ground Floor (Left of Left Auditorium Door, X = -12.6, Y = 0) */}
+      <group position={[-12.6, 0, -0.46]}>
+        <mesh position={[0, 1.35, 0]} scale={[1.72, 2.7, 0.14]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#0b1120" roughness={0.4} metalness={0.65} />
+        </mesh>
+        <mesh position={[0, 2.72, 0.03]} scale={[1.76, 0.06, 0.18]} geometry={STEP_BOX_GEO} material={CHROME_METAL_MAT} />
+        <mesh position={[-0.84, 1.35, 0.06]} scale={[0.04, 2.6, 0.04]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+        <mesh position={[0.84, 1.35, 0.06]} scale={[0.04, 2.6, 0.04]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+        <mesh position={[0, 1.98, -0.085]} rotation={[0, Math.PI, 0]}>
+          <planeGeometry args={[1.48, 0.52]} />
+          <meshBasicMaterial map={boothEnterSignTex} toneMapped={false} />
+        </mesh>
+        {/* Floor Indicator Pad in Front of Kiosk */}
+        <mesh position={[0, 0.015, -0.45]} rotation={[-Math.PI / 2, 0, 0]}>
+          <planeGeometry args={[1.5, 0.72]} />
+          <meshBasicMaterial color="#38bdf8" transparent opacity={0.18} />
+        </mesh>
+      </group>
+
+      {/* OPEN-FRONT VIP CONTROL & PROJECTION BALCONY (Y = 7.8, Z = -3.25 to -0.25, X = -5.25 to +5.25) */}
       <group position={[0, 7.8, 0]}>
-        {/* Balcony Floor Slab (Y = 7.64 to 7.80) */}
-        <mesh position={[0, -0.08, -1.75]} scale={[11.8, 0.16, 3.0]} geometry={STEP_BOX_GEO}>
-          <meshStandardMaterial color="#111827" roughness={0.45} metalness={0.3} />
+        {/* Balcony Floor Slab (Y = 7.62 to 7.80) */}
+        <mesh position={[0, -0.09, -1.75]} scale={[10.5, 0.18, 3.0]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#111827" roughness={0.45} metalness={0.35} />
         </mesh>
 
         {/* Balcony Plush Carpet Runner */}
         <mesh position={[0, 0.008, -1.75]} rotation={[-Math.PI / 2, 0, 0]} material={theaterCarpetMat}>
-          <planeGeometry args={[11.4, 2.8]} />
+          <planeGeometry args={[10.2, 2.8]} />
         </mesh>
 
-        {/* Low Minimalist Matte-Black Front Safety Railing (Height = 0.90m, Z = -3.2) */}
-        <mesh position={[0, 0.45, -3.2]} scale={[11.8, 0.9, 0.12]} geometry={STEP_BOX_GEO}>
-          <meshStandardMaterial color="#0f172a" roughness={0.5} metalness={0.6} />
+        {/* Low Minimalist Matte-Black Front Safety Railing (Height = 0.90m, Z = -3.20) */}
+        <mesh position={[0, 0.45, -3.2]} scale={[10.5, 0.9, 0.12]} geometry={STEP_BOX_GEO}>
+          <meshStandardMaterial color="#0f172a" roughness={0.48} metalness={0.62} />
         </mesh>
-        <mesh position={[0, 0.91, -3.2]} scale={[11.84, 0.04, 0.16]} geometry={STEP_BOX_GEO} material={CHROME_METAL_MAT} />
-        <mesh position={[0, 0.88, -3.27]} scale={[11.6, 0.025, 0.02]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+        <mesh position={[0, 0.91, -3.2]} scale={[10.56, 0.04, 0.16]} geometry={STEP_BOX_GEO} material={CHROME_METAL_MAT} />
+        <mesh position={[0, 0.88, -3.27]} scale={[10.35, 0.025, 0.02]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
 
-        {/* Low Side Balustrades Behind Access Steps */}
-        <mesh position={[-5.85, 0.45, -0.6]} scale={[0.14, 0.9, 0.7]} geometry={STEP_BOX_GEO}>
-          <meshStandardMaterial color="#0f172a" roughness={0.5} />
-        </mesh>
-        <mesh position={[5.85, 0.45, -0.6]} scale={[0.14, 0.9, 0.7]} geometry={STEP_BOX_GEO}>
-          <meshStandardMaterial color="#0f172a" roughness={0.5} />
-        </mesh>
+        {/* Aligned Side Balustrades (Z = -3.22 to -1.42) — Leaves Mezzanine Stair Entry (Z = -1.42..-0.22) 100% Open */}
+        {[-1, 1].map((side) => (
+          <group key={`balcony-side-rail-${side}`} position={[side * 5.2, 0, -2.32]}>
+            <mesh position={[0, 0.45, 0]} scale={[0.12, 0.9, 1.82]} geometry={STEP_BOX_GEO}>
+              <meshStandardMaterial color="#0f172a" roughness={0.48} metalness={0.62} />
+            </mesh>
+            <mesh position={[0, 0.91, 0]} scale={[0.16, 0.04, 1.86]} geometry={STEP_BOX_GEO} material={CHROME_METAL_MAT} />
+            <mesh position={[side * 0.07, 0.88, 0]} scale={[0.02, 0.025, 1.8]} geometry={STEP_BOX_GEO} material={LED_CYAN_MAT} />
+          </group>
+        ))}
+
+        {/* Upper Balcony Quick-Exit Wall Panel ([E] -> Return to Auditorium Floor) */}
+        <group position={[-4.65, 0, -0.34]}>
+          <mesh position={[0, 1.35, 0]} scale={[1.38, 1.65, 0.08]} geometry={STEP_BOX_GEO}>
+            <meshStandardMaterial color="#0b1120" roughness={0.42} metalness={0.65} />
+          </mesh>
+          <mesh position={[0, 1.52, -0.055]} rotation={[0, Math.PI, 0]}>
+            <planeGeometry args={[1.24, 0.44]} />
+            <meshBasicMaterial map={boothExitSignTex} toneMapped={false} />
+          </mesh>
+          <mesh position={[0, 0.015, -0.45]} rotation={[-Math.PI / 2, 0, 0]}>
+            <planeGeometry args={[1.2, 0.64]} />
+            <meshBasicMaterial color="#10b981" transparent opacity={0.18} />
+          </mesh>
+        </group>
 
         {/* PHYSICAL 3D MASTER CONTROL DESK ALONG FRONT BALCONY RAILING ([0, 7.8, -2.65]) */}
         <group position={[0, 0, -2.65]}>

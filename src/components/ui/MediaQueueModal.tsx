@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   X,
   Play,
@@ -20,7 +20,12 @@ import {
   Sun,
   Speaker,
   Sliders,
-  DoorOpen
+  DoorOpen,
+  ShieldCheck,
+  ShieldOff,
+  Loader2,
+  MousePointerClick,
+  Server
 } from 'lucide-react';
 import {
   CinemaState,
@@ -28,16 +33,21 @@ import {
   QueueControlMode,
   BoothControlState,
   DrcPreset,
-  SurroundSoundMode
+  SurroundSoundMode,
+  MediaPlayExtra,
+  MediaAlternativeSource
 } from '../../types/cinema';
 import { theaterSurroundSound } from '../../audio/theaterSurroundSound';
-import { PRESET_VIDEOS, extractYouTubeId } from '../../utils/youtube';
+import { PRESET_VIDEOS, resolveUniversalMediaInput } from '../../utils/youtube';
+import { classifyStreamingUrl } from '../../utils/smartUrlResolver';
+import { ublockShield, UBlockShieldSnapshot } from '../../utils/ublockEngine';
 import { RADIAL_EMOJI_OPTIONS } from './EmojiReactionRadialMenu';
 import {
   localYouTubeMediaController,
   CaptionTrackOption,
   AudioTrackOption,
-  PlaybackQualityOption
+  PlaybackQualityOption,
+  ProxyStreamMode
 } from '../3d/CinemaScreen';
 
 interface MediaQueueModalProps {
@@ -53,8 +63,8 @@ interface MediaQueueModalProps {
   onUpdateBoothState?: (updates: Partial<BoothControlState>) => void;
   onResyncVideo?: () => void;
   onSeekVideo?: (targetSeconds: number) => void;
-  onPlayVideo: (videoId: string, title: string, url: string) => void;
-  onAddToQueue: (videoId: string, title: string, url: string) => void;
+  onPlayVideo: (videoId: string, title: string, url: string, extra?: MediaPlayExtra) => void;
+  onAddToQueue: (videoId: string, title: string, url: string, extra?: MediaPlayExtra) => void;
   onSkipVideo: () => void;
   onTogglePlayback: () => void;
   onSendReaction: (emoji: string) => void;
@@ -122,9 +132,19 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   onClearBreak
 }) => {
   const [urlInput, setUrlInput] = useState('');
+  const [isResolvingUrl, setIsResolvingUrl] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
+  const [shieldState, setShieldState] = useState<UBlockShieldSnapshot>(() =>
+    ublockShield.getState()
+  );
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    return ublockShield.subscribe(() => {
+      setShieldState(ublockShield.getState());
+    });
+  }, []);
 
   // Intermission (Ara Verme) State
   const [breakMins, setBreakMins] = useState<number>(5);
@@ -150,6 +170,21 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
   const [quality, setQuality] = useState<PlaybackQualityOption>(
     initialLocalPrefs.playbackQuality
   );
+  const [proxyStreamMode, setProxyStreamMode] = useState<ProxyStreamMode>(
+    initialLocalPrefs.proxyStreamMode
+  );
+  const [isProxyStreamActive, setIsProxyStreamActive] = useState<boolean>(
+    initialLocalPrefs.isProxyStreamActive
+  );
+  const [proxyProviderName, setProxyProviderName] = useState<string | null>(
+    initialLocalPrefs.proxyProviderName
+  );
+  const [proxySanitizedAdsCount, setProxySanitizedAdsCount] = useState<number>(
+    initialLocalPrefs.proxySanitizedAdsCount
+  );
+
+  // Real-time Smart URL Resolver classification as the user types/pastes a streaming URL
+  const liveSmartUrlInfo = useMemo(() => classifyStreamingUrl(urlInput), [urlInput]);
 
   const canModifyQueue = queueControlMode === 'public' || isStaff;
 
@@ -205,6 +240,10 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
       setAudioTrackId(st.selectedAudioTrackId);
       setAudioTracks([...st.availableAudioTracks]);
       setQuality(st.playbackQuality);
+      setProxyStreamMode(st.proxyStreamMode);
+      setIsProxyStreamActive(st.isProxyStreamActive);
+      setProxyProviderName(st.proxyProviderName);
+      setProxySanitizedAdsCount(st.proxySanitizedAdsCount);
       setTimeout(() => {
         inputRef.current?.focus();
       }, 80);
@@ -220,6 +259,10 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
       setAudioTrackId(st.selectedAudioTrackId);
       setAudioTracks([...st.availableAudioTracks]);
       setQuality(st.playbackQuality);
+      setProxyStreamMode(st.proxyStreamMode);
+      setIsProxyStreamActive(st.isProxyStreamActive);
+      setProxyProviderName(st.proxyProviderName);
+      setProxySanitizedAdsCount(st.proxySanitizedAdsCount);
     });
     return unsubscribe;
   }, []);
@@ -279,50 +322,160 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
     setTimeout(() => setErrorMsg(''), 4000);
   };
 
-  const handlePlaySubmit = (e?: React.FormEvent) => {
+  const handlePlaySubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     if (!canModifyQueue) {
       triggerStaffOnlyBanner();
       return;
     }
-    if (!urlInput.trim()) return;
+    if (!urlInput.trim() || isResolvingUrl) return;
 
-    const videoId = extractYouTubeId(urlInput);
-    if (!videoId) {
-      setErrorMsg('Please enter a valid YouTube URL or Video ID');
-      setTimeout(() => setErrorMsg(''), 3000);
-      return;
-    }
-
-    onPlayVideo(videoId, `Video [${videoId}]`, urlInput);
-    setUrlInput('');
+    setIsResolvingUrl(true);
     setErrorMsg('');
-    setSuccessMsg('Video started on screen');
-    setTimeout(() => {
-      setSuccessMsg('');
-      onClose();
-    }, 800);
+    try {
+      const resolved = await resolveUniversalMediaInput(urlInput, {
+        forceProxyResolve: proxyStreamMode === 'always'
+      });
+      if (!resolved) {
+        setErrorMsg(
+          'Geçerli bir YouTube bağlantısı, .mp4/.m3u8 akışı veya dizi/film sayfa linki girin.'
+        );
+        setTimeout(() => setErrorMsg(''), 3500);
+        return;
+      }
+
+      onPlayVideo(resolved.videoId, resolved.title, resolved.url, {
+        sourceType: resolved.sourceType,
+        resolvedStreamUrl: resolved.resolvedStreamUrl,
+        proxyStreamUrl: resolved.proxyStreamUrl,
+        preferProxyStream:
+          proxyStreamMode === 'off'
+            ? false
+            : proxyStreamMode === 'always'
+            ? true
+            : resolved.preferProxyStream,
+        detectedProvider: resolved.detectedProvider,
+        embedUrl: resolved.embedUrl,
+        alternatives: resolved.alternatives,
+        subtitles: resolved.subtitles,
+        detectionSummary: resolved.detectionSummary
+      });
+      setUrlInput('');
+      setErrorMsg('');
+      const blockedNote =
+        resolved.blockedTrackersCount && resolved.blockedTrackersCount > 0
+          ? ` (${resolved.blockedTrackersCount} reklam/izleyici temizlendi)`
+          : '';
+      const altNote =
+        resolved.alternatives && resolved.alternatives.length > 1
+          ? ` · ${resolved.alternatives.length} kaynak bulundu`
+          : '';
+      const proxyNote =
+        resolved.proxyStreamUrl && proxyStreamMode !== 'off' && resolved.preferProxyStream
+          ? ' · Proxy Temizleme aktif'
+          : '';
+      setSuccessMsg(
+        resolved.sourceType === 'hls' || resolved.sourceType === 'direct'
+          ? `Smart URL Resolver: Temiz 3B akış tüm salonda başlatıldı${proxyNote}${altNote}${blockedNote}`
+          : resolved.sourceType === 'shielded_embed'
+          ? `Smart URL Resolver: Gömülü oynatıcı kalkanla açıldı${altNote}${blockedNote}`
+          : `Reklamsız YouTube akışı başlatıldı${blockedNote}`
+      );
+      setTimeout(() => {
+        setSuccessMsg('');
+        onClose();
+      }, 1100);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Bağlantı çözümlenemedi, lütfen tekrar deneyin.'
+      );
+      setTimeout(() => setErrorMsg(''), 4000);
+    } finally {
+      setIsResolvingUrl(false);
+    }
   };
 
-  const handleQueueSubmit = () => {
+  const handleQueueSubmit = async () => {
     if (!canModifyQueue) {
       triggerStaffOnlyBanner();
       return;
     }
-    if (!urlInput.trim()) return;
+    if (!urlInput.trim() || isResolvingUrl) return;
 
-    const videoId = extractYouTubeId(urlInput);
-    if (!videoId) {
-      setErrorMsg('Please enter a valid YouTube URL or Video ID');
-      setTimeout(() => setErrorMsg(''), 3000);
+    setIsResolvingUrl(true);
+    setErrorMsg('');
+    try {
+      const resolved = await resolveUniversalMediaInput(urlInput, {
+        forceProxyResolve: proxyStreamMode === 'always'
+      });
+      if (!resolved) {
+        setErrorMsg(
+          'Geçerli bir YouTube bağlantısı, .mp4/.m3u8 akışı veya dizi/film sayfa linki girin.'
+        );
+        setTimeout(() => setErrorMsg(''), 3500);
+        return;
+      }
+
+      onAddToQueue(resolved.videoId, resolved.title, resolved.url, {
+        sourceType: resolved.sourceType,
+        resolvedStreamUrl: resolved.resolvedStreamUrl,
+        proxyStreamUrl: resolved.proxyStreamUrl,
+        preferProxyStream:
+          proxyStreamMode === 'off'
+            ? false
+            : proxyStreamMode === 'always'
+            ? true
+            : resolved.preferProxyStream,
+        detectedProvider: resolved.detectedProvider,
+        embedUrl: resolved.embedUrl,
+        alternatives: resolved.alternatives,
+        subtitles: resolved.subtitles,
+        detectionSummary: resolved.detectionSummary
+      });
+      setUrlInput('');
+      setErrorMsg('');
+      setSuccessMsg(`Sıraya eklendi: ${resolved.title}`);
+      setTimeout(() => setSuccessMsg(''), 2500);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Bağlantı çözümlenemedi, lütfen tekrar deneyin.'
+      );
+      setTimeout(() => setErrorMsg(''), 4000);
+    } finally {
+      setIsResolvingUrl(false);
+    }
+  };
+
+  const handleSwitchAlternativeSource = (alt: MediaAlternativeSource) => {
+    if (!canModifyQueue) {
+      triggerStaffOnlyBanner();
       return;
     }
+    onPlayVideo(alt.videoId, cinemaState.title, cinemaState.url, {
+      sourceType: alt.sourceType,
+      resolvedStreamUrl: alt.resolvedStreamUrl,
+      proxyStreamUrl: alt.proxyStreamUrl,
+      preferProxyStream: Boolean(alt.proxyStreamUrl && proxyStreamMode !== 'off'),
+      detectedProvider: cinemaState.detectedProvider || alt.host,
+      embedUrl: alt.embedUrl,
+      alternatives: cinemaState.alternatives,
+      subtitles: cinemaState.subtitles,
+      detectionSummary: `Aktif kaynak: ${alt.label} (Tüm salonda senkronize)`
+    });
+    setSuccessMsg(`Kaynak değiştirildi: ${alt.label}`);
+    setTimeout(() => setSuccessMsg(''), 2200);
+  };
 
-    onAddToQueue(videoId, `Queued [${videoId}]`, urlInput);
-    setUrlInput('');
-    setErrorMsg('');
-    setSuccessMsg('Added to queue');
-    setTimeout(() => setSuccessMsg(''), 2500);
+  const handleProxyStreamModeChange = (nextMode: ProxyStreamMode) => {
+    localYouTubeMediaController.setProxyStreamMode(nextMode);
+    setSuccessMsg(
+      nextMode === 'auto'
+        ? 'Proxy Akış Modu: Otomatik (Dizi/film siteleri sunucu üzerinden temizlenir)'
+        : nextMode === 'always'
+        ? 'Proxy Akış Modu: Her Zaman Aktif (Tüm harici akışlar temizlenir)'
+        : 'Proxy Akış Modu: Doğrudan (Yalnızca CORS gerekirse proxy kullanılır)'
+    );
+    setTimeout(() => setSuccessMsg(''), 2400);
   };
 
   const handleSelectPreset = (preset: (typeof PRESET_VIDEOS)[0]) => {
@@ -440,11 +593,16 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
             </div>
           )}
 
-          {/* YouTube URL Form */}
+          {/* Universal Video / YouTube / Movie & Series Link Form */}
           <form onSubmit={handlePlaySubmit} className="space-y-2.5">
-            <label className="block text-xs font-medium text-[#8e8e93]">
-              YouTube Video URL or ID
-            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="block text-xs font-medium text-[#f4f4f6]">
+                Smart URL Resolver · Dizi / Film Sayfası, YouTube veya Akış Linki
+              </label>
+              <span className="text-[11px] text-[#8e8e93] whitespace-nowrap">
+                Oto-Ayıklama · Proxy Temizleme · Senkron
+              </span>
+            </div>
             <div className="relative">
               <LinkIcon className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8e8e93]" />
               <input
@@ -452,10 +610,46 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                 type="text"
                 value={urlInput}
                 onChange={(e) => setUrlInput(e.target.value)}
-                placeholder="https://www.youtube.com/watch?v=..."
-                className="w-full h-[36px] pl-9 pr-3 rounded-[8px] bg-[#141417] border border-white/[0.08] text-[#f4f4f6] placeholder-[#8e8e93] text-xs focus:outline-none focus:border-white/25 transition"
+                disabled={isResolvingUrl}
+                placeholder="Dizi/film sayfası, Vidmoly/OK.ru, YouTube veya .m3u8/.mp4 linki yapıştırın"
+                className="w-full h-[36px] pl-9 pr-3 rounded-[8px] bg-[#141417] border border-white/[0.08] text-[#f4f4f6] placeholder-[#8e8e93] text-xs focus:outline-none focus:border-white/25 transition disabled:opacity-60"
               />
             </div>
+
+            {/* Real-Time Smart URL Resolver Detection Preview */}
+            {liveSmartUrlInfo.kind !== 'empty' && (
+              <div
+                className={`px-3 py-2 rounded-[8px] border text-[11px] flex items-center justify-between gap-2 ${
+                  liveSmartUrlInfo.isAdBlocked
+                    ? 'bg-[#141417] border-[#e50914]/40 text-[#e50914]'
+                    : liveSmartUrlInfo.isKnownStreamingSite
+                    ? 'bg-[#141417] border-[#38bdf8]/35 text-[#f4f4f6]'
+                    : 'bg-[#141417] border-white/[0.08] text-[#8e8e93]'
+                }`}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {liveSmartUrlInfo.isAdBlocked ? (
+                    <ShieldAlert className="w-3.5 h-3.5 text-[#e50914] shrink-0" />
+                  ) : (
+                    <Server
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        liveSmartUrlInfo.shouldProxySanitize && proxyStreamMode !== 'off'
+                          ? 'text-[#38bdf8]'
+                          : 'text-emerald-400'
+                      }`}
+                    />
+                  )}
+                  <span className="truncate">{liveSmartUrlInfo.summary}</span>
+                </div>
+                {liveSmartUrlInfo.shouldProxySanitize &&
+                  !liveSmartUrlInfo.isAdBlocked &&
+                  proxyStreamMode !== 'off' && (
+                    <span className="text-[10px] font-mono text-[#38bdf8] whitespace-nowrap shrink-0">
+                      Proxy Modu
+                    </span>
+                  )}
+              </div>
+            )}
 
             {errorMsg && (
               <div className="p-2.5 rounded-[8px] bg-[#141417] border border-[#e50914]/40 text-xs text-[#e50914] flex items-center gap-2">
@@ -473,18 +667,29 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
             <div className="flex gap-2 pt-1">
               <button
                 type="submit"
-                className="flex-1 h-[36px] px-4 rounded-[8px] bg-[#e50914] hover:bg-[#e50914]/90 text-white font-medium text-xs flex items-center justify-center gap-1.5 transition cursor-pointer"
+                disabled={isResolvingUrl}
+                className="flex-1 h-[36px] px-4 rounded-[8px] bg-[#e50914] hover:bg-[#e50914]/90 text-white font-medium text-xs flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
               >
-                <Play className="w-3.5 h-3.5 fill-current" />
-                Play Now
+                {isResolvingUrl ? (
+                  <>
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <span>Sayfadaki video & reklamsız akış bulunuyor...</span>
+                  </>
+                ) : (
+                  <>
+                    <Play className="w-3.5 h-3.5 fill-current" />
+                    <span>Otomatik Bul ve Oynat</span>
+                  </>
+                )}
               </button>
               <button
                 type="button"
+                disabled={isResolvingUrl}
                 onClick={handleQueueSubmit}
-                className="flex-1 h-[36px] px-4 rounded-[8px] bg-[#141417] hover:bg-white/[0.08] text-[#f4f4f6] font-medium text-xs border border-white/[0.08] flex items-center justify-center gap-1.5 transition cursor-pointer"
+                className="flex-1 h-[36px] px-4 rounded-[8px] bg-[#141417] hover:bg-white/[0.08] text-[#f4f4f6] font-medium text-xs border border-white/[0.08] flex items-center justify-center gap-1.5 transition cursor-pointer disabled:opacity-60 whitespace-nowrap"
               >
                 <Plus className="w-3.5 h-3.5" />
-                Add to Queue
+                <span>Sıraya Ekle</span>
               </button>
             </div>
           </form>
@@ -601,6 +806,56 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+
+            {/* 3b. Proxy Stream Mode (Server-Side Ad-Injector Sanitizer via localYouTubeMediaController) */}
+            <div className="pt-2 border-t border-white/[0.06] flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-xs min-w-0">
+                <Server
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isProxyStreamActive ? 'text-[#38bdf8]' : 'text-[#8e8e93]'
+                  }`}
+                />
+                <span className="text-[#f4f4f6] font-medium whitespace-nowrap">
+                  Proxy Stream Mode
+                </span>
+                <span aria-hidden="true" className="text-[#8e8e93]">
+                  ·
+                </span>
+                <span className="text-[11px] text-[#8e8e93] truncate tabular-nums">
+                  {isProxyStreamActive
+                    ? `Aktif (${proxyProviderName || cinemaState.detectedProvider || 'Akış Proxy'})${
+                        proxySanitizedAdsCount > 0
+                          ? ` · ${proxySanitizedAdsCount} reklam temizlendi`
+                          : ''
+                      }`
+                    : proxyStreamMode === 'off'
+                    ? 'Doğrudan Akış'
+                    : 'Akış sitelerinde otomatik temizler'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1">
+                {(
+                  [
+                    { id: 'auto', label: 'Otomatik' },
+                    { id: 'always', label: 'Her Zaman' },
+                    { id: 'off', label: 'Doğrudan' }
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => handleProxyStreamModeChange(opt.id)}
+                    className={`h-[26px] px-2.5 rounded-[6px] text-[11px] font-medium border transition cursor-pointer whitespace-nowrap ${
+                      proxyStreamMode === opt.id
+                        ? 'bg-[#38bdf8]/15 border-[#38bdf8]/50 text-[#38bdf8]'
+                        : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
               </div>
             </div>
 
@@ -1109,6 +1364,156 @@ export const MediaQueueModal: React.FC<MediaQueueModalProps> = ({
                   className="absolute w-3 h-3 rounded-full bg-white border border-[#38bdf8] shadow-[0_0_8px_rgba(56,189,248,0.85)] pointer-events-none transition-transform group-hover:scale-125"
                 />
               </div>
+            </div>
+
+            {/* Compact uBlock Origin Ad & Pop-up Shield Strip */}
+            <div className="pt-2.5 mt-2 border-t border-white/[0.06] space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {shieldState.enabled ? (
+                    <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                  ) : (
+                    <ShieldOff className="w-3.5 h-3.5 text-[#8e8e93] shrink-0" />
+                  )}
+                  <span className="font-semibold text-[#f4f4f6] whitespace-nowrap">
+                    uBlock Kalkanı
+                  </span>
+                  <span aria-hidden="true" className="text-[#8e8e93]">
+                    ·
+                  </span>
+                  <span className="text-[#8e8e93] truncate">
+                    {shieldState.activeEngineLabel}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[11px] font-mono tabular-nums text-[#8e8e93] whitespace-nowrap">
+                  <span className={shieldState.enabled ? 'text-emerald-400 font-medium' : ''}>
+                    {shieldState.blockedCount} engellendi
+                  </span>
+                  {shieldState.lastBlockedHost && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="truncate max-w-[130px]" title={shieldState.lastBlockedHost}>
+                        {shieldState.lastBlockedHost}
+                      </span>
+                    </>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => ublockShield.updateSettings({ enabled: !shieldState.enabled })}
+                  className={`h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    shieldState.enabled
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                  }`}
+                >
+                  uBlock Filtre: {shieldState.enabled ? 'Açık' : 'Kapalı'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    ublockShield.updateSettings({ blockPopups: !shieldState.blockPopups })
+                  }
+                  className={`h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    shieldState.blockPopups && shieldState.enabled
+                      ? 'bg-[#38bdf8]/15 border-[#38bdf8]/40 text-[#38bdf8]'
+                      : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                  }`}
+                >
+                  Pop-up Kalkanı: {shieldState.blockPopups ? 'Açık' : 'Kapalı'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    ublockShield.updateSettings({
+                      preferAdFreeDirectStream: !shieldState.preferAdFreeDirectStream
+                    })
+                  }
+                  className={`h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium border transition cursor-pointer whitespace-nowrap shrink-0 ${
+                    shieldState.preferAdFreeDirectStream
+                      ? 'bg-white/[0.10] border-white/[0.18] text-[#f4f4f6]'
+                      : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                  }`}
+                >
+                  Doğrudan Akış: {shieldState.preferAdFreeDirectStream ? 'Açık' : 'Kapalı'}
+                </button>
+                {shieldState.activeEngineMode === 'shielded_embed' && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      ublockShield.updateSettings({
+                        interactiveEmbedUnlocked: !shieldState.interactiveEmbedUnlocked
+                      })
+                    }
+                    className={`h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium border transition cursor-pointer flex items-center gap-1 whitespace-nowrap shrink-0 ${
+                      shieldState.interactiveEmbedUnlocked
+                        ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                        : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6]'
+                    }`}
+                    title="Gömülü dizi/film oynatıcısında Oynat/Bölüm butonlarına tıklamak için açın (pop-up engelleme aktif kalır)"
+                  >
+                    <MousePointerClick className="w-3 h-3" />
+                    <span>
+                      Oynatıcı Tıklama: {shieldState.interactiveEmbedUnlocked ? 'Açık' : 'Kilitli'}
+                    </span>
+                  </button>
+                )}
+              </div>
+
+              {/* Sync Watch Discovery Info & Room-Synced Alternative Sources Switcher */}
+              {(cinemaState.detectionSummary ||
+                (cinemaState.alternatives && cinemaState.alternatives.length > 1)) && (
+                <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                  {cinemaState.detectionSummary && (
+                    <p className="text-[11px] text-[#8e8e93] leading-snug">
+                      <span className="text-[#38bdf8] font-medium">Sync Watch</span>
+                      <span aria-hidden="true"> · </span>
+                      <span>{cinemaState.detectionSummary}</span>
+                    </p>
+                  )}
+
+                  {cinemaState.alternatives && cinemaState.alternatives.length > 1 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] text-[#8e8e93]">
+                        <span className="font-medium text-[#f4f4f6]">
+                          Bulunan Kaynaklar ({cinemaState.alternatives.length})
+                        </span>
+                        <span>Seçim tüm salonda senkronize değişir</span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {cinemaState.alternatives.map((alt) => {
+                          const isSelected =
+                            (alt.resolvedStreamUrl &&
+                              cinemaState.resolvedStreamUrl === alt.resolvedStreamUrl) ||
+                            (alt.embedUrl &&
+                              cinemaState.sourceType === 'shielded_embed' &&
+                              cinemaState.embedUrl === alt.embedUrl) ||
+                            (alt.sourceType === 'youtube' && cinemaState.videoId === alt.videoId);
+                          return (
+                            <button
+                              key={alt.id}
+                              type="button"
+                              disabled={!canModifyQueue}
+                              onClick={() => handleSwitchAlternativeSource(alt)}
+                              className={`h-[28px] px-2.5 rounded-[6px] text-[11px] font-medium border transition cursor-pointer whitespace-nowrap disabled:opacity-40 ${
+                                isSelected
+                                  ? 'bg-[#38bdf8]/15 border-[#38bdf8]/50 text-[#38bdf8]'
+                                  : 'bg-[#0c0c0e] border-white/[0.08] text-[#8e8e93] hover:text-[#f4f4f6] hover:bg-white/[0.06]'
+                              }`}
+                              title={`${alt.label} (${alt.host})`}
+                            >
+                              {alt.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Local Main Video Volume Slider inside Queue Modal */}

@@ -8,6 +8,7 @@ import {
   AvatarHeadwear,
   AvatarEyewear,
   AvatarBackBling,
+  AvatarFacialHair,
   AudioSettings,
   MicPermissionState,
   UserRole,
@@ -46,6 +47,42 @@ export interface IconicPresetItem {
 }
 
 export const ICONIC_PRESETS: IconicPresetItem[] = [
+  {
+    id: 'gmod_citizen',
+    label: 'Citizen 07',
+    sublabel: 'Source Şehir Vatandaşı',
+    gender: 'male',
+    icon: '🧥',
+    previewColor: '#3c5a77',
+    tag: 'GMod İnsan'
+  },
+  {
+    id: 'gmod_agent',
+    label: 'Suit Agent',
+    sublabel: 'G-Man Takım & Çanta',
+    gender: 'male',
+    icon: '💼',
+    previewColor: '#1d283a',
+    tag: 'GMod İnsan'
+  },
+  {
+    id: 'gmod_rebel',
+    label: 'Rebel Scout',
+    sublabel: 'Deri Ceket & Direnişçi',
+    gender: 'female',
+    icon: '🦺',
+    previewColor: '#5b3a28',
+    tag: 'GMod İnsan'
+  },
+  {
+    id: 'gmod_scientist',
+    label: 'Lab Scientist',
+    sublabel: 'Önlük, Kravat & Gözlük',
+    gender: 'male',
+    icon: '🥼',
+    previewColor: '#eceff4',
+    tag: 'GMod İnsan'
+  },
   {
     id: 'blocky_builder',
     label: 'Blocky Builder',
@@ -147,22 +184,39 @@ const BACK_BLING_OPTIONS: { id: AvatarBackBling; label: string }[] = [
   { id: 'angel_cyber_wings', label: 'Angel/Cyber Wings' }
 ];
 
+export const FACIAL_HAIR_OPTIONS: { id: AvatarFacialHair; label: string }[] = [
+  { id: 'none', label: 'Yok' },
+  { id: 'stubble', label: 'Kirli Sakal' },
+  { id: 'mustache', label: 'Bıyık' },
+  { id: 'goatee', label: 'Keçi Sakalı' },
+  { id: 'full_beard', label: 'Tam Sakal' }
+];
+
+export const EYE_COLORS = [
+  { name: 'Dark Brown', hex: '#4b3621' },
+  { name: 'Hazel', hex: '#6b5335' },
+  { name: 'Steel Blue', hex: '#3b6e8c' },
+  { name: 'Forest Green', hex: '#4d7c52' },
+  { name: 'Pale Teal', hex: '#4ea898' },
+  { name: 'Slate Gray', hex: '#475569' }
+];
+
 const SKIN_TONES = [
-  { name: 'Porcelain', hex: '#fde6d8' },
-  { name: 'Peach', hex: '#fed7aa' },
-  { name: 'Warm Tan', hex: '#fcd34d' },
-  { name: 'Golden Bronze', hex: '#d97706' },
-  { name: 'Rich Mocha', hex: '#92400e' },
-  { name: 'Deep Espresso', hex: '#451a03' }
+  { name: 'Fair', hex: '#f4d6c4' },
+  { name: 'Light Warm', hex: '#e8be9e' },
+  { name: 'Olive Tan', hex: '#d8a47f' },
+  { name: 'Warm Bronze', hex: '#b9815a' },
+  { name: 'Rich Chestnut', hex: '#8c593b' },
+  { name: 'Deep Umber', hex: '#543422' }
 ];
 
 const HAIR_COLORS = [
-  { name: 'Espresso Black', hex: '#1e293b' },
-  { name: 'Chestnut Brown', hex: '#78350f' },
-  { name: 'Honey Blonde', hex: '#fbbf24' },
-  { name: 'Copper Auburn', hex: '#ea580c' },
-  { name: 'Crimson Rose', hex: '#e11d48' },
-  { name: 'Frost Silver', hex: '#e2e8f0' },
+  { name: 'Natural Black', hex: '#1b1817' },
+  { name: 'Dark Brown', hex: '#2c1e16' },
+  { name: 'Chestnut', hex: '#5c3d28' },
+  { name: 'Dirty Blonde', hex: '#b88b4a' },
+  { name: 'Auburn Red', hex: '#8f3d26' },
+  { name: 'Silver Gray', hex: '#b8bec8' },
   { name: 'Cyber Cyan', hex: '#06b6d4' }
 ];
 
@@ -476,6 +530,10 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
                     characterType: 'custom',
                     presetId: undefined,
                     archetype: [
+                      'gmod_citizen',
+                      'gmod_agent',
+                      'gmod_rebel',
+                      'gmod_scientist',
                       'blocky_builder',
                       'blocky_explorer',
                       'brick_classic',
@@ -499,7 +557,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
               <button
                 type="button"
                 onClick={() => {
-                  const defaultPreset = avatarConfig.presetId || 'blocky_builder';
+                  const defaultPreset = avatarConfig.presetId || 'gmod_citizen';
                   const found =
                     ICONIC_PRESETS.find((p) => p.id === defaultPreset) || ICONIC_PRESETS[0];
                   setAvatarConfig((prev) => ({
@@ -517,17 +575,17 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
                 }`}
               >
                 <span>⭐</span>
-                Iconic Presets
+                GMod & Iconic
               </button>
             </div>
 
             {avatarConfig.characterType === 'preset' ? (
               <div className="space-y-2.5">
-                {/* 6 Iconic Preset Cards Grid */}
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                {/* 10 GMod & Iconic Preset Cards Grid */}
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 max-h-[186px] overflow-y-auto pr-1">
                   {ICONIC_PRESETS.map((preset) => {
                     const isSelected =
-                      (avatarConfig.presetId || 'blocky_builder') === preset.id;
+                      (avatarConfig.presetId || 'gmod_citizen') === preset.id;
                     return (
                       <button
                         key={preset.id}
@@ -627,7 +685,7 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
                   {(
                     [
                       { id: 'outfit', label: 'Outfit' },
-                      { id: 'hair', label: 'Hair & Skin' },
+                      { id: 'hair', label: 'Hair & Face' },
                       { id: 'headwear', label: 'Headwear' },
                       { id: 'eyewear', label: 'Eyewear' },
                       { id: 'backbling', label: 'Back Bling' }
@@ -780,6 +838,48 @@ export const OnboardingWizard: React.FC<OnboardingWizardProps> = ({ onJoin }) =>
                             />
                           ))}
                         </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-[11px] text-[#8e8e93] mr-0.5">Göz:</span>
+                          {EYE_COLORS.map((ec) => (
+                            <button
+                              key={ec.hex}
+                              type="button"
+                              onClick={() =>
+                                setAvatarConfig((prev) => ({ ...prev, eyeColor: ec.hex }))
+                              }
+                              title={ec.name}
+                              className={`w-5 h-5 rounded-[5px] border transition cursor-pointer ${
+                                (avatarConfig.eyeColor || '#3b6e8c') === ec.hex
+                                  ? 'border-white scale-110'
+                                  : 'border-white/[0.12] opacity-75 hover:opacity-100'
+                              }`}
+                              style={{ backgroundColor: ec.hex }}
+                            />
+                          ))}
+                        </div>
+                        {avatarConfig.gender !== 'female' && (
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[11px] text-[#8e8e93] mr-0.5">Sakal:</span>
+                            {FACIAL_HAIR_OPTIONS.map((fh) => (
+                              <button
+                                key={fh.id}
+                                type="button"
+                                onClick={() =>
+                                  setAvatarConfig((prev) => ({ ...prev, facialHair: fh.id }))
+                                }
+                                className={`h-[24px] px-2 rounded-[5px] text-[11px] font-medium border transition cursor-pointer ${
+                                  (avatarConfig.facialHair || 'none') === fh.id
+                                    ? 'bg-[#f4f4f6] text-[#0c0c0e] border-[#f4f4f6]'
+                                    : 'bg-[#141417] text-[#8e8e93] border-white/[0.08] hover:text-[#f4f4f6]'
+                                }`}
+                              >
+                                {fh.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
                     </>
                   )}

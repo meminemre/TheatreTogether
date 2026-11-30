@@ -32,8 +32,10 @@ import {
   DEFAULT_AUDIO_SETTINGS,
   TheaterOccupancy,
   OkeyTableState,
-  OkeySoundType
+  OkeySoundType,
+  MediaPlayExtra
 } from './types/cinema';
+import { installBrowserPopupGuard } from './utils/ublockEngine';
 import { CinemaMap, SEATS_CONFIG } from './components/3d/CinemaMap';
 import { CinemaScreen, localYouTubeMediaController } from './components/3d/CinemaScreen';
 import { PlayerAvatar } from './components/3d/PlayerAvatar';
@@ -1147,9 +1149,11 @@ export default function App() {
 
     document.addEventListener('visibilitychange', handleReconnectCheck);
     window.addEventListener('online', handleOnline);
+    const uninstallPopupGuard = installBrowserPopupGuard();
     return () => {
       document.removeEventListener('visibilitychange', handleReconnectCheck);
       window.removeEventListener('online', handleOnline);
+      uninstallPopupGuard();
     };
   }, []);
 
@@ -1926,7 +1930,7 @@ export default function App() {
   );
 
   const handlePlayVideo = useCallback(
-    (videoId: string, title: string, url: string) => {
+    (videoId: string, title: string, url: string, extra?: MediaPlayExtra) => {
       if (serverSettings.queueControlMode === 'staff_only' && !isStaff) {
         setPermissionBanner(
           'Queue Control is set to Staff Only (Admin & Moderators). Only staff can load videos right now.'
@@ -1937,8 +1941,18 @@ export default function App() {
       setCinemaState((prev) => ({
         ...prev,
         videoId,
-        title: title || `YouTube Video (${videoId})`,
+        title: title || `Video (${videoId})`,
         url: url || `https://www.youtube.com/watch?v=${videoId}`,
+        sourceType: extra?.sourceType,
+        resolvedStreamUrl: extra?.resolvedStreamUrl,
+        proxyStreamUrl: extra?.proxyStreamUrl,
+        preferProxyStream: extra?.preferProxyStream,
+        detectedProvider: extra?.detectedProvider,
+        embedUrl: extra?.embedUrl,
+        alternatives: extra?.alternatives,
+        subtitles: extra?.subtitles,
+        detectionSummary: extra?.detectionSummary,
+        duration: extra?.duration ?? 0,
         playing: true,
         isPaused: false,
         currentTime: 0,
@@ -1948,14 +1962,28 @@ export default function App() {
         scheduledBreak: null
       }));
       if (socketRef.current) {
-        socketRef.current.emit('video:set', { videoId, title, url });
+        socketRef.current.emit('video:set', {
+          videoId,
+          title,
+          url,
+          sourceType: extra?.sourceType,
+          resolvedStreamUrl: extra?.resolvedStreamUrl,
+          proxyStreamUrl: extra?.proxyStreamUrl,
+          preferProxyStream: extra?.preferProxyStream,
+          detectedProvider: extra?.detectedProvider,
+          embedUrl: extra?.embedUrl,
+          alternatives: extra?.alternatives,
+          subtitles: extra?.subtitles,
+          detectionSummary: extra?.detectionSummary,
+          duration: extra?.duration
+        });
       }
     },
     [serverSettings.queueControlMode, isStaff]
   );
 
   const handleAddToQueue = useCallback(
-    (videoId: string, title: string, url: string) => {
+    (videoId: string, title: string, url: string, extra?: MediaPlayExtra) => {
       if (serverSettings.queueControlMode === 'staff_only' && !isStaff) {
         setPermissionBanner(
           'Queue Control is set to Staff Only (Admin & Moderators). Only staff can add videos right now.'
@@ -1963,7 +1991,21 @@ export default function App() {
         return;
       }
       if (socketRef.current) {
-        socketRef.current.emit('queue:add', { videoId, title, url });
+        socketRef.current.emit('queue:add', {
+          videoId,
+          title,
+          url,
+          sourceType: extra?.sourceType,
+          resolvedStreamUrl: extra?.resolvedStreamUrl,
+          proxyStreamUrl: extra?.proxyStreamUrl,
+          preferProxyStream: extra?.preferProxyStream,
+          detectedProvider: extra?.detectedProvider,
+          embedUrl: extra?.embedUrl,
+          alternatives: extra?.alternatives,
+          subtitles: extra?.subtitles,
+          detectionSummary: extra?.detectionSummary,
+          duration: extra?.duration
+        });
       }
     },
     [serverSettings.queueControlMode, isStaff]

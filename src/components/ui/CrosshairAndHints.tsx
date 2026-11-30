@@ -108,13 +108,12 @@ export const CrosshairAndHints: React.FC<CrosshairAndHintsProps> = ({
                 </>
               ) : nearBoothHint === 'enter_booth' || nearBoothHint === 'exit_booth' ? (
                 <>
-                  Press{' '}
-                  <kbd className="px-1.5 py-0.5 bg-white/[0.1] text-[#38bdf8] rounded font-mono text-[11px]">
+                  <kbd className="px-1.5 py-0.5 bg-[#38bdf8]/20 text-[#38bdf8] border border-[#38bdf8]/40 rounded font-mono text-[11px] font-bold">
                     E
                   </kbd>{' '}
                   {nearBoothHint === 'enter_booth'
-                    ? 'to Enter Open-Front Control Balcony'
-                    : 'to Return to Auditorium Floor'}
+                    ? 'Tuşuna Bas → Projeksiyon Balkonuna Çık'
+                    : 'Tuşuna Bas → Salona İn (Zemin Kat)'}
                 </>
               ) : (
                 <>

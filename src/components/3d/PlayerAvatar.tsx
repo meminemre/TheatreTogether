@@ -5,10 +5,22 @@ import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeom
 import {
   PlayerState,
   AvatarConfig,
+  AvatarFacialHair,
   MutablePlayerTarget,
   EmoteName,
   DEFAULT_AVATAR_CONFIG
 } from '../../types/cinema';
+import {
+  getHumanFaceMaterial,
+  getHumanSkinBodyMaterial,
+  getFabricMaterial,
+  getSoftContactShadowMaterial,
+  createHumanHeadGeometry,
+  createHumanTorsoGeometry,
+  createSculptedLimbGeometry,
+  FaceCharacterVariant,
+  ProceduralFabricStyle
+} from './avatarProceduralTextures';
 
 interface PlayerAvatarProps {
   player: PlayerState;
@@ -23,29 +35,43 @@ interface PlayerAvatarProps {
 const Y_AXIS = new THREE.Vector3(0, 1, 0);
 const NAMETAG_MAX_DISTANCE = 16.0;
 
+const CLASSIC_PRESET_IDS = [
+  'blocky_builder',
+  'blocky_explorer',
+  'brick_classic',
+  'cyber_runner',
+  'star_plumber',
+  'tomb_adventurer'
+] as const;
+
+const GMOD_PRESET_IDS = [
+  'gmod_citizen',
+  'gmod_agent',
+  'gmod_rebel',
+  'gmod_scientist'
+] as const;
+
+type ClassicPresetId = (typeof CLASSIC_PRESET_IDS)[number];
+type GmodPresetId = (typeof GMOD_PRESET_IDS)[number];
+
 // ============================================================================
-// GLOBAL MODULE-SCOPE MATERIAL CACHING (Zero Per-Frame / Per-Avatar Allocation)
-// Lightweight Matte MeshStandardMaterial (roughness: 0.75, metalness: 0.1)
+// GLOBAL MODULE-SCOPE PBR MATERIAL CACHING (Zero Per-Frame Allocation)
 // ============================================================================
-const MATTE_MATERIAL_CACHE = new Map<string, THREE.Material>();
+const STANDARD_MATERIAL_CACHE = new Map<string, THREE.MeshStandardMaterial>();
 function getMatteMaterial(
   color: string,
-  roughness: number = 0.75,
-  metalness: number = 0.1
-): THREE.Material {
-  const key = `${color}_${roughness}_${metalness}`;
-  let mat = MATTE_MATERIAL_CACHE.get(key);
+  roughness: number = 0.74,
+  metalness: number = 0.06
+): THREE.MeshStandardMaterial {
+  const key = `${color}_${roughness.toFixed(2)}_${metalness.toFixed(2)}`;
+  let mat = STANDARD_MATERIAL_CACHE.get(key);
   if (!mat) {
-    if (metalness <= 0.25) {
-      mat = new THREE.MeshLambertMaterial({ color });
-    } else {
-      mat = new THREE.MeshStandardMaterial({
-        color,
-        roughness,
-        metalness
-      });
-    }
-    MATTE_MATERIAL_CACHE.set(key, mat);
+    mat = new THREE.MeshStandardMaterial({
+      color,
+      roughness,
+      metalness
+    });
+    STANDARD_MATERIAL_CACHE.set(key, mat);
   }
   return mat;
 }
@@ -60,78 +86,214 @@ function getBasicMaterial(color: string): THREE.MeshBasicMaterial {
   return mat;
 }
 
+function tintHexColor(hex: string, factor: number): string {
+  try {
+    const c = new THREE.Color(hex);
+    if (factor >= 0) {
+      c.lerp(new THREE.Color('#ffffff'), Math.min(1, factor));
+    } else {
+      c.lerp(new THREE.Color('#000000'), Math.min(1, -factor));
+    }
+    return `#${c.getHexString()}`;
+  } catch {
+    return hex;
+  }
+}
+
 // ============================================================================
-// SHARED MODULE-LEVEL GEOMETRIES (Zero Per-Avatar Geometry Allocation)
-// Stylized Rounded / Capsule Chibi Avatars (Nintendo Mii / Fall Guys Aesthetic)
-// Low-segment (8-12) smooth silhouettes shared across all instances
+// SHARED MODULE-LEVEL GEOMETRIES (Zero Per-Avatar Allocation)
+// GMod / Source Engine Realistic Human Anatomy (~1.80m, ~7.35 heads tall)
 // ============================================================================
-const SHARED_SHADOW_CIRCLE_GEO = new THREE.CircleGeometry(0.38, 16);
-const SHARED_SPEAKING_RING_GEO = new THREE.RingGeometry(0.38, 0.52, 24);
+const SHARED_SHADOW_CIRCLE_GEO = new THREE.CircleGeometry(0.42, 24);
+const SHARED_SPEAKING_RING_GEO = new THREE.RingGeometry(0.38, 0.50, 28);
 
-// Head & Facial Feature Geometries
-const SHARED_HEAD_SQUIRCLE_GEO = new RoundedBoxGeometry(0.45, 0.43, 0.43, 6, 0.18);
-const SHARED_EAR_SPHERE_GEO = new THREE.SphereGeometry(0.055, 8, 8);
-const SHARED_EYE_PUPIL_GEO = new THREE.CapsuleGeometry(0.022, 0.024, 4, 8);
-const SHARED_EYE_SHINE_GEO = new THREE.SphereGeometry(0.0085, 6, 6);
-const SHARED_BLUSH_GEO = new THREE.SphereGeometry(0.032, 8, 8);
-const SHARED_EYEBROW_GEO = new THREE.CapsuleGeometry(0.011, 0.042, 4, 6);
-const SHARED_MOUTH_CAPSULE_GEO = new RoundedBoxGeometry(0.085, 0.034, 0.03, 3, 0.012);
-const SHARED_TEETH_GEO = new RoundedBoxGeometry(0.062, 0.012, 0.02, 2, 0.005);
-
-// Torso & Limb Geometries (Tapered Ergonomic Capsule Silhouette)
-const SHARED_TORSO_CAPSULE_GEO = new THREE.CapsuleGeometry(0.245, 0.34, 8, 12);
-const SHARED_TORSO_TAPER_GEO = new THREE.CylinderGeometry(0.255, 0.225, 0.42, 12, 1);
-const SHARED_NECK_CYLINDER_GEO = new THREE.CylinderGeometry(0.085, 0.095, 0.1, 10);
-const SHARED_ARM_CAPSULE_GEO = new THREE.CapsuleGeometry(0.068, 0.28, 6, 10);
-const SHARED_CUFF_TORUS_GEO = new THREE.TorusGeometry(0.07, 0.022, 6, 10);
-const SHARED_HAND_SPHERE_GEO = new THREE.SphereGeometry(0.068, 10, 10);
-const SHARED_THUMB_SPHERE_GEO = new THREE.SphereGeometry(0.026, 6, 6);
-const SHARED_LEG_CAPSULE_GEO = new THREE.CapsuleGeometry(0.082, 0.28, 6, 10);
-const SHARED_SNEAKER_UPPER_GEO = new RoundedBoxGeometry(0.175, 0.105, 0.25, 4, 0.045);
-const SHARED_SNEAKER_SOLE_GEO = new RoundedBoxGeometry(0.185, 0.036, 0.265, 3, 0.015);
-const SHARED_SNEAKER_TOE_GEO = new THREE.SphereGeometry(0.084, 10, 8);
-
-// Universal Reusable Rounded Primitives (Scaled per-layer for accessories/details)
-const SHARED_ROUNDED_BOX_GEO = new RoundedBoxGeometry(1, 1, 1, 4, 0.22);
-const SHARED_SOFT_PILL_GEO = new THREE.CapsuleGeometry(0.1, 0.2, 6, 10);
-const SHARED_UNIT_SPHERE_GEO = new THREE.SphereGeometry(0.1, 10, 10);
-const SHARED_UNIT_CYLINDER_GEO = new THREE.CylinderGeometry(1, 1, 1, 12);
-const SHARED_RING_TORUS_GEO = new THREE.TorusGeometry(0.22, 0.045, 8, 16);
-const SHARED_HALF_TORUS_GEO = new THREE.TorusGeometry(0.23, 0.055, 8, 16, Math.PI * 1.15);
-const SHARED_WIRE_RIM_GEO = new THREE.TorusGeometry(0.062, 0.009, 6, 14);
-const SHARED_VISOR_ARC_GEO = new THREE.CylinderGeometry(
-  0.238,
-  0.238,
-  0.095,
+// 1. Sculpted Anatomical Human Head & Facial Landmarks
+const SHARED_HUMAN_HEAD_MALE_GEO = createHumanHeadGeometry(false);
+const SHARED_HUMAN_HEAD_FEMALE_GEO = createHumanHeadGeometry(true);
+const SHARED_HUMAN_NECK_MALE_GEO = createSculptedLimbGeometry(
+  [
+    [0.064, -0.068],
+    [0.056, -0.025],
+    [0.052, 0.025],
+    [0.055, 0.068]
+  ],
   16,
+  0.96
+);
+const SHARED_HUMAN_NECK_FEMALE_GEO = createSculptedLimbGeometry(
+  [
+    [0.054, -0.068],
+    [0.047, -0.025],
+    [0.044, 0.025],
+    [0.047, 0.068]
+  ],
+  16,
+  0.96
+);
+
+// 3D Facial Features calibrated to realistic 0.245m human head
+const SHARED_HUMAN_EAR_GEO = new THREE.SphereGeometry(0.022, 10, 10);
+const SHARED_HUMAN_NOSE_TIP_GEO = new THREE.SphereGeometry(0.0105, 10, 8);
+const SHARED_HUMAN_EYE_IRIS_GEO = new THREE.SphereGeometry(0.0115, 14, 12);
+const SHARED_HUMAN_EYE_PUPIL_GEO = new THREE.SphereGeometry(0.0082, 12, 10);
+const SHARED_HUMAN_EYE_SHINE_GEO = new THREE.SphereGeometry(0.0034, 8, 8);
+const SHARED_SIMPLE_SMILE_GEO = new THREE.TorusGeometry(0.020, 0.0032, 8, 16, Math.PI * 0.72);
+const SHARED_HUMAN_BROW_GEO = new THREE.CapsuleGeometry(0.0036, 0.022, 4, 6);
+const SHARED_HUMAN_MOUTH_OPEN_GEO = new RoundedBoxGeometry(0.032, 0.018, 0.012, 3, 0.008);
+const SHARED_HUMAN_MUSTACHE_GEO = new THREE.CapsuleGeometry(0.0058, 0.026, 4, 8);
+const SHARED_HUMAN_GOATEE_GEO = new THREE.SphereGeometry(0.024, 12, 10);
+const SHARED_HUMAN_BEARD_JAW_GEO = new THREE.TorusGeometry(0.070, 0.018, 8, 18, Math.PI * 1.12);
+
+// 2. Sculpted Anatomical Torso, Pelvis & Belt
+const SHARED_HUMAN_TORSO_MALE_GEO = createHumanTorsoGeometry(false);
+const SHARED_HUMAN_TORSO_FEMALE_GEO = createHumanTorsoGeometry(true);
+const SHARED_HUMAN_PELVIS_MALE_GEO = new RoundedBoxGeometry(0.326, 0.165, 0.205, 4, 0.072);
+const SHARED_HUMAN_PELVIS_FEMALE_GEO = new RoundedBoxGeometry(0.312, 0.165, 0.202, 4, 0.075);
+const SHARED_HUMAN_BELT_GEO = new RoundedBoxGeometry(0.336, 0.038, 0.214, 3, 0.015);
+
+// 3. Sculpted Articulated Limbs & 5-Fingered Hands
+const SHARED_SHOULDER_DELTOID_GEO = new THREE.SphereGeometry(0.058, 12, 10);
+const SHARED_UPPER_ARM_SCULPT_GEO = createSculptedLimbGeometry(
+  [
+    [0.043, -0.285],
+    [0.046, -0.21],
+    [0.053, -0.11], // Bicep/tricep volume
+    [0.055, -0.02],
+    [0.048, 0.015]
+  ],
+  14,
+  0.96
+);
+const SHARED_ELBOW_JOINT_GEO = new THREE.SphereGeometry(0.044, 10, 10);
+const SHARED_FOREARM_SCULPT_GEO = createSculptedLimbGeometry(
+  [
+    [0.032, -0.255], // Slim wrist
+    [0.036, -0.18],
+    [0.045, -0.07], // Forearm brachioradialis fullness
+    [0.043, 0.01]
+  ],
+  14,
+  0.94
+);
+const SHARED_WRIST_CUFF_GEO = new THREE.TorusGeometry(0.038, 0.009, 6, 14);
+const SHARED_HAND_PALM_GEO = new RoundedBoxGeometry(0.056, 0.068, 0.026, 3, 0.011);
+const SHARED_HAND_THUMB_GEO = new THREE.CapsuleGeometry(0.0082, 0.026, 4, 6);
+const SHARED_HAND_FINGER_GEO = new THREE.CapsuleGeometry(0.0066, 0.034, 4, 6);
+
+// Articulated Leg & Footwear Geometries (Grounded Flush at Y = 0.000)
+const SHARED_HIP_SOCKET_GEO = new THREE.SphereGeometry(0.082, 12, 10);
+const SHARED_THIGH_SCULPT_GEO = createSculptedLimbGeometry(
+  [
+    [0.060, -0.415], // Above knee
+    [0.068, -0.31],
+    [0.080, -0.16], // Quadriceps contour
+    [0.085, -0.03], // Upper thigh
+    [0.076, 0.02]
+  ],
+  16,
+  0.98
+);
+const SHARED_KNEE_CAP_GEO = new THREE.SphereGeometry(0.060, 12, 10);
+const SHARED_CALF_SCULPT_GEO = createSculptedLimbGeometry(
+  [
+    [0.045, -0.395], // Slim ankle
+    [0.049, -0.31],
+    [0.062, -0.17], // Calf gastrocnemius curve
+    [0.061, -0.05],
+    [0.057, 0.02]
+  ],
+  16,
+  0.98
+);
+const SHARED_ANKLE_HEM_GEO = new THREE.TorusGeometry(0.054, 0.010, 6, 14);
+const SHARED_BOOT_UPPER_GEO = new RoundedBoxGeometry(0.106, 0.084, 0.228, 4, 0.032);
+const SHARED_BOOT_SHAFT_GEO = new THREE.CylinderGeometry(0.054, 0.056, 0.078, 12);
+const SHARED_BOOT_SOLE_GEO = new RoundedBoxGeometry(0.114, 0.028, 0.240, 3, 0.010);
+const SHARED_BOOT_TOE_GEO = new THREE.SphereGeometry(0.050, 12, 8);
+const SHARED_SNEAKER_COLLAR_GEO = new THREE.TorusGeometry(0.047, 0.012, 6, 12);
+
+// Realistic Head Hair / Hat / Glasses Geometries (Sized for 0.172 x 0.210 human skull)
+const SHARED_HUMAN_HAIR_CAP_GEO = new THREE.SphereGeometry(
+  0.098,
+  20,
+  14,
+  0,
+  Math.PI * 2,
+  0,
+  Math.PI * 0.58
+);
+const SHARED_HUMAN_CAP_DOME_GEO = new THREE.SphereGeometry(
+  0.103,
+  20,
+  14,
+  0,
+  Math.PI * 2,
+  0,
+  Math.PI * 0.54
+);
+const SHARED_HUMAN_HEADPHONE_BAND_GEO = new THREE.TorusGeometry(0.112, 0.012, 8, 20, Math.PI);
+const SHARED_HUMAN_WIRE_RIM_GEO = new THREE.TorusGeometry(0.022, 0.0032, 6, 18);
+const SHARED_HUMAN_VISOR_ARC_GEO = new THREE.CylinderGeometry(
+  0.108,
+  0.108,
+  0.044,
+  20,
   1,
   true,
   -Math.PI * 0.36,
   Math.PI * 0.72
 );
-const SHARED_CAP_DOME_GEO = new THREE.SphereGeometry(
-  0.238,
-  12,
+const SHARED_HUMAN_HEADBAND_GEO = new THREE.TorusGeometry(0.098, 0.011, 8, 22);
+
+// Universal Reusable Rounded Primitives
+const SHARED_ROUNDED_BOX_GEO = new RoundedBoxGeometry(1, 1, 1, 4, 0.20);
+const SHARED_SOFT_PILL_GEO = new THREE.CapsuleGeometry(0.1, 0.2, 6, 10);
+const SHARED_UNIT_SPHERE_GEO = new THREE.SphereGeometry(0.1, 12, 10);
+const SHARED_UNIT_CYLINDER_GEO = new THREE.CylinderGeometry(1, 1, 1, 14);
+const SHARED_RING_TORUS_GEO = new THREE.TorusGeometry(0.22, 0.045, 8, 16);
+const SHARED_HALF_TORUS_GEO = new THREE.TorusGeometry(0.23, 0.055, 8, 16, Math.PI * 1.15);
+const SHARED_POPCORN_BUCKET_GEO = new THREE.CylinderGeometry(0.115, 0.082, 0.21, 12);
+const SHARED_CONE_POINT_GEO = new THREE.ConeGeometry(0.018, 0.048, 6);
+
+// Preserved Classic Iconic Preset Geometries (Unchanged for classic 6 presets)
+const SHARED_PRESET_HEAD_SQUIRCLE_GEO = new RoundedBoxGeometry(0.42, 0.40, 0.40, 6, 0.16);
+const SHARED_PRESET_TORSO_CAPSULE_GEO = new THREE.CapsuleGeometry(0.23, 0.34, 8, 12);
+const SHARED_PRESET_ARM_CAPSULE_GEO = new THREE.CapsuleGeometry(0.064, 0.28, 6, 10);
+const SHARED_PRESET_HAND_SPHERE_GEO = new THREE.SphereGeometry(0.064, 10, 10);
+const SHARED_PRESET_LEG_CAPSULE_GEO = new THREE.CapsuleGeometry(0.078, 0.28, 6, 10);
+const SHARED_PRESET_CAP_DOME_GEO = new THREE.SphereGeometry(
+  0.224,
+  14,
   10,
   0,
   Math.PI * 2,
   0,
   Math.PI * 0.52
 );
-const SHARED_HAIR_DOME_GEO = new THREE.SphereGeometry(
-  0.236,
-  12,
+const SHARED_PRESET_HAIR_DOME_GEO = new THREE.SphereGeometry(
+  0.222,
+  14,
   10,
   0,
   Math.PI * 2,
   0,
   Math.PI * 0.56
 );
-const SHARED_HEADPHONE_BAND_GEO = new THREE.TorusGeometry(0.245, 0.026, 8, 16, Math.PI);
-const SHARED_POPCORN_BUCKET_GEO = new THREE.CylinderGeometry(0.14, 0.1, 0.26, 12);
-const SHARED_CONE_POINT_GEO = new THREE.ConeGeometry(0.036, 0.09, 6);
-
-// Preset Voxel / Low-Poly Geometries (<60 triangles, zero textures, pure flat colors)
+const SHARED_PRESET_VISOR_ARC_GEO = new THREE.CylinderGeometry(
+  0.225,
+  0.225,
+  0.09,
+  16,
+  1,
+  true,
+  -Math.PI * 0.36,
+  Math.PI * 0.72
+);
+const SHARED_PRESET_EYE_PUPIL_GEO = new THREE.SphereGeometry(0.015, 10, 8);
+const SHARED_PRESET_EYE_SHINE_GEO = new THREE.SphereGeometry(0.0068, 6, 6);
+const SHARED_PRESET_EYELASH_GEO = new THREE.CapsuleGeometry(0.0045, 0.022, 3, 5);
+const SHARED_PRESET_SNEAKER_GEO = new RoundedBoxGeometry(0.132, 0.084, 0.232, 4, 0.036);
+const SHARED_PRESET_NECK_GEO = new THREE.CylinderGeometry(0.056, 0.068, 0.145, 12);
 const SHARED_VOXEL_HEAD_GEO = new THREE.BoxGeometry(0.42, 0.42, 0.42);
 const SHARED_VOXEL_BODY_GEO = new THREE.BoxGeometry(0.44, 0.54, 0.24);
 const SHARED_VOXEL_ARM_MALE_GEO = new THREE.BoxGeometry(0.18, 0.54, 0.18);
@@ -140,7 +302,6 @@ const SHARED_VOXEL_LEG_GEO = new THREE.BoxGeometry(0.20, 0.54, 0.20);
 const SHARED_BRICK_HEAD_GEO = new THREE.CylinderGeometry(0.19, 0.19, 0.38, 14);
 const SHARED_BRICK_STUD_GEO = new THREE.CylinderGeometry(0.08, 0.08, 0.06, 10);
 const SHARED_MUSTACHE_GEO = new THREE.BoxGeometry(0.22, 0.06, 0.05);
-const SHARED_EYELASH_GEO = new THREE.CapsuleGeometry(0.005, 0.024, 3, 5);
 
 const EMOTE_BADGE_MAP: Record<EmoteName, string> = {
   hype: '🕺 Hype',
@@ -153,10 +314,6 @@ const EMOTE_BADGE_MAP: Record<EmoteName, string> = {
   zen: '🧘 Zen'
 };
 
-/**
- * Draws a crisp vector slash-microphone (MicOff) icon centered at (cx, cy) with given radius.
- * Differentiates server mute (intense crimson badge) vs user self-mute (dark badge with red slash-mic).
- */
 function drawSlashMicrophoneBadge(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -165,8 +322,6 @@ function drawSlashMicrophoneBadge(
   isServerMuted: boolean
 ) {
   ctx.save();
-
-  // Outer badge circle with subtle shadow
   ctx.shadowColor = 'rgba(0, 0, 0, 0.85)';
   ctx.shadowBlur = 6;
   ctx.shadowOffsetX = 0;
@@ -181,7 +336,6 @@ function drawSlashMicrophoneBadge(
   ctx.strokeStyle = isServerMuted ? '#fca5a5' : '#ef4444';
   ctx.stroke();
 
-  // Reset shadow for inner crisp vector strokes
   ctx.shadowColor = 'transparent';
   ctx.shadowBlur = 0;
   ctx.shadowOffsetY = 0;
@@ -192,7 +346,6 @@ function drawSlashMicrophoneBadge(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // 1. Microphone capsule (rounded vertical pill)
   const capW = 8 * s;
   const capH = 13 * s;
   const capX = cx - capW / 2;
@@ -202,13 +355,11 @@ function drawSlashMicrophoneBadge(
   ctx.roundRect(capX, capY, capW, capH, capR);
   ctx.fill();
 
-  // 2. U-shaped microphone cradle arc
   ctx.lineWidth = Math.max(2, 2.6 * s);
   ctx.beginPath();
   ctx.arc(cx, cy - 3.5 * s, 7.8 * s, 0, Math.PI, false);
   ctx.stroke();
 
-  // 3. Microphone vertical stem & base
   ctx.beginPath();
   ctx.moveTo(cx, cy + 4.3 * s);
   ctx.lineTo(cx, cy + 9.5 * s);
@@ -216,7 +367,6 @@ function drawSlashMicrophoneBadge(
   ctx.lineTo(cx + 5 * s, cy + 9.5 * s);
   ctx.stroke();
 
-  // 4. Diagonal slash cut-out backing + red/white slash line
   ctx.lineWidth = Math.max(3.5, 5.2 * s);
   ctx.strokeStyle = isServerMuted ? 'rgba(153, 27, 27, 0.98)' : 'rgba(20, 20, 25, 0.98)';
   ctx.beginPath();
@@ -234,10 +384,6 @@ function drawSlashMicrophoneBadge(
   ctx.restore();
 }
 
-/**
- * Draws a crisp vector speaker (Volume2 / Hoparlör) icon centered at (cx, cy) with given radius
- * when a player is actively speaking.
- */
 function drawSpeakerBadge(
   ctx: CanvasRenderingContext2D,
   cx: number,
@@ -245,8 +391,6 @@ function drawSpeakerBadge(
   radius: number
 ) {
   ctx.save();
-
-  // Outer emerald badge circle with soft glow
   ctx.shadowColor = 'rgba(16, 185, 129, 0.85)';
   ctx.shadowBlur = 8;
   ctx.shadowOffsetX = 0;
@@ -271,7 +415,6 @@ function drawSpeakerBadge(
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
 
-  // 1. Speaker body + cone polygon
   ctx.beginPath();
   ctx.moveTo(cx - 10 * s, cy - 3.8 * s);
   ctx.lineTo(cx - 5.2 * s, cy - 3.8 * s);
@@ -282,13 +425,11 @@ function drawSpeakerBadge(
   ctx.closePath();
   ctx.fill();
 
-  // 2. Inner sound wave arc
   ctx.lineWidth = Math.max(2.0, 2.5 * s);
   ctx.beginPath();
   ctx.arc(cx + 1.2 * s, cy, 5.2 * s, -Math.PI * 0.32, Math.PI * 0.32, false);
   ctx.stroke();
 
-  // 3. Outer sound wave arc
   ctx.beginPath();
   ctx.arc(cx + 1.2 * s, cy, 9.2 * s, -Math.PI * 0.36, Math.PI * 0.36, false);
   ctx.stroke();
@@ -313,6 +454,7 @@ function getSharedMuteBadgeTexture(isServerMuted: boolean): THREE.CanvasTexture 
     drawSlashMicrophoneBadge(ctx, 64, 64, 48, isServerMuted);
   }
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   if (isServerMuted) {
     cachedServerMuteBadgeTexture = tex;
@@ -334,6 +476,7 @@ function getSharedSpeakerBadgeTexture(): THREE.CanvasTexture {
     drawSpeakerBadge(ctx, 64, 64, 48);
   }
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   cachedSpeakerBadgeTexture = tex;
   return tex;
@@ -352,8 +495,6 @@ function getEmoteBubbleTexture(text: string): THREE.CanvasTexture {
   const ctx = canvas.getContext('2d');
   if (ctx) {
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // Glowing badge background
     ctx.shadowColor = 'rgba(229, 9, 20, 0.9)';
     ctx.shadowBlur = 14;
     ctx.shadowOffsetY = 3;
@@ -369,7 +510,7 @@ function getEmoteBubbleTexture(text: string): THREE.CanvasTexture {
 
     ctx.shadowColor = 'transparent';
     ctx.shadowBlur = 0;
-    ctx.font = '700 34px Inter, system-ui, -apple-system, sans-serif';
+    ctx.font = '700 34px Plus Jakarta Sans, system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = '#ffffff';
@@ -377,16 +518,12 @@ function getEmoteBubbleTexture(text: string): THREE.CanvasTexture {
   }
 
   const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
   EMOTE_BUBBLE_TEXTURES.set(text, tex);
   return tex;
 }
 
-/**
- * Generates a high-DPI 2D CanvasTexture with a 100% transparent background
- * displaying the player's username (plus slash-microphone icon if muted, speaker icon if speaking,
- * and optional emote badge) for the depth-tested 2D Sprite nametag.
- */
 function createUsernameSpriteTexture(
   username: string,
   activeEmote?: EmoteName | null,
@@ -402,7 +539,7 @@ function createUsernameSpriteTexture(
     ctx.clearRect(0, 0, canvas.width, canvas.height);
 
     if (activeEmote && EMOTE_BADGE_MAP[activeEmote]) {
-      ctx.font = '600 28px Inter, system-ui, -apple-system, sans-serif';
+      ctx.font = '600 28px Plus Jakarta Sans, system-ui, -apple-system, sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
       ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
@@ -418,7 +555,7 @@ function createUsernameSpriteTexture(
     const isActivelySpeaking = !isMutedAny && isSpeaking;
     const hasBadge = isMutedAny || isActivelySpeaking;
     const nameY = activeEmote ? 105 : 88;
-    ctx.font = '700 42px Inter, system-ui, -apple-system, sans-serif';
+    ctx.font = '700 42px Plus Jakarta Sans, system-ui, -apple-system, sans-serif';
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
@@ -449,9 +586,52 @@ function createUsernameSpriteTexture(
     }
   }
   const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
   texture.needsUpdate = true;
   return texture;
 }
+
+// Reusable 5-Fingered Anatomical Human Hand Component
+const AnatomicalHand: React.FC<{
+  side: 'left' | 'right';
+  skinMat: THREE.Material;
+  gloveMat?: THREE.Material | null;
+}> = React.memo(({ side, skinMat, gloveMat }) => {
+  const dir = side === 'left' ? 1 : -1; // Thumb points inward (+X on left arm, -X on right arm)
+  const palmMat = gloveMat || skinMat;
+  const fingerPositions: [number, number, number][] = [
+    [dir * 0.019, -0.044, 0.005], // Index
+    [dir * 0.006, -0.048, 0.006], // Middle
+    [-dir * 0.007, -0.046, 0.005], // Ring
+    [-dir * 0.019, -0.040, 0.003] // Pinky
+  ];
+  const fingerScales = [0.95, 1.04, 0.96, 0.80];
+
+  return (
+    <group position={[0, -0.285, 0.006]}>
+      {/* Tapered Palm */}
+      <mesh geometry={SHARED_HAND_PALM_GEO} material={palmMat} />
+      {/* Opposable Thumb */}
+      <mesh
+        position={[dir * 0.032, -0.004, 0.012]}
+        rotation={[0.26, 0, -dir * 0.54]}
+        geometry={SHARED_HAND_THUMB_GEO}
+        material={skinMat}
+      />
+      {/* 4 Articulated Fingers with natural relaxed curl */}
+      {fingerPositions.map(([fx, fy, fz], idx) => (
+        <mesh
+          key={idx}
+          position={[fx, fy, fz]}
+          rotation={[0.18 + idx * 0.03, 0, -dir * (0.04 - idx * 0.025)]}
+          scale={[1, fingerScales[idx], 1]}
+          geometry={SHARED_HAND_FINGER_GEO}
+          material={skinMat}
+        />
+      ))}
+    </group>
+  );
+});
 
 export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   player,
@@ -468,8 +648,14 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   const headRef = useRef<THREE.Group>(null);
   const leftArmRef = useRef<THREE.Group>(null);
   const rightArmRef = useRef<THREE.Group>(null);
+  const leftElbowRef = useRef<THREE.Group>(null);
+  const rightElbowRef = useRef<THREE.Group>(null);
   const leftLegRef = useRef<THREE.Group>(null);
   const rightLegRef = useRef<THREE.Group>(null);
+  const leftKneeRef = useRef<THREE.Group>(null);
+  const rightKneeRef = useRef<THREE.Group>(null);
+  const leftEyeBlinkRef = useRef<THREE.Group>(null);
+  const rightEyeBlinkRef = useRef<THREE.Group>(null);
   const jawRef = useRef<THREE.Group>(null);
   const popcornParticlesRef = useRef<THREE.Group>(null);
 
@@ -491,57 +677,63 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
   const avatarConfig: AvatarConfig = {
     ...DEFAULT_AVATAR_CONFIG,
     ...(player.avatarConfig || {}),
-    outfitColor: player.avatarConfig?.outfitColor || player.color || '#e50914'
+    outfitColor: player.avatarConfig?.outfitColor || player.color || '#2563eb'
   };
 
+  const allPresetIds: readonly string[] = [...GMOD_PRESET_IDS, ...CLASSIC_PRESET_IDS];
   const rawPresetId =
     avatarConfig.presetId ||
     (avatarConfig.characterType === 'preset' ? (avatarConfig.archetype as any) : undefined) ||
-    (['blocky_builder', 'blocky_explorer', 'brick_classic', 'cyber_runner', 'star_plumber', 'tomb_adventurer'].includes(avatarConfig.archetype as any)
+    (allPresetIds.includes(avatarConfig.archetype as any)
       ? (avatarConfig.archetype as any)
       : undefined);
 
-  const isPreset =
-    avatarConfig.characterType === 'preset' ||
-    Boolean(rawPresetId);
+  const isAnyPreset = avatarConfig.characterType === 'preset' || Boolean(rawPresetId);
+  const isClassicPreset =
+    isAnyPreset && CLASSIC_PRESET_IDS.includes(rawPresetId as ClassicPresetId);
+  const isGmodPreset = isAnyPreset && GMOD_PRESET_IDS.includes(rawPresetId as GmodPresetId);
 
-  const presetId:
-    | 'blocky_builder'
-    | 'blocky_explorer'
-    | 'brick_classic'
-    | 'cyber_runner'
-    | 'star_plumber'
-    | 'tomb_adventurer'
-    | undefined = isPreset
-    ? rawPresetId || 'blocky_builder'
+  const classicPresetId: ClassicPresetId | undefined = isClassicPreset
+    ? (rawPresetId as ClassicPresetId)
+    : undefined;
+  const gmodPresetId: GmodPresetId | undefined = isGmodPreset
+    ? (rawPresetId as GmodPresetId)
     : undefined;
 
-  const rawGender =
-    avatarConfig.gender ||
-    (presetId === 'blocky_explorer' || presetId === 'cyber_runner' || presetId === 'tomb_adventurer'
+  const rawGender = gmodPresetId
+    ? gmodPresetId === 'gmod_rebel'
       ? 'female'
-      : 'male');
+      : 'male'
+    : classicPresetId
+    ? classicPresetId === 'blocky_explorer' ||
+      classicPresetId === 'cyber_runner' ||
+      classicPresetId === 'tomb_adventurer'
+      ? 'female'
+      : 'male'
+    : avatarConfig.gender || 'male';
+
   const gender: 'male' | 'female' = rawGender === 'female' ? 'female' : 'male';
   const isFemale = gender === 'female';
 
-  // Strict Pivot & Spacing Alignment based on Archetype / Voxel / Gender
-  const armX = isPreset
-    ? presetId === 'blocky_explorer'
+  // Realistic GMod / Source Engine Human Pivot Coordinates (~1.80m total height)
+  // vs Preserved Classic Voxel/Arcade Preset Coordinates
+  const standTorsoY = isClassicPreset ? 0.95 : 1.23;
+  const standHeadY = isClassicPreset ? 0.57 : 0.445;
+  const standLegY = isClassicPreset ? 0.45 : 0.90;
+
+  const armX = isClassicPreset
+    ? classicPresetId === 'blocky_explorer'
       ? 0.29
       : 0.31
     : isFemale
-    ? 0.30
-    : 0.34;
+    ? 0.194
+    : 0.222;
 
-  const legX = isPreset
-    ? 0.12
-    : isFemale
-    ? 0.135
-    : 0.15;
+  const legX = isClassicPreset ? 0.12 : isFemale ? 0.096 : 0.106;
 
+  // Resolve effective character styling (Custom Avatar vs 4 Locked GMod Presets)
   const rawArchetype = avatarConfig.archetype || 'street_hoodie';
-  // Normalize any legacy archetype IDs cleanly into the 5 refined archetypes
-  const archetype:
+  const customArchetype:
     | 'street_hoodie'
     | 'varsity_jacket'
     | 'cinema_suit'
@@ -569,14 +761,42 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       ? 'techwear_vest'
       : 'street_hoodie';
 
-  const skinColor = avatarConfig.skinTone || avatarConfig.skinColor || '#fcd34d';
-  const outfitColor = avatarConfig.outfitColor || player.color || '#e50914';
-  const accentColor =
-    avatarConfig.accentColor ||
-    (typeof avatarConfig.outfitStyle === 'string' &&
-    avatarConfig.outfitStyle.startsWith('#')
-      ? avatarConfig.outfitStyle
-      : '#f4f4f6');
+  const skinColor = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? '#e5baa0'
+      : gmodPresetId === 'gmod_agent'
+      ? '#e7c5b2'
+      : gmodPresetId === 'gmod_rebel'
+      ? '#cf9c78'
+      : '#ebd0bc'
+    : avatarConfig.skinTone || avatarConfig.skinColor || '#e8be9e';
+
+  const skinShadowColor = useMemo(() => tintHexColor(skinColor, -0.16), [skinColor]);
+
+  const outfitColor = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? '#3c5a77'
+      : gmodPresetId === 'gmod_agent'
+      ? '#1d283a'
+      : gmodPresetId === 'gmod_rebel'
+      ? '#5b3a28'
+      : '#eceff4'
+    : avatarConfig.outfitColor || player.color || '#2563eb';
+
+  const outfitDarkColor = useMemo(() => tintHexColor(outfitColor, -0.24), [outfitColor]);
+
+  const accentColor = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? '#94a3b8'
+      : gmodPresetId === 'gmod_agent'
+      ? '#312e59'
+      : gmodPresetId === 'gmod_rebel'
+      ? '#c2572a'
+      : '#b91c1c'
+    : avatarConfig.accentColor ||
+      (typeof avatarConfig.outfitStyle === 'string' && avatarConfig.outfitStyle.startsWith('#')
+        ? avatarConfig.outfitStyle
+        : '#f4f4f6');
 
   const rawHair = avatarConfig.hairStyle || (isFemale ? 'soft_bob' : 'textured_quiff');
   const hairStyle:
@@ -587,28 +807,60 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     | 'wavy_curtains'
     | 'space_buns'
     | 'curly_afro_puff'
-    | 'messy_fringe' =
-    rawHair === 'none'
-      ? 'none'
-      : rawHair === 'textured_quiff' || rawHair === 'short'
-      ? 'textured_quiff'
-      : rawHair === 'soft_bob'
-      ? 'soft_bob'
-      : rawHair === 'long_ponytail' || rawHair === 'long'
-      ? 'long_ponytail'
-      : rawHair === 'wavy_curtains'
-      ? 'wavy_curtains'
-      : rawHair === 'space_buns'
-      ? 'space_buns'
-      : rawHair === 'curly_afro_puff'
-      ? 'curly_afro_puff'
-      : rawHair === 'messy_fringe' || rawHair === 'spiky'
+    | 'messy_fringe' = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
       ? 'messy_fringe'
-      : isFemale
-      ? 'soft_bob'
-      : 'textured_quiff';
+      : gmodPresetId === 'gmod_agent'
+      ? 'textured_quiff'
+      : gmodPresetId === 'gmod_rebel'
+      ? 'long_ponytail'
+      : 'wavy_curtains'
+    : rawHair === 'none'
+    ? 'none'
+    : rawHair === 'textured_quiff' || rawHair === 'short'
+    ? 'textured_quiff'
+    : rawHair === 'soft_bob'
+    ? 'soft_bob'
+    : rawHair === 'long_ponytail' || rawHair === 'long'
+    ? 'long_ponytail'
+    : rawHair === 'wavy_curtains'
+    ? 'wavy_curtains'
+    : rawHair === 'space_buns'
+    ? 'space_buns'
+    : rawHair === 'curly_afro_puff'
+    ? 'curly_afro_puff'
+    : rawHair === 'messy_fringe' || rawHair === 'spiky'
+    ? 'messy_fringe'
+    : isFemale
+    ? 'soft_bob'
+    : 'textured_quiff';
 
-  const hairColor = avatarConfig.hairColor || '#1e293b';
+  const hairColor = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? '#4a3525'
+      : gmodPresetId === 'gmod_agent'
+      ? '#2b2d34'
+      : gmodPresetId === 'gmod_rebel'
+      ? '#261a14'
+      : '#b8bec8'
+    : avatarConfig.hairColor || '#2c1e16';
+
+  const facialHair: AvatarFacialHair = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? 'stubble'
+      : 'none'
+    : isFemale
+    ? 'none'
+    : avatarConfig.facialHair || 'none';
+
+  const faceVariant: FaceCharacterVariant =
+    gmodPresetId === 'gmod_agent'
+      ? 'agent'
+      : gmodPresetId === 'gmod_scientist'
+      ? 'scientist'
+      : gmodPresetId === 'gmod_rebel'
+      ? 'rebel'
+      : 'standard';
 
   const rawHeadwear = avatarConfig.headwear || 'none';
   const headwear:
@@ -617,18 +869,19 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     | 'cozy_beanie'
     | 'forehead_3d_glasses'
     | 'headphones'
-    | 'crown' =
-    rawHeadwear === 'baseball_cap' || rawHeadwear === 'cap' || rawHeadwear === 'cowboy_hat'
-      ? 'baseball_cap'
-      : rawHeadwear === 'cozy_beanie' || rawHeadwear === 'wizard_hat'
-      ? 'cozy_beanie'
-      : rawHeadwear === 'forehead_3d_glasses'
-      ? 'forehead_3d_glasses'
-      : rawHeadwear === 'headphones' || rawHeadwear === 'gaming_headset'
-      ? 'headphones'
-      : rawHeadwear === 'crown'
-      ? 'crown'
-      : 'none';
+    | 'crown' = gmodPresetId
+    ? 'none'
+    : rawHeadwear === 'baseball_cap' || rawHeadwear === 'cap' || rawHeadwear === 'cowboy_hat'
+    ? 'baseball_cap'
+    : rawHeadwear === 'cozy_beanie' || rawHeadwear === 'wizard_hat'
+    ? 'cozy_beanie'
+    : rawHeadwear === 'forehead_3d_glasses'
+    ? 'forehead_3d_glasses'
+    : rawHeadwear === 'headphones' || rawHeadwear === 'gaming_headset'
+    ? 'headphones'
+    : rawHeadwear === 'crown'
+    ? 'crown'
+    : 'none';
 
   const rawEyewear =
     avatarConfig.eyewear ||
@@ -639,16 +892,19 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     | 'retro_3d_glasses'
     | 'wayfarer_sunglasses'
     | 'round_wire_glasses'
-    | 'cyber_visor' =
-    rawEyewear.startsWith('retro_3d')
-      ? 'retro_3d_glasses'
-      : rawEyewear.startsWith('wayfarer') || rawEyewear === 'cool'
-      ? 'wayfarer_sunglasses'
-      : rawEyewear.startsWith('round_wire')
+    | 'cyber_visor' = gmodPresetId
+    ? gmodPresetId === 'gmod_scientist'
       ? 'round_wire_glasses'
-      : rawEyewear.startsWith('cyber_visor') || rawEyewear === 'robot_visor'
-      ? 'cyber_visor'
-      : 'none';
+      : 'none'
+    : rawEyewear.startsWith('retro_3d')
+    ? 'retro_3d_glasses'
+    : rawEyewear.startsWith('wayfarer') || rawEyewear === 'cool'
+    ? 'wayfarer_sunglasses'
+    : rawEyewear.startsWith('round_wire')
+    ? 'round_wire_glasses'
+    : rawEyewear.startsWith('cyber_visor') || rawEyewear === 'robot_visor'
+    ? 'cyber_visor'
+    : 'none';
 
   const rawBackBling = avatarConfig.backBling || 'none';
   const backBling:
@@ -657,18 +913,19 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     | 'popcorn_bucket_pack'
     | 'cape'
     | 'guitar_case'
-    | 'angel_cyber_wings' =
-    rawBackBling === 'mini_backpack' || rawBackBling === 'classic_backpack'
-      ? 'mini_backpack'
-      : rawBackBling === 'popcorn_bucket_pack' || rawBackBling === 'jetpack'
-      ? 'popcorn_bucket_pack'
-      : rawBackBling === 'cape'
-      ? 'cape'
-      : rawBackBling === 'guitar_case' || rawBackBling === 'katana_blades'
-      ? 'guitar_case'
-      : rawBackBling === 'angel_cyber_wings' || rawBackBling === 'neon_wings'
-      ? 'angel_cyber_wings'
-      : 'none';
+    | 'angel_cyber_wings' = gmodPresetId
+    ? 'none'
+    : rawBackBling === 'mini_backpack' || rawBackBling === 'classic_backpack'
+    ? 'mini_backpack'
+    : rawBackBling === 'popcorn_bucket_pack' || rawBackBling === 'jetpack'
+    ? 'popcorn_bucket_pack'
+    : rawBackBling === 'cape'
+    ? 'cape'
+    : rawBackBling === 'guitar_case' || rawBackBling === 'katana_blades'
+    ? 'guitar_case'
+    : rawBackBling === 'angel_cyber_wings' || rawBackBling === 'neon_wings'
+    ? 'angel_cyber_wings'
+    : 'none';
 
   const activeEmote: EmoteName | null = player.activeEmote || null;
   const isServerMuted = !!player.isMutedVoice;
@@ -702,7 +959,6 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     };
   }, [nametagTexture]);
 
-  // Reset inactivity timer for the local player on any keyboard, mouse, or touch input
   useEffect(() => {
     if (!isSelf || previewMode) return;
     const markLocalActive = () => {
@@ -722,7 +978,6 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
   const isAvatarVisible = previewMode || !isSelf || showSelfAvatar;
 
-  // Subtle pseudo-random phase offset per avatar so seated characters do not breathe in robotic synchrony
   const seatSeed = useMemo(() => {
     let hash = 0;
     const str = player.id || player.username || 'seated';
@@ -732,48 +987,111 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     return (hash % 100) * 0.08;
   }, [player.id, player.username]);
 
+  const irisColor = useMemo(() => {
+    if (gmodPresetId === 'gmod_agent') return '#4ea898'; // Iconic pale teal-green G-Man eyes
+    if (gmodPresetId === 'gmod_citizen') return '#4f6d82';
+    if (gmodPresetId === 'gmod_rebel') return '#5c4028';
+    if (gmodPresetId === 'gmod_scientist') return '#5b7288';
+    if (avatarConfig.eyeColor) return avatarConfig.eyeColor;
+    const palette = ['#4b3621', '#3b6e8c', '#4d7c52', '#6b5335', '#475569'];
+    return palette[Math.floor(seatSeed * 10) % palette.length];
+  }, [gmodPresetId, avatarConfig.eyeColor, seatSeed]);
+
   useFrame((state, rawDelta) => {
     const delta = Math.min(rawDelta, 0.1);
     const t = state.clock.elapsedTime;
-
-    // Organic idle sit animation wave for gentle bobbing, breathing, and limb micro-motion when seated
     const sitTime = t + seatSeed;
-    const sitBreath = Math.sin(sitTime * 1.8);
-    const sitSway = Math.cos(sitTime * 0.9);
+    const sitBreath = Math.sin(sitTime * 1.75);
+    const sitSway = Math.cos(sitTime * 0.85);
+    const jointLerp = 1 - Math.exp(-15 * delta);
 
-    if (jawRef.current) {
-      const targetMouthOpen =
-        (!isVoiceMuted && isSpeaking) || activeEmote === 'laugh' || activeEmote === 'popcorn'
-          ? Math.min(
-              1.0,
-              Math.max(
-                0.15,
-                activeEmote === 'laugh'
-                  ? Math.abs(Math.sin(t * 14)) * 0.9
-                  : activeEmote === 'popcorn'
-                  ? Math.abs(Math.sin(t * 9)) * 0.7
-                  : speakingLevel * 1.5
-              )
-            )
-          : 0;
-      jawRef.current.position.y = THREE.MathUtils.damp(
-        jawRef.current.position.y,
-        -0.08 - targetMouthOpen * 0.05,
-        18,
+    // 1. Live Organic Eye Blinking
+    if (leftEyeBlinkRef.current && rightEyeBlinkRef.current) {
+      const blinkCycle = (t + seatSeed * 1.7) % 4.4;
+      let targetEyeScaleY = 1.0;
+      if (blinkCycle > 4.24) {
+        const p = (blinkCycle - 4.24) / 0.16;
+        targetEyeScaleY = Math.max(0.08, 1.0 - Math.sin(p * Math.PI) * 0.92);
+      }
+      leftEyeBlinkRef.current.scale.y = THREE.MathUtils.damp(
+        leftEyeBlinkRef.current.scale.y,
+        targetEyeScaleY,
+        36,
         delta
       );
-      jawRef.current.scale.y = THREE.MathUtils.damp(
-        jawRef.current.scale.y,
-        1 + targetMouthOpen * 1.8,
-        18,
+      rightEyeBlinkRef.current.scale.y = THREE.MathUtils.damp(
+        rightEyeBlinkRef.current.scale.y,
+        targetEyeScaleY,
+        36,
         delta
       );
     }
 
-    if (previewMode) {
-      if (groupRef.current) {
-        groupRef.current.position.y = Math.sin(t * 2) * 0.02;
+    // 2. Voice-Reactive / Emote Mouth Articulation
+    const targetMouthOpen =
+      (!isVoiceMuted && isSpeaking) || activeEmote === 'laugh' || activeEmote === 'popcorn'
+        ? Math.min(
+            1.0,
+            Math.max(
+              0.18,
+              activeEmote === 'laugh'
+                ? Math.abs(Math.sin(t * 14)) * 0.92
+                : activeEmote === 'popcorn'
+                ? Math.abs(Math.sin(t * 9)) * 0.72
+                : speakingLevel * 1.55
+            )
+          )
+        : 0;
+
+    if (jawRef.current) {
+      const isOpen = targetMouthOpen > 0.06;
+      jawRef.current.visible = isOpen;
+      if (isOpen) {
+        jawRef.current.position.y = THREE.MathUtils.damp(
+          jawRef.current.position.y,
+          -0.050 - targetMouthOpen * 0.008,
+          22,
+          delta
+        );
+        jawRef.current.scale.set(
+          0.92 + targetMouthOpen * 0.10,
+          THREE.MathUtils.damp(jawRef.current.scale.y, 0.45 + targetMouthOpen * 1.05, 22, delta),
+          1
+        );
       }
+    }
+
+    // 3. Avatar Studio Preview Pose (Natural human relaxed contrapposto breath)
+    if (previewMode) {
+      if (bodyBounceRef.current) {
+        bodyBounceRef.current.position.y = Math.sin(t * 1.8) * 0.008;
+      }
+      if (torsoRef.current) {
+        torsoRef.current.position.y = standTorsoY;
+        torsoRef.current.rotation.set(Math.sin(t * 1.8) * 0.012, Math.sin(t * 0.65) * 0.028, 0);
+      }
+      if (headRef.current) {
+        headRef.current.position.y = standHeadY;
+        headRef.current.rotation.set(
+          Math.sin(t * 1.4) * 0.022,
+          Math.sin(t * 0.75) * 0.068,
+          Math.cos(t * 0.8) * 0.016
+        );
+      }
+      if (leftArmRef.current) leftArmRef.current.rotation.set(0.03, 0, -0.065);
+      if (rightArmRef.current) rightArmRef.current.rotation.set(0.03, 0, 0.065);
+      if (leftElbowRef.current) leftElbowRef.current.rotation.set(-0.12, 0, 0);
+      if (rightElbowRef.current) rightElbowRef.current.rotation.set(-0.12, 0, 0);
+      if (leftLegRef.current) {
+        leftLegRef.current.position.set(-legX, standLegY, 0);
+        leftLegRef.current.rotation.set(0, 0, -0.018);
+      }
+      if (rightLegRef.current) {
+        rightLegRef.current.position.set(legX, standLegY, 0);
+        rightLegRef.current.rotation.set(0, 0, 0.018);
+      }
+      if (leftKneeRef.current) leftKneeRef.current.rotation.set(0.02, 0, 0);
+      if (rightKneeRef.current) rightKneeRef.current.rotation.set(0.02, 0, 0);
       return;
     }
 
@@ -822,7 +1140,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
 
     if (nametagSpriteRef.current) {
       nametagSpriteRef.current.visible = withinDistance;
-      nametagSpriteRef.current.position.y = 2.15 + seatOffsetY;
+      nametagSpriteRef.current.position.y = (isClassicPreset ? 2.15 : 2.10) + seatOffsetY;
       if (withinDistance && nametagMaterialRef.current) {
         nametagMaterialRef.current.opacity = distanceOpacity;
       }
@@ -831,13 +1149,12 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     if (muteBadgeSpriteRef.current) {
       const showTopBadge = withinDistance && (isVoiceMuted || isSpeakingVisible);
       muteBadgeSpriteRef.current.visible = showTopBadge;
-      muteBadgeSpriteRef.current.position.y = 2.48 + seatOffsetY;
+      muteBadgeSpriteRef.current.position.y = (isClassicPreset ? 2.48 : 2.42) + seatOffsetY;
       if (showTopBadge && muteBadgeMaterialRef.current) {
         muteBadgeMaterialRef.current.opacity = distanceOpacity;
       }
     }
 
-    // Dynamic 3D Floating Emote & Reaction Bubble above avatar
     const activeReactionText =
       currentEmote && EMOTE_BADGE_MAP[currentEmote]
         ? EMOTE_BADGE_MAP[currentEmote]
@@ -856,7 +1173,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           emoteBubbleMaterialRef.current.needsUpdate = true;
         }
         emoteBubbleSpriteRef.current.position.y =
-          2.62 + seatOffsetY + Math.sin(t * 3.5) * 0.04;
+          2.58 + seatOffsetY + Math.sin(t * 3.5) * 0.04;
       }
     }
 
@@ -890,7 +1207,6 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     const inactiveSeconds = (Date.now() - lastActiveWallTimeRef.current) / 1000;
     const isInactiveIdle = inactiveSeconds >= 30;
 
-    // Smooth plateau envelope helper: 0 -> 1 -> 1 -> 0 within [start, end]
     const getIdleEnvelope = (
       timeInCycle: number,
       start: number,
@@ -903,17 +1219,57 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       return fadeIn * fadeOut;
     };
 
-    const resetBodyOffsets = (sittingMode: boolean = false) => {
-      // Subtle organic breathing and posture sway when seated
-      const sitBobY = sittingMode ? sitBreath * 0.009 : 0;
-      const sitTiltX = sittingMode ? sitBreath * 0.022 : 0;
-      const sitYawY = sittingMode ? sitSway * 0.018 : 0;
-      const sitRollZ = sittingMode ? sitSway * 0.01 : 0;
+    const dampSubJoints = (
+      lKneeX: number,
+      rKneeX: number,
+      lElbowX: number,
+      rElbowX: number
+    ) => {
+      if (leftKneeRef.current) {
+        leftKneeRef.current.rotation.x = THREE.MathUtils.lerp(
+          leftKneeRef.current.rotation.x,
+          lKneeX,
+          jointLerp
+        );
+      }
+      if (rightKneeRef.current) {
+        rightKneeRef.current.rotation.x = THREE.MathUtils.lerp(
+          rightKneeRef.current.rotation.x,
+          rKneeX,
+          jointLerp
+        );
+      }
+      if (leftElbowRef.current) {
+        leftElbowRef.current.rotation.x = THREE.MathUtils.lerp(
+          leftElbowRef.current.rotation.x,
+          lElbowX,
+          jointLerp
+        );
+      }
+      if (rightElbowRef.current) {
+        rightElbowRef.current.rotation.x = THREE.MathUtils.lerp(
+          rightElbowRef.current.rotation.x,
+          rElbowX,
+          jointLerp
+        );
+      }
+    };
 
-      const targetBounceY = sittingMode ? -0.50 + sitBobY * 0.5 : 0;
-      const targetTorsoY = sittingMode ? 0.75 + sitBobY : 0.95;
+    const sitBounceBase = isClassicPreset ? -0.50 : -0.52;
+    const sitTorsoBase = isClassicPreset ? 0.75 : 0.90;
+    const sitLegBase = isClassicPreset ? 0.52 : 0.62;
+    const sitHeadBase = isClassicPreset ? 0.44 : 0.445;
+
+    const resetBodyOffsets = (sittingMode: boolean = false) => {
+      const sitBobY = sittingMode ? sitBreath * 0.006 : 0;
+      const sitTiltX = sittingMode ? sitBreath * 0.016 : 0;
+      const sitYawY = sittingMode ? sitSway * 0.014 : 0;
+      const sitRollZ = sittingMode ? sitSway * 0.008 : 0;
+
+      const targetBounceY = sittingMode ? sitBounceBase + sitBobY * 0.5 : 0;
+      const targetTorsoY = sittingMode ? sitTorsoBase + sitBobY : standTorsoY;
       const targetTorsoZ = sittingMode ? -0.06 : 0;
-      const targetHeadY = sittingMode ? 0.44 + sitBobY * 0.7 : 0.57;
+      const targetHeadY = sittingMode ? sitHeadBase + sitBobY * 0.5 : standHeadY;
 
       if (bodyBounceRef.current) {
         bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
@@ -939,7 +1295,11 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           limbLerp
         );
         torsoRef.current.rotation.set(
-          THREE.MathUtils.lerp(torsoRef.current.rotation.x, sittingMode ? -0.08 + sitTiltX : 0, limbLerp),
+          THREE.MathUtils.lerp(
+            torsoRef.current.rotation.x,
+            sittingMode ? -0.07 + sitTiltX : 0,
+            limbLerp
+          ),
           THREE.MathUtils.lerp(torsoRef.current.rotation.y, sitYawY, limbLerp),
           THREE.MathUtils.lerp(torsoRef.current.rotation.z, sitRollZ, limbLerp)
         );
@@ -951,116 +1311,166 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           limbLerp
         );
         headRef.current.rotation.set(
-          THREE.MathUtils.lerp(headRef.current.rotation.x, sittingMode ? -sitTiltX * 0.6 : 0, limbLerp),
-          THREE.MathUtils.lerp(headRef.current.rotation.y, sittingMode ? -sitYawY * 0.7 : 0, limbLerp),
+          THREE.MathUtils.lerp(
+            headRef.current.rotation.x,
+            sittingMode ? -sitTiltX * 0.5 : 0,
+            limbLerp
+          ),
+          THREE.MathUtils.lerp(
+            headRef.current.rotation.y,
+            sittingMode ? -sitYawY * 0.6 : 0,
+            limbLerp
+          ),
           THREE.MathUtils.lerp(headRef.current.rotation.z, 0, limbLerp)
         );
       }
     };
 
     if (isMoving) {
-      resetBodyOffsets(false);
-      const walkCycle = Math.sin(t * 10);
-      const swing = walkCycle * 0.55;
+      // Natural Human GMod / Source Engine Walk Cycle:
+      // Counter-rotated shoulders, grounded stride bob, realistic knee flexion & arm swing
+      const walkPhase = t * 9.0;
+      const walkCycle = Math.sin(walkPhase);
+      const walkCos = Math.cos(walkPhase);
+      const walkStride = walkCycle * 0.52;
+      const bounce = Math.abs(Math.sin(walkPhase)) * 0.026;
+
+      if (bodyBounceRef.current) {
+        bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
+          bodyBounceRef.current.position.y,
+          bounce,
+          limbLerp
+        );
+        bodyBounceRef.current.position.x = THREE.MathUtils.lerp(
+          bodyBounceRef.current.position.x,
+          walkCycle * 0.012,
+          limbLerp
+        );
+      }
+      if (torsoRef.current) {
+        torsoRef.current.position.y = THREE.MathUtils.lerp(
+          torsoRef.current.position.y,
+          standTorsoY,
+          limbLerp
+        );
+        torsoRef.current.position.z = THREE.MathUtils.lerp(torsoRef.current.position.z, 0, limbLerp);
+        torsoRef.current.rotation.set(
+          THREE.MathUtils.lerp(torsoRef.current.rotation.x, 0.038, limbLerp),
+          THREE.MathUtils.lerp(torsoRef.current.rotation.y, walkCycle * 0.075, limbLerp),
+          THREE.MathUtils.lerp(torsoRef.current.rotation.z, -walkCycle * 0.022, limbLerp)
+        );
+      }
+      if (headRef.current) {
+        headRef.current.position.y = THREE.MathUtils.lerp(
+          headRef.current.position.y,
+          standHeadY,
+          limbLerp
+        );
+        headRef.current.rotation.set(
+          THREE.MathUtils.lerp(headRef.current.rotation.x, -0.02, limbLerp),
+          THREE.MathUtils.lerp(headRef.current.rotation.y, -walkCycle * 0.055, limbLerp),
+          THREE.MathUtils.lerp(headRef.current.rotation.z, walkCycle * 0.012, limbLerp)
+        );
+      }
 
       if (leftLegRef.current) {
-        leftLegRef.current.position.set(-legX, 0.45, 0);
-        leftLegRef.current.rotation.set(swing, 0, 0);
+        leftLegRef.current.position.set(-legX, standLegY, 0);
+        leftLegRef.current.rotation.set(walkStride, 0, 0);
       }
       if (rightLegRef.current) {
-        rightLegRef.current.position.set(legX, 0.45, 0);
-        rightLegRef.current.rotation.set(-swing, 0, 0);
+        rightLegRef.current.position.set(legX, standLegY, 0);
+        rightLegRef.current.rotation.set(-walkStride, 0, 0);
       }
       if (rightArmRef.current) {
-        rightArmRef.current.rotation.set(-swing * 0.7, 0, 0);
+        rightArmRef.current.rotation.set(walkStride * 0.58, 0, 0.055);
       }
       if (leftArmRef.current) {
-        leftArmRef.current.rotation.set(swing * 0.35, 0, 0);
+        // Suit Agent holds briefcase slightly steadier in left arm
+        const leftSwingMult = gmodPresetId === 'gmod_agent' ? 0.24 : 0.58;
+        leftArmRef.current.rotation.set(-walkStride * leftSwingMult, 0, -0.055);
       }
+      // Realistic human knee lift flexion during swing phase + relaxed elbow swing bend
+      const leftKneeBend = Math.max(0, -walkCycle) * 0.56 + Math.max(0, walkCos) * 0.12 + 0.04;
+      const rightKneeBend = Math.max(0, walkCycle) * 0.56 + Math.max(0, -walkCos) * 0.12 + 0.04;
+      const leftElbowBend =
+        gmodPresetId === 'gmod_agent'
+          ? -0.10
+          : -0.15 - Math.max(0, -walkCycle) * 0.30;
+      const rightElbowBend = -0.15 - Math.max(0, walkCycle) * 0.30;
+      dampSubJoints(leftKneeBend, rightKneeBend, leftElbowBend, rightElbowBend);
     } else if (currentEmote) {
-      const baseSitY = isSitting ? -0.50 : 0;
+      const baseSitY = isSitting ? sitBounceBase : 0;
       if (torsoRef.current) {
-        torsoRef.current.position.y = isSitting ? 0.75 : 0.95;
+        torsoRef.current.position.y = isSitting ? sitTorsoBase : standTorsoY;
         torsoRef.current.position.z = isSitting ? -0.06 : 0;
       }
       if (headRef.current) {
-        headRef.current.position.y = isSitting ? 0.44 : 0.57;
+        headRef.current.position.y = isSitting ? sitHeadBase : standHeadY;
       }
       if (isSitting) {
         if (leftLegRef.current) {
-          leftLegRef.current.rotation.set(-Math.PI / 2, 0, 0);
-          leftLegRef.current.position.set(-legX, 0.52, 0.14);
+          leftLegRef.current.rotation.set(isClassicPreset ? -Math.PI / 2 : -1.42, 0, 0);
+          leftLegRef.current.position.set(-legX, sitLegBase, 0.04);
         }
         if (rightLegRef.current) {
-          rightLegRef.current.rotation.set(-Math.PI / 2, 0, 0);
-          rightLegRef.current.position.set(legX, 0.52, 0.14);
+          rightLegRef.current.rotation.set(isClassicPreset ? -Math.PI / 2 : -1.42, 0, 0);
+          rightLegRef.current.position.set(legX, sitLegBase, 0.04);
         }
+        dampSubJoints(1.36, 1.36, -0.35, -0.35);
       } else {
-        if (leftLegRef.current) leftLegRef.current.position.set(-legX, 0.45, 0);
-        if (rightLegRef.current) rightLegRef.current.position.set(legX, 0.45, 0);
+        if (leftLegRef.current) leftLegRef.current.position.set(-legX, standLegY, 0);
+        if (rightLegRef.current) rightLegRef.current.position.set(legX, standLegY, 0);
+        dampSubJoints(0.04, 0.04, -0.20, -0.20);
       }
 
       switch (currentEmote) {
         case 'hype': {
-          const bounce = Math.abs(Math.sin(t * 8)) * 0.15;
+          const bounce = Math.abs(Math.sin(t * 8)) * 0.12;
           const beat = Math.sin(t * 8);
           if (bodyBounceRef.current) {
             bodyBounceRef.current.position.y = baseSitY + bounce;
-            bodyBounceRef.current.position.x = Math.sin(t * 4) * 0.06;
+            bodyBounceRef.current.position.x = Math.sin(t * 4) * 0.055;
           }
           if (torsoRef.current) {
-            torsoRef.current.rotation.z = Math.sin(t * 4) * 0.14;
-            torsoRef.current.rotation.y = Math.cos(t * 4) * 0.22;
+            torsoRef.current.rotation.z = Math.sin(t * 4) * 0.12;
+            torsoRef.current.rotation.y = Math.cos(t * 4) * 0.20;
           }
           if (headRef.current) {
-            headRef.current.rotation.x = Math.abs(Math.sin(t * 8)) * 0.28 - 0.1;
-            headRef.current.rotation.z = Math.sin(t * 4) * 0.15;
+            headRef.current.rotation.x = Math.abs(Math.sin(t * 8)) * 0.22 - 0.06;
+            headRef.current.rotation.z = Math.sin(t * 4) * 0.12;
           }
           if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(-1.3 + beat * 0.75, 0, -0.45 - beat * 0.25);
+            leftArmRef.current.rotation.set(-1.25 + beat * 0.70, 0, -0.42 - beat * 0.22);
           }
           if (rightArmRef.current) {
-            rightArmRef.current.rotation.set(-1.3 - beat * 0.75, 0, 0.45 - beat * 0.25);
+            rightArmRef.current.rotation.set(-1.25 - beat * 0.70, 0, 0.42 - beat * 0.22);
           }
+          dampSubJoints(isSitting ? 1.36 : 0.16, isSitting ? 1.36 : 0.16, -0.55, -0.55);
           if (!isSitting) {
-            if (leftLegRef.current) {
-              leftLegRef.current.rotation.set(beat * 0.35, 0, -0.08);
-            }
-            if (rightLegRef.current) {
-              rightLegRef.current.rotation.set(-beat * 0.35, 0, 0.08);
-            }
+            if (leftLegRef.current) leftLegRef.current.rotation.set(beat * 0.30, 0, -0.05);
+            if (rightLegRef.current) rightLegRef.current.rotation.set(-beat * 0.30, 0, 0.05);
           }
           break;
         }
 
         case 'floss': {
-          const hipSwing = Math.sin(t * 10) * 0.3;
-          const armSweep = -Math.sin(t * 10) * 0.85;
-          const frontBack = Math.sign(Math.sin(t * 5)) * 0.32;
+          const hipSwing = Math.sin(t * 10) * 0.26;
+          const armSweep = -Math.sin(t * 10) * 0.82;
+          const frontBack = Math.sign(Math.sin(t * 5)) * 0.30;
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.x = hipSwing * 0.35;
-            bodyBounceRef.current.position.y = baseSitY + Math.abs(Math.sin(t * 10)) * 0.04;
+            bodyBounceRef.current.position.x = hipSwing * 0.30;
+            bodyBounceRef.current.position.y = baseSitY + Math.abs(Math.sin(t * 10)) * 0.035;
           }
           if (torsoRef.current) {
             torsoRef.current.rotation.z = hipSwing;
-            torsoRef.current.rotation.y = armSweep * 0.35;
+            torsoRef.current.rotation.y = armSweep * 0.30;
           }
-          if (headRef.current) {
-            headRef.current.rotation.z = -hipSwing * 0.6;
-          }
-          if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(frontBack, 0, armSweep - 0.25);
-          }
-          if (rightArmRef.current) {
-            rightArmRef.current.rotation.set(-frontBack, 0, armSweep + 0.25);
-          }
+          if (headRef.current) headRef.current.rotation.z = -hipSwing * 0.55;
+          if (leftArmRef.current) leftArmRef.current.rotation.set(frontBack, 0, armSweep - 0.20);
+          if (rightArmRef.current) rightArmRef.current.rotation.set(-frontBack, 0, armSweep + 0.20);
           if (!isSitting) {
-            if (leftLegRef.current) {
-              leftLegRef.current.rotation.set(0, 0, -hipSwing * 0.7);
-            }
-            if (rightLegRef.current) {
-              rightLegRef.current.rotation.set(0, 0, -hipSwing * 0.7);
-            }
+            if (leftLegRef.current) leftLegRef.current.rotation.set(0, 0, -hipSwing * 0.60);
+            if (rightLegRef.current) rightLegRef.current.rotation.set(0, 0, -hipSwing * 0.60);
           }
           break;
         }
@@ -1069,19 +1479,19 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           const qt = Math.floor(t * 4) / 4;
           const stepIndex = Math.floor(t * 4) % 4;
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.set(0, baseSitY + (stepIndex % 2) * 0.04, 0);
+            bodyBounceRef.current.position.set(0, baseSitY + (stepIndex % 2) * 0.035, 0);
           }
           if (torsoRef.current) {
             torsoRef.current.rotation.set(
               0,
-              stepIndex === 0 ? 0.45 : stepIndex === 2 ? -0.45 : 0,
-              stepIndex === 1 ? 0.15 : stepIndex === 3 ? -0.15 : 0
+              stepIndex === 0 ? 0.38 : stepIndex === 2 ? -0.38 : 0,
+              stepIndex === 1 ? 0.12 : stepIndex === 3 ? -0.12 : 0
             );
           }
           if (headRef.current) {
             headRef.current.rotation.set(
-              stepIndex % 2 === 0 ? -0.2 : 0.2,
-              Math.sin(qt * 6) > 0 ? 0.5 : -0.5,
+              stepIndex % 2 === 0 ? -0.16 : 0.16,
+              Math.sin(qt * 6) > 0 ? 0.42 : -0.42,
               0
             );
           }
@@ -1089,23 +1499,20 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
             leftArmRef.current.rotation.set(
               stepIndex % 2 === 0 ? -Math.PI / 2 : 0,
               0,
-              stepIndex === 1 ? -Math.PI / 2 : -0.15
+              stepIndex === 1 ? -Math.PI / 2 : -0.14
             );
           }
           if (rightArmRef.current) {
             rightArmRef.current.rotation.set(
               stepIndex % 2 === 1 ? -Math.PI / 2 : 0,
               0,
-              stepIndex === 3 ? Math.PI / 2 : 0.15
+              stepIndex === 3 ? Math.PI / 2 : 0.14
             );
           }
+          dampSubJoints(isSitting ? 1.36 : 0, isSitting ? 1.36 : 0, -1.1, -1.1);
           if (!isSitting) {
-            if (leftLegRef.current) {
-              leftLegRef.current.rotation.set(stepIndex === 0 ? -0.4 : 0, 0, 0);
-            }
-            if (rightLegRef.current) {
-              rightLegRef.current.rotation.set(stepIndex === 2 ? -0.4 : 0, 0, 0);
-            }
+            if (leftLegRef.current) leftLegRef.current.rotation.set(stepIndex === 0 ? -0.35 : 0, 0, 0);
+            if (rightLegRef.current) rightLegRef.current.rotation.set(stepIndex === 2 ? -0.35 : 0, 0, 0);
           }
           break;
         }
@@ -1113,28 +1520,27 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         case 'popcorn': {
           const feedCycle = (Math.sin(t * 7) + 1) * 0.5;
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.set(0, baseSitY + Math.abs(Math.sin(t * 3.5)) * 0.03, 0);
+            bodyBounceRef.current.position.set(0, baseSitY + Math.abs(Math.sin(t * 3.5)) * 0.025, 0);
           }
           if (headRef.current) {
-            headRef.current.rotation.set(-0.15 * feedCycle, 0, Math.sin(t * 3.5) * 0.06);
+            headRef.current.rotation.set(-0.12 * feedCycle, 0, Math.sin(t * 3.5) * 0.05);
           }
-          if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(-0.75, 0.35, -0.15);
-          }
+          if (leftArmRef.current) leftArmRef.current.rotation.set(-0.65, 0.35, -0.12);
           if (rightArmRef.current) {
             rightArmRef.current.rotation.set(
-              -0.85 - feedCycle * 1.15,
-              -0.35 - feedCycle * 0.25,
-              0.25 - feedCycle * 0.2
+              -0.75 - feedCycle * 1.0,
+              -0.35 - feedCycle * 0.22,
+              0.22 - feedCycle * 0.18
             );
           }
+          dampSubJoints(isSitting ? 1.36 : 0, isSitting ? 1.36 : 0, -0.75, -0.85 - feedCycle * 0.4);
           if (popcornParticlesRef.current) {
             popcornParticlesRef.current.children.forEach((child, idx) => {
               const pPhase = (t * 2.6 + idx * 0.33) % 1;
               child.position.set(
-                Math.sin(idx * 2.5 + t * 5) * 0.12,
-                0.22 + Math.sin(pPhase * Math.PI) * 0.38,
-                0.22 + (idx - 1) * 0.05
+                Math.sin(idx * 2.5 + t * 5) * 0.11,
+                0.20 + Math.sin(pPhase * Math.PI) * 0.32,
+                0.20 + (idx - 1) * 0.04
               );
               child.rotation.set(t * 6, t * 4, 0);
             });
@@ -1145,53 +1551,44 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         case 'applause': {
           const clap = Math.abs(Math.sin(t * 12));
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.set(0, baseSitY + clap * 0.04, 0);
+            bodyBounceRef.current.position.set(0, baseSitY + clap * 0.03, 0);
           }
-          if (headRef.current) {
-            headRef.current.rotation.set(Math.sin(t * 6) * 0.12, 0, 0);
-          }
+          if (headRef.current) headRef.current.rotation.set(Math.sin(t * 6) * 0.09, 0, 0);
           if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(-1.25, 0.55 - clap * 0.45, -0.3 + clap * 0.28);
+            leftArmRef.current.rotation.set(-0.92, 0.50 - clap * 0.40, -0.22 + clap * 0.22);
           }
           if (rightArmRef.current) {
-            rightArmRef.current.rotation.set(-1.25, -0.55 + clap * 0.45, 0.3 - clap * 0.28);
+            rightArmRef.current.rotation.set(-0.92, -0.50 + clap * 0.40, 0.22 - clap * 0.22);
           }
+          dampSubJoints(isSitting ? 1.36 : 0, isSitting ? 1.36 : 0, -0.78, -0.78);
           break;
         }
 
         case 'wave': {
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.set(0, baseSitY + Math.sin(t * 4) * 0.02, 0);
+            bodyBounceRef.current.position.set(0, baseSitY + Math.sin(t * 4) * 0.018, 0);
           }
-          if (headRef.current) {
-            headRef.current.rotation.set(0, 0, Math.sin(t * 4) * 0.12);
-          }
+          if (headRef.current) headRef.current.rotation.set(0, 0, Math.sin(t * 4) * 0.08);
           if (rightArmRef.current) {
-            rightArmRef.current.rotation.set(-2.55, 0, 0.45 + Math.sin(t * 10) * 0.38);
+            rightArmRef.current.rotation.set(-2.35, 0, 0.35 + Math.sin(t * 10) * 0.32);
           }
-          if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(0.1, 0, -0.1);
-          }
+          if (leftArmRef.current) leftArmRef.current.rotation.set(0.06, 0, -0.07);
+          dampSubJoints(isSitting ? 1.36 : 0, isSitting ? 1.36 : 0, -0.16, -0.35);
           break;
         }
 
         case 'laugh': {
-          const shake = Math.sin(t * 15) * 0.08;
+          const shake = Math.sin(t * 15) * 0.068;
           if (bodyBounceRef.current) {
-            bodyBounceRef.current.position.set(0, baseSitY + Math.abs(shake) * 0.4, 0);
+            bodyBounceRef.current.position.set(0, baseSitY + Math.abs(shake) * 0.35, 0);
           }
-          if (torsoRef.current) {
-            torsoRef.current.rotation.set(0.22 + shake, 0, 0);
-          }
+          if (torsoRef.current) torsoRef.current.rotation.set(0.16 + shake, 0, 0);
           if (headRef.current) {
-            headRef.current.rotation.set(-0.35 + shake * 1.5, 0, Math.sin(t * 7) * 0.1);
+            headRef.current.rotation.set(-0.26 + shake * 1.3, 0, Math.sin(t * 7) * 0.08);
           }
-          if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(-0.65, 0.4, -0.2);
-          }
-          if (rightArmRef.current) {
-            rightArmRef.current.rotation.set(-0.65, -0.4, 0.2);
-          }
+          if (leftArmRef.current) leftArmRef.current.rotation.set(-0.55, 0.34, -0.16);
+          if (rightArmRef.current) rightArmRef.current.rotation.set(-0.55, -0.34, 0.16);
+          dampSubJoints(isSitting ? 1.36 : 0.10, isSitting ? 1.36 : 0.10, -0.82, -0.82);
           break;
         }
 
@@ -1199,29 +1596,18 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           if (bodyBounceRef.current) {
             bodyBounceRef.current.position.set(
               0,
-              (isSitting ? -0.32 : 0.38) + Math.sin(t * 2.5) * 0.1,
+              (isSitting ? -0.32 : 0.32) + Math.sin(t * 2.5) * 0.08,
               0
             );
           }
-          if (torsoRef.current) {
-            torsoRef.current.rotation.set(0, Math.sin(t * 1.2) * 0.15, 0);
-          }
-          if (headRef.current) {
-            headRef.current.rotation.set(Math.sin(t * 2.5) * 0.08, 0, 0);
-          }
-          if (leftArmRef.current) {
-            leftArmRef.current.rotation.set(-0.7, 0.35, -0.45);
-          }
-          if (rightArmRef.current) {
-            rightArmRef.current.rotation.set(-0.7, -0.35, 0.45);
-          }
+          if (torsoRef.current) torsoRef.current.rotation.set(0, Math.sin(t * 1.2) * 0.12, 0);
+          if (headRef.current) headRef.current.rotation.set(Math.sin(t * 2.5) * 0.07, 0, 0);
+          if (leftArmRef.current) leftArmRef.current.rotation.set(-0.58, 0.35, -0.40);
+          if (rightArmRef.current) rightArmRef.current.rotation.set(-0.58, -0.35, 0.40);
+          dampSubJoints(isSitting ? 1.36 : 1.15, isSitting ? 1.36 : 1.15, -0.78, -0.78);
           if (!isSitting) {
-            if (leftLegRef.current) {
-              leftLegRef.current.rotation.set(-1.1, 0.4, -0.6);
-            }
-            if (rightLegRef.current) {
-              rightLegRef.current.rotation.set(-1.1, -0.4, 0.6);
-            }
+            if (leftLegRef.current) leftLegRef.current.rotation.set(-1.15, 0.45, -0.55);
+            if (rightLegRef.current) rightLegRef.current.rotation.set(-1.15, -0.45, 0.55);
           }
           break;
         }
@@ -1232,11 +1618,10 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         Boolean(mutableTarget?.isBed || player.isBed) || seatIdStr.startsWith('bed-');
 
       if (isBedLounge) {
-        // VIP Cinema Bed Lounging Posture: grounded directly on the mattress cushion (-0.48), relaxed reclining torso on bolster pillows
         if (bodyBounceRef.current) {
           bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
             bodyBounceRef.current.position.y,
-            -0.48 + sitBreath * 0.005,
+            (isClassicPreset ? -0.48 : -0.52) + sitBreath * 0.005,
             limbLerp
           );
           bodyBounceRef.current.position.x = THREE.MathUtils.lerp(
@@ -1248,91 +1633,103 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         if (torsoRef.current) {
           torsoRef.current.position.y = THREE.MathUtils.lerp(
             torsoRef.current.position.y,
-            0.72 + sitBreath * 0.008,
+            (isClassicPreset ? 0.72 : 0.84) + sitBreath * 0.006,
             limbLerp
           );
           torsoRef.current.position.z = THREE.MathUtils.lerp(
             torsoRef.current.position.z,
-            -0.12,
+            -0.15,
             limbLerp
           );
           torsoRef.current.rotation.set(
-            THREE.MathUtils.damp(torsoRef.current.rotation.x, -0.52 + sitBreath * 0.02, 10, delta),
-            THREE.MathUtils.lerp(torsoRef.current.rotation.y, sitSway * 0.015, limbLerp),
+            THREE.MathUtils.damp(torsoRef.current.rotation.x, -0.50 + sitBreath * 0.018, 10, delta),
+            THREE.MathUtils.lerp(torsoRef.current.rotation.y, sitSway * 0.014, limbLerp),
             THREE.MathUtils.lerp(torsoRef.current.rotation.z, sitSway * 0.01, limbLerp)
           );
         }
         if (headRef.current) {
           headRef.current.position.y = THREE.MathUtils.lerp(
             headRef.current.position.y,
-            0.44 + sitBreath * 0.005,
+            sitHeadBase + sitBreath * 0.005,
             limbLerp
           );
           headRef.current.rotation.set(
-            THREE.MathUtils.damp(headRef.current.rotation.x, 0.28 - sitBreath * 0.015, 10, delta),
-            THREE.MathUtils.lerp(headRef.current.rotation.y, Math.sin(t * 0.6) * 0.06 + sitSway * 0.015, limbLerp),
+            THREE.MathUtils.damp(headRef.current.rotation.x, 0.28 - sitBreath * 0.014, 10, delta),
+            THREE.MathUtils.lerp(
+              headRef.current.rotation.y,
+              Math.sin(t * 0.6) * 0.06 + sitSway * 0.014,
+              limbLerp
+            ),
             THREE.MathUtils.lerp(headRef.current.rotation.z, 0, limbLerp)
           );
         }
         if (leftLegRef.current) {
           leftLegRef.current.rotation.set(
-            THREE.MathUtils.damp(leftLegRef.current.rotation.x, -1.46 + sitBreath * 0.012, 12, delta),
+            THREE.MathUtils.damp(leftLegRef.current.rotation.x, -1.42 + sitBreath * 0.01, 12, delta),
             0,
-            THREE.MathUtils.lerp(leftLegRef.current.rotation.z, -0.08 + sitSway * 0.01, limbLerp)
+            THREE.MathUtils.lerp(leftLegRef.current.rotation.z, -0.07 + sitSway * 0.01, limbLerp)
           );
-          leftLegRef.current.position.set(-legX * 1.15, 0.50, 0.22);
+          leftLegRef.current.position.set(-legX * 1.15, isClassicPreset ? 0.50 : 0.62, 0.08);
         }
         if (rightLegRef.current) {
           rightLegRef.current.rotation.set(
-            THREE.MathUtils.damp(rightLegRef.current.rotation.x, -1.46 + sitBreath * 0.012, 12, delta),
+            THREE.MathUtils.damp(rightLegRef.current.rotation.x, -1.42 + sitBreath * 0.01, 12, delta),
             0,
-            THREE.MathUtils.lerp(rightLegRef.current.rotation.z, 0.08 - sitSway * 0.01, limbLerp)
+            THREE.MathUtils.lerp(rightLegRef.current.rotation.z, 0.07 - sitSway * 0.01, limbLerp)
           );
-          rightLegRef.current.position.set(legX * 1.15, 0.50, 0.22);
+          rightLegRef.current.position.set(legX * 1.15, isClassicPreset ? 0.50 : 0.62, 0.08);
         }
         if (leftArmRef.current) {
           leftArmRef.current.rotation.set(
-            THREE.MathUtils.damp(leftArmRef.current.rotation.x, -0.55 + sitBreath * 0.02, 10, delta),
+            THREE.MathUtils.damp(leftArmRef.current.rotation.x, -0.35 + sitBreath * 0.02, 10, delta),
             0,
-            THREE.MathUtils.damp(leftArmRef.current.rotation.z, -0.22 - sitSway * 0.01, 10, delta)
+            THREE.MathUtils.damp(leftArmRef.current.rotation.z, -0.20 - sitSway * 0.01, 10, delta)
           );
         }
         if (rightArmRef.current) {
           rightArmRef.current.rotation.set(
-            THREE.MathUtils.damp(rightArmRef.current.rotation.x, -0.55 + sitBreath * 0.02, 10, delta),
+            THREE.MathUtils.damp(rightArmRef.current.rotation.x, -0.35 + sitBreath * 0.02, 10, delta),
             0,
-            THREE.MathUtils.damp(rightArmRef.current.rotation.z, 0.22 + sitSway * 0.01, 10, delta)
+            THREE.MathUtils.damp(rightArmRef.current.rotation.z, 0.20 + sitSway * 0.01, 10, delta)
           );
         }
+        dampSubJoints(0.18, 0.18, -0.45, -0.45);
       } else {
-        // Stadium Recliner Posture: hips & thighs flush on seat cushion (seatWorldY + 0.42), head at seatCushionY + 0.65
         if (leftLegRef.current) {
           leftLegRef.current.rotation.x = THREE.MathUtils.damp(
             leftLegRef.current.rotation.x,
-            -Math.PI / 2 + sitBreath * 0.014,
+            (isClassicPreset ? -Math.PI / 2 : -1.44) + sitBreath * 0.012,
             12,
             delta
           );
           leftLegRef.current.rotation.z = THREE.MathUtils.lerp(
             leftLegRef.current.rotation.z,
-            sitSway * 0.012,
+            -0.035 + sitSway * 0.01,
             limbLerp
           );
-          leftLegRef.current.position.set(-legX, 0.52, 0.14);
+          leftLegRef.current.position.set(
+            -legX,
+            sitLegBase,
+            isClassicPreset ? 0.14 : 0.04
+          );
         }
         if (rightLegRef.current) {
           rightLegRef.current.rotation.x = THREE.MathUtils.damp(
             rightLegRef.current.rotation.x,
-            -Math.PI / 2 + sitBreath * 0.014,
+            (isClassicPreset ? -Math.PI / 2 : -1.44) + sitBreath * 0.012,
             12,
             delta
           );
           rightLegRef.current.rotation.z = THREE.MathUtils.lerp(
             rightLegRef.current.rotation.z,
-            -sitSway * 0.012,
+            0.035 - sitSway * 0.01,
             limbLerp
           );
-          rightLegRef.current.position.set(legX, 0.52, 0.14);
+          rightLegRef.current.position.set(
+            legX,
+            sitLegBase,
+            isClassicPreset ? 0.14 : 0.04
+          );
         }
 
         if (isInactiveIdle) {
@@ -1342,33 +1739,33 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           const stretchEnv = getIdleEnvelope(cycleTime, 8.5, 14.0, 1.0);
           const lookEnv = getIdleEnvelope(cycleTime, 14.5, 18.5, 0.8);
           const lookWave = Math.sin(((cycleTime - 14.5) / 4.0) * Math.PI * 2);
-          const stretchPulse = Math.sin(t * 3.2) * 0.08 * stretchEnv;
+          const stretchPulse = Math.sin(t * 3.2) * 0.07 * stretchEnv;
 
-          const targetHeadX = 0.32 * watchEnv - 0.22 * stretchEnv;
-          const targetHeadY = 0.28 * watchEnv + 0.36 * lookWave * lookEnv;
-          const targetHeadZ = -0.08 * watchEnv + Math.sin(t * 2.4) * 0.1 * stretchEnv;
+          const targetHeadX = 0.28 * watchEnv - 0.18 * stretchEnv;
+          const targetHeadY = 0.26 * watchEnv + 0.34 * lookWave * lookEnv;
+          const targetHeadZ = -0.07 * watchEnv + Math.sin(t * 2.4) * 0.08 * stretchEnv;
 
           const targetTorsoX = -0.06 + 0.04 * watchEnv - 0.12 * stretchEnv;
-          const targetTorsoY = 0.08 * watchEnv + 0.12 * lookWave * lookEnv;
+          const targetTorsoY = 0.07 * watchEnv + 0.11 * lookWave * lookEnv;
 
-          const targetLeftArmX = -0.3 - 0.85 * watchEnv - 2.05 * stretchEnv + stretchPulse;
-          const targetLeftArmY = 0.52 * watchEnv;
-          const targetLeftArmZ = 0.42 * watchEnv - 0.26 * stretchEnv;
+          const targetLeftArmX = -0.22 - 0.72 * watchEnv - 1.90 * stretchEnv + stretchPulse;
+          const targetLeftArmY = 0.46 * watchEnv;
+          const targetLeftArmZ = -0.08 + 0.40 * watchEnv - 0.22 * stretchEnv;
 
-          const targetRightArmX = -0.3 - 2.05 * stretchEnv - stretchPulse;
-          const targetRightArmZ = 0.26 * stretchEnv;
+          const targetRightArmX = -0.22 - 1.90 * stretchEnv - stretchPulse;
+          const targetRightArmZ = 0.08 + 0.22 * stretchEnv;
 
           if (bodyBounceRef.current) {
             bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
               bodyBounceRef.current.position.y,
-              -0.50,
+              sitBounceBase,
               idleLerp
             );
           }
           if (headRef.current) {
             headRef.current.position.y = THREE.MathUtils.lerp(
               headRef.current.position.y,
-              0.44,
+              sitHeadBase,
               idleLerp
             );
             headRef.current.rotation.set(
@@ -1380,7 +1777,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           if (torsoRef.current) {
             torsoRef.current.position.y = THREE.MathUtils.lerp(
               torsoRef.current.position.y,
-              0.75,
+              sitTorsoBase,
               idleLerp
             );
             torsoRef.current.position.z = THREE.MathUtils.lerp(
@@ -1408,28 +1805,42 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
               THREE.MathUtils.lerp(rightArmRef.current.rotation.z, targetRightArmZ, idleLerp)
             );
           }
+          dampSubJoints(
+            1.40,
+            1.40,
+            -0.62 - 0.55 * watchEnv + 0.42 * stretchEnv,
+            -0.62 + 0.42 * stretchEnv
+          );
         } else {
           resetBodyOffsets(true);
           if (rightArmRef.current) {
             rightArmRef.current.rotation.set(
-              THREE.MathUtils.damp(rightArmRef.current.rotation.x, -0.35 + sitBreath * 0.025, 12, delta),
-              THREE.MathUtils.damp(rightArmRef.current.rotation.y, sitSway * 0.018, 12, delta),
-              THREE.MathUtils.damp(rightArmRef.current.rotation.z, 0.05 - sitSway * 0.015, 12, delta)
+              THREE.MathUtils.damp(
+                rightArmRef.current.rotation.x,
+                -0.24 + sitBreath * 0.02,
+                12,
+                delta
+              ),
+              THREE.MathUtils.damp(rightArmRef.current.rotation.y, sitSway * 0.016, 12, delta),
+              THREE.MathUtils.damp(rightArmRef.current.rotation.z, 0.09 - sitSway * 0.012, 12, delta)
             );
           }
           if (leftArmRef.current) {
             leftArmRef.current.rotation.set(
-              THREE.MathUtils.damp(leftArmRef.current.rotation.x, -0.35 + sitBreath * 0.025, 12, delta),
-              THREE.MathUtils.damp(leftArmRef.current.rotation.y, sitSway * 0.018, 12, delta),
-              THREE.MathUtils.damp(leftArmRef.current.rotation.z, -0.05 - sitSway * 0.015, 12, delta)
+              THREE.MathUtils.damp(
+                leftArmRef.current.rotation.x,
+                -0.24 + sitBreath * 0.02,
+                12,
+                delta
+              ),
+              THREE.MathUtils.damp(leftArmRef.current.rotation.y, sitSway * 0.016, 12, delta),
+              THREE.MathUtils.damp(leftArmRef.current.rotation.z, -0.09 - sitSway * 0.012, 12, delta)
             );
           }
+          dampSubJoints(1.40, 1.40, -0.68, -0.68);
         }
       }
     } else if (isInactiveIdle) {
-      // Subtle idle animations when standing inactive for > 30 seconds:
-      // Cycles smoothly between checking wrist watch (0.4-5.2s), calm breathing,
-      // overhead/shoulder stretching (8.5-14.0s), and glancing around (14.5-18.5s).
       const idleElapsed = inactiveSeconds - 30;
       const cycleTime = idleElapsed % 20;
 
@@ -1437,14 +1848,14 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       const stretchEnv = getIdleEnvelope(cycleTime, 8.5, 14.0, 1.0);
       const lookEnv = getIdleEnvelope(cycleTime, 14.5, 18.5, 0.8);
 
-      const breatheWave = Math.sin(t * 2.1);
-      const watchWristTap = Math.sin(t * 4.5) * 0.05 * watchEnv;
-      const stretchPulse = Math.sin(t * 3.2) * 0.09 * stretchEnv;
+      const breatheWave = Math.sin(t * 2.0);
+      const watchWristTap = Math.sin(t * 4.5) * 0.045 * watchEnv;
+      const stretchPulse = Math.sin(t * 3.2) * 0.08 * stretchEnv;
       const lookWave = Math.sin(((cycleTime - 14.5) / 4.0) * Math.PI * 2);
 
       if (bodyBounceRef.current) {
-        const targetBounceY = breatheWave * 0.012 + 0.028 * stretchEnv;
-        const targetBounceX = 0.02 * lookWave * lookEnv;
+        const targetBounceY = breatheWave * 0.008 + 0.020 * stretchEnv;
+        const targetBounceX = 0.015 * lookWave * lookEnv;
         bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
           bodyBounceRef.current.position.y,
           targetBounceY,
@@ -1460,18 +1871,13 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       if (torsoRef.current) {
         torsoRef.current.position.y = THREE.MathUtils.lerp(
           torsoRef.current.position.y,
-          0.95,
+          standTorsoY,
           idleLerp
         );
-        torsoRef.current.position.z = THREE.MathUtils.lerp(
-          torsoRef.current.position.z,
-          0,
-          idleLerp
-        );
-        const targetTorsoX =
-          breatheWave * 0.015 + 0.05 * watchEnv - 0.15 * stretchEnv;
-        const targetTorsoY = 0.1 * watchEnv + 0.14 * lookWave * lookEnv;
-        const targetTorsoZ = 0.03 * lookWave * lookEnv;
+        torsoRef.current.position.z = THREE.MathUtils.lerp(torsoRef.current.position.z, 0, idleLerp);
+        const targetTorsoX = breatheWave * 0.012 + 0.045 * watchEnv - 0.12 * stretchEnv;
+        const targetTorsoY = 0.09 * watchEnv + 0.12 * lookWave * lookEnv;
+        const targetTorsoZ = 0.025 * lookWave * lookEnv;
         torsoRef.current.rotation.set(
           THREE.MathUtils.lerp(torsoRef.current.rotation.x, targetTorsoX, idleLerp),
           THREE.MathUtils.lerp(torsoRef.current.rotation.y, targetTorsoY, idleLerp),
@@ -1482,14 +1888,13 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       if (headRef.current) {
         headRef.current.position.y = THREE.MathUtils.lerp(
           headRef.current.position.y,
-          0.57,
+          standHeadY,
           idleLerp
         );
         const targetHeadX =
-          0.35 * watchEnv + watchWristTap - 0.22 * stretchEnv + breatheWave * 0.015;
-        const targetHeadY = 0.3 * watchEnv + 0.42 * lookWave * lookEnv;
-        const targetHeadZ =
-          -0.09 * watchEnv + Math.sin(t * 2.4) * 0.12 * stretchEnv;
+          0.28 * watchEnv + watchWristTap - 0.18 * stretchEnv + breatheWave * 0.012;
+        const targetHeadY = 0.25 * watchEnv + 0.36 * lookWave * lookEnv;
+        const targetHeadZ = -0.06 * watchEnv + Math.sin(t * 2.4) * 0.08 * stretchEnv;
         headRef.current.rotation.set(
           THREE.MathUtils.lerp(headRef.current.rotation.x, targetHeadX, idleLerp),
           THREE.MathUtils.lerp(headRef.current.rotation.y, targetHeadY, idleLerp),
@@ -1498,10 +1903,9 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       }
 
       if (leftArmRef.current) {
-        const targetLeftArmX = -1.15 * watchEnv - 2.45 * stretchEnv + stretchPulse;
-        const targetLeftArmY = 0.56 * watchEnv;
-        const targetLeftArmZ =
-          -0.03 * (1 - watchEnv - stretchEnv) + 0.44 * watchEnv - 0.28 * stretchEnv;
+        const targetLeftArmX = -0.90 * watchEnv - 2.25 * stretchEnv + stretchPulse;
+        const targetLeftArmY = 0.48 * watchEnv;
+        const targetLeftArmZ = -0.06 * (1 - watchEnv - stretchEnv) + 0.40 * watchEnv - 0.24 * stretchEnv;
         leftArmRef.current.rotation.set(
           THREE.MathUtils.lerp(leftArmRef.current.rotation.x, targetLeftArmX, idleLerp),
           THREE.MathUtils.lerp(leftArmRef.current.rotation.y, targetLeftArmY, idleLerp),
@@ -1510,10 +1914,8 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
       }
 
       if (rightArmRef.current) {
-        const targetRightArmX =
-          0.04 * watchEnv - 2.45 * stretchEnv - stretchPulse;
-        const targetRightArmZ =
-          0.03 * (1 - stretchEnv) + 0.28 * stretchEnv;
+        const targetRightArmX = 0.04 * watchEnv - 2.25 * stretchEnv - stretchPulse;
+        const targetRightArmZ = 0.06 * (1 - stretchEnv) + 0.24 * stretchEnv;
         rightArmRef.current.rotation.set(
           THREE.MathUtils.lerp(rightArmRef.current.rotation.x, targetRightArmX, idleLerp),
           THREE.MathUtils.lerp(rightArmRef.current.rotation.y, 0, idleLerp),
@@ -1525,51 +1927,59 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         leftLegRef.current.rotation.set(
           THREE.MathUtils.lerp(leftLegRef.current.rotation.x, 0, idleLerp),
           THREE.MathUtils.lerp(leftLegRef.current.rotation.y, 0, idleLerp),
-          THREE.MathUtils.lerp(leftLegRef.current.rotation.z, -0.03 * stretchEnv, idleLerp)
+          THREE.MathUtils.lerp(leftLegRef.current.rotation.z, -0.02, idleLerp)
         );
-        leftLegRef.current.position.set(-legX, 0.45, 0);
+        leftLegRef.current.position.set(-legX, standLegY, 0);
       }
       if (rightLegRef.current) {
         rightLegRef.current.rotation.set(
           THREE.MathUtils.lerp(rightLegRef.current.rotation.x, 0, idleLerp),
           THREE.MathUtils.lerp(rightLegRef.current.rotation.y, 0, idleLerp),
-          THREE.MathUtils.lerp(rightLegRef.current.rotation.z, 0.03 * stretchEnv, idleLerp)
+          THREE.MathUtils.lerp(rightLegRef.current.rotation.z, 0.02, idleLerp)
         );
-        rightLegRef.current.position.set(legX, 0.45, 0);
+        rightLegRef.current.position.set(legX, standLegY, 0);
       }
+      dampSubJoints(0.02, 0.02, -0.12 - 0.80 * watchEnv, -0.12);
     } else {
-      resetBodyOffsets();
+      resetBodyOffsets(false);
+      if (bodyBounceRef.current) {
+        bodyBounceRef.current.position.y = THREE.MathUtils.lerp(
+          bodyBounceRef.current.position.y,
+          sitBreath * 0.005,
+          limbLerp
+        );
+      }
       if (leftLegRef.current) {
         leftLegRef.current.rotation.set(
           THREE.MathUtils.lerp(leftLegRef.current.rotation.x, 0, limbLerp),
           THREE.MathUtils.lerp(leftLegRef.current.rotation.y, 0, limbLerp),
-          THREE.MathUtils.lerp(leftLegRef.current.rotation.z, 0, limbLerp)
+          THREE.MathUtils.lerp(leftLegRef.current.rotation.z, isClassicPreset ? 0 : -0.018, limbLerp)
         );
-        leftLegRef.current.position.set(-legX, 0.45, 0);
+        leftLegRef.current.position.set(-legX, standLegY, 0);
       }
       if (rightLegRef.current) {
         rightLegRef.current.rotation.set(
           THREE.MathUtils.lerp(rightLegRef.current.rotation.x, 0, limbLerp),
           THREE.MathUtils.lerp(rightLegRef.current.rotation.y, 0, limbLerp),
-          THREE.MathUtils.lerp(rightLegRef.current.rotation.z, 0, limbLerp)
+          THREE.MathUtils.lerp(rightLegRef.current.rotation.z, isClassicPreset ? 0 : 0.018, limbLerp)
         );
-        rightLegRef.current.position.set(legX, 0.45, 0);
+        rightLegRef.current.position.set(legX, standLegY, 0);
       }
       if (rightArmRef.current) {
         rightArmRef.current.rotation.set(
-          THREE.MathUtils.lerp(rightArmRef.current.rotation.x, 0, limbLerp),
+          THREE.MathUtils.lerp(rightArmRef.current.rotation.x, isClassicPreset ? 0 : 0.03, limbLerp),
           THREE.MathUtils.lerp(rightArmRef.current.rotation.y, 0, limbLerp),
-          THREE.MathUtils.lerp(rightArmRef.current.rotation.z, 0, limbLerp)
+          THREE.MathUtils.lerp(rightArmRef.current.rotation.z, isClassicPreset ? 0 : 0.06, limbLerp)
         );
       }
       if (leftArmRef.current) {
-        rightArmRef.current;
         leftArmRef.current.rotation.set(
-          THREE.MathUtils.lerp(leftArmRef.current.rotation.x, 0, limbLerp),
+          THREE.MathUtils.lerp(leftArmRef.current.rotation.x, isClassicPreset ? 0 : 0.03, limbLerp),
           THREE.MathUtils.lerp(leftArmRef.current.rotation.y, 0, limbLerp),
-          THREE.MathUtils.lerp(leftArmRef.current.rotation.z, 0, limbLerp)
+          THREE.MathUtils.lerp(leftArmRef.current.rotation.z, isClassicPreset ? 0 : -0.06, limbLerp)
         );
       }
+      dampSubJoints(0.02, 0.02, -0.12, -0.12);
     }
   });
 
@@ -1577,36 +1987,156 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
     activeEmote === 'popcorn' ||
     (!!player.popcornMunchUntil && Date.now() < player.popcornMunchUntil);
 
-  // Determine base torso and sleeve colors per archetype
-  const baseTorsoColor =
-    archetype === 'cinema_suit'
-      ? '#18181b'
-      : archetype === 'techwear_vest'
-      ? '#1e293b'
-      : outfitColor;
+  // Material selection by outfit / GMod preset (cotton, denim, leather, suit wool, ripstop, knit)
+  const torsoFabricStyle: ProceduralFabricStyle = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? 'denim'
+      : gmodPresetId === 'gmod_agent'
+      ? 'suit'
+      : gmodPresetId === 'gmod_rebel'
+      ? 'leather'
+      : 'cotton'
+    : customArchetype === 'cinema_suit'
+    ? 'suit'
+    : customArchetype === 'cozy_oversized'
+    ? 'knit'
+    : customArchetype === 'techwear_vest'
+    ? 'ripstop'
+    : 'cotton';
 
-  const sleeveColor =
-    archetype === 'varsity_jacket'
-      ? accentColor
-      : archetype === 'cinema_suit'
-      ? '#18181b'
-      : archetype === 'techwear_vest'
-      ? outfitColor
-      : outfitColor;
+  const sleeveFabricStyle: ProceduralFabricStyle = gmodPresetId
+    ? torsoFabricStyle
+    : customArchetype === 'varsity_jacket'
+    ? 'leather'
+    : torsoFabricStyle;
+
+  const trousersFabricStyle: ProceduralFabricStyle = gmodPresetId
+    ? gmodPresetId === 'gmod_agent' || gmodPresetId === 'gmod_scientist'
+      ? 'suit'
+      : 'denim'
+    : customArchetype === 'cinema_suit'
+    ? 'suit'
+    : customArchetype === 'techwear_vest'
+    ? 'ripstop'
+    : 'denim';
+
+  const baseTorsoColor = gmodPresetId
+    ? outfitColor
+    : customArchetype === 'cinema_suit'
+    ? '#1a1d24'
+    : customArchetype === 'techwear_vest'
+    ? '#222833'
+    : outfitColor;
+
+  const sleeveColor = gmodPresetId
+    ? outfitColor
+    : customArchetype === 'varsity_jacket'
+    ? accentColor
+    : customArchetype === 'cinema_suit'
+    ? '#1a1d24'
+    : outfitColor;
+
+  const trousersColor = gmodPresetId
+    ? gmodPresetId === 'gmod_citizen'
+      ? '#2b3038'
+      : gmodPresetId === 'gmod_agent'
+      ? '#1a2434'
+      : gmodPresetId === 'gmod_rebel'
+      ? '#2b3847'
+      : '#262b33'
+    : customArchetype === 'cinema_suit'
+    ? '#15181f'
+    : customArchetype === 'techwear_vest'
+    ? '#1b2029'
+    : '#273549';
+
+  const isDressFootwear =
+    gmodPresetId === 'gmod_agent' ||
+    gmodPresetId === 'gmod_scientist' ||
+    (!gmodPresetId && customArchetype === 'cinema_suit');
+
+  const isCombatBoot =
+    gmodPresetId === 'gmod_citizen' ||
+    gmodPresetId === 'gmod_rebel' ||
+    (!gmodPresetId && customArchetype === 'techwear_vest');
+
+  const footwearColor = gmodPresetId
+    ? gmodPresetId === 'gmod_rebel'
+      ? '#3e291d'
+      : gmodPresetId === 'gmod_scientist'
+      ? '#473021'
+      : '#16181d'
+    : isDressFootwear || isCombatBoot
+    ? '#17191f'
+    : outfitColor;
 
   const isFirstPersonLocal = isSelf && !previewMode && !showSelfAvatar;
   const hatCoversTopHair = headwear === 'baseball_cap' || headwear === 'cozy_beanie';
 
+  // Cached Procedural PBR Materials
+  const faceMat = useMemo(
+    () =>
+      isClassicPreset
+        ? getHumanSkinBodyMaterial(skinColor)
+        : getHumanFaceMaterial(skinColor, gender, facialHair, hairColor, faceVariant),
+    [isClassicPreset, skinColor, gender, facialHair, hairColor, faceVariant]
+  );
+
+  const skinBodyMat = useMemo(() => getHumanSkinBodyMaterial(skinColor), [skinColor]);
+  const hairMat = useMemo(() => getFabricMaterial(hairColor, 'hair'), [hairColor]);
+  const torsoClothMat = useMemo(
+    () => getFabricMaterial(baseTorsoColor, torsoFabricStyle),
+    [baseTorsoColor, torsoFabricStyle]
+  );
+  const outfitClothMat = useMemo(
+    () => getFabricMaterial(outfitColor, torsoFabricStyle),
+    [outfitColor, torsoFabricStyle]
+  );
+  const outfitDarkMat = useMemo(
+    () => getFabricMaterial(outfitDarkColor, torsoFabricStyle),
+    [outfitDarkColor, torsoFabricStyle]
+  );
+  const sleeveClothMat = useMemo(
+    () => getFabricMaterial(sleeveColor, sleeveFabricStyle),
+    [sleeveColor, sleeveFabricStyle]
+  );
+  const trousersMat = useMemo(
+    () => getFabricMaterial(trousersColor, trousersFabricStyle),
+    [trousersColor, trousersFabricStyle]
+  );
+  const leatherBeltMat = useMemo(() => getFabricMaterial('#1c1917', 'leather'), []);
+  const footwearUpperMat = useMemo(
+    () =>
+      getFabricMaterial(
+        footwearColor,
+        isCombatBoot || isDressFootwear ? 'leather' : 'leather'
+      ),
+    [footwearColor, isCombatBoot, isDressFootwear]
+  );
+  const accentClothMat = useMemo(() => getFabricMaterial(accentColor, 'cotton'), [accentColor]);
+  const shirtWhiteMat = useMemo(() => getFabricMaterial('#f1f5f9', 'cotton'), []);
+  const soleRubberMat = useMemo(
+    () => getMatteMaterial(isCombatBoot || isDressFootwear ? '#141519' : '#e5e7eb', 0.86, 0.02),
+    [isCombatBoot, isDressFootwear]
+  );
+  const metalBuckleMat = useMemo(() => getMatteMaterial('#cbd5e1', 0.22, 0.85), []);
+  const contactShadowMat = useMemo(() => getSoftContactShadowMaterial(), []);
+  const rebelGloveMat = useMemo(
+    () => (gmodPresetId === 'gmod_rebel' ? getFabricMaterial('#2b2c25', 'leather') : null),
+    [gmodPresetId]
+  );
+
+  // Eye coordinates calibrated to the sculpted human skull
+  const eyeZ = isFemale ? 0.091 : 0.095;
+  const noseZ = isFemale ? 0.098 : 0.102;
+  const earX = isFemale ? 0.082 : 0.087;
+
   return (
     <group ref={groupRef} visible={isAvatarVisible}>
-      {/* FLOATING 2D SPRITE NAMETAG & SLASH-MICROPHONE MUTE BADGE */}
+      {/* FLOATING 2D SPRITE NAMETAG & VOICE/EMOTE BADGES */}
       {!previewMode && (
         <>
-          <sprite
-            ref={nametagSpriteRef}
-            position={[0, 2.15, 0]}
-            scale={[1.85, 0.56, 1]}
-          >
+          <sprite ref={nametagSpriteRef} position={[0, 2.10, 0]} scale={[1.85, 0.56, 1]}>
             <spriteMaterial
               ref={nametagMaterialRef}
               map={nametagTexture}
@@ -1617,11 +2147,7 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           </sprite>
 
           {(isVoiceMuted || isSpeakingVisible) && (
-            <sprite
-              ref={muteBadgeSpriteRef}
-              position={[0, 2.48, 0]}
-              scale={[0.26, 0.26, 1]}
-            >
+            <sprite ref={muteBadgeSpriteRef} position={[0, 2.42, 0]} scale={[0.26, 0.26, 1]}>
               <spriteMaterial
                 ref={muteBadgeMaterialRef}
                 map={muteBadgeTexture}
@@ -1632,10 +2158,9 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
             </sprite>
           )}
 
-          {/* Floating Emote / Reaction Bubble Sprite */}
           <sprite
             ref={emoteBubbleSpriteRef}
-            position={[0, 2.65, 0]}
+            position={[0, 2.58, 0]}
             scale={[1.4, 0.44, 1]}
             visible={false}
           >
@@ -1649,10 +2174,10 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         </>
       )}
 
-      {/* Speaking Green Aura Contact Wave */}
+      {/* Speaking Green Aura Contact Ring */}
       {isSpeaking && !isVoiceMuted && !player.isSitting && (
         <mesh
-          position={[0, 0.03, 0]}
+          position={[0, 0.024, 0]}
           rotation={[-Math.PI / 2, 0, 0]}
           geometry={SHARED_SPEAKING_RING_GEO}
           castShadow={false}
@@ -1661,168 +2186,124 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           <meshBasicMaterial
             color="#22c55e"
             transparent
-            opacity={0.5 + Math.min(0.4, speakingLevel * 0.5)}
+            opacity={0.48 + Math.min(0.4, speakingLevel * 0.5)}
           />
         </mesh>
       )}
 
-      {/* Ground Contact Shadow */}
+      {/* Soft Feathered Radial Ground Contact Shadow */}
       {!player.isSitting && (
         <mesh
-          position={[0, 0.02, 0]}
+          position={[0, 0.012, 0]}
           rotation={[-Math.PI / 2, 0, 0]}
           geometry={SHARED_SHADOW_CIRCLE_GEO}
+          material={contactShadowMat}
           castShadow={false}
           receiveShadow={false}
-        >
-          <meshBasicMaterial color="#000000" transparent opacity={0.4} />
-        </mesh>
+        />
       )}
 
       {/* Orient local +Z avatar meshes toward world -Z when in 3D world */}
       <group ref={bodyBounceRef} rotation={[0, previewMode ? 0 : Math.PI, 0]}>
         {/* =================================================================== */}
-        {/* HIERARCHICAL TORSO PIVOT GROUP (Waist Joint at Y = 0.95)            */}
+        {/* HIERARCHICAL TORSO PIVOT GROUP                                      */}
         {/* =================================================================== */}
-        <group ref={torsoRef} position={[0, 0.95, 0]}>
-          {/* Preset Torso Models */}
-          {isPreset && (
+        <group ref={torsoRef} position={[0, standTorsoY, 0]}>
+          {/* 1. PRESERVED 6 CLASSIC ICONIC PRESET TORSOS */}
+          {isClassicPreset && (
             <group>
-              {presetId === 'blocky_builder' && (
+              {classicPresetId === 'blocky_builder' && (
                 <group>
-                  <mesh
-                    geometry={SHARED_VOXEL_BODY_GEO}
-                    material={getMatteMaterial('#00a8a8')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
+                  <mesh geometry={SHARED_VOXEL_BODY_GEO} material={getMatteMaterial('#00a8a8', 0.78, 0.04)} />
                   <mesh
                     position={[0, -0.21, 0.005]}
                     scale={[1.01, 0.1, 1.01]}
                     geometry={SHARED_VOXEL_BODY_GEO}
-                    material={getMatteMaterial('#353b6e')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    material={getMatteMaterial('#353b6e', 0.82, 0.04)}
                   />
                 </group>
               )}
-              {presetId === 'blocky_explorer' && (
+              {classicPresetId === 'blocky_explorer' && (
                 <group>
-                  <mesh
-                    geometry={SHARED_VOXEL_BODY_GEO}
-                    material={getMatteMaterial('#5c7339')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
+                  <mesh geometry={SHARED_VOXEL_BODY_GEO} material={getMatteMaterial('#5c7339', 0.78, 0.04)} />
                   <mesh
                     position={[0, -0.19, 0.005]}
                     scale={[1.01, 0.09, 1.01]}
                     geometry={SHARED_VOXEL_BODY_GEO}
-                    material={getMatteMaterial('#3e2723')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    material={getMatteMaterial('#3e2723', 0.7, 0.08)}
                   />
                 </group>
               )}
-              {presetId === 'brick_classic' && (
-                <mesh
-                  geometry={SHARED_VOXEL_BODY_GEO}
-                  material={getMatteMaterial('#0055bf')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
+              {classicPresetId === 'brick_classic' && (
+                <mesh geometry={SHARED_VOXEL_BODY_GEO} material={getMatteMaterial('#0055bf', 0.35, 0.05)} />
               )}
-              {presetId === 'cyber_runner' && (
+              {classicPresetId === 'cyber_runner' && (
                 <group>
                   <mesh
                     scale={[0.88, 1, 0.88]}
-                    geometry={SHARED_TORSO_CAPSULE_GEO}
-                    material={getMatteMaterial('#111827')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    geometry={SHARED_PRESET_TORSO_CAPSULE_GEO}
+                    material={getMatteMaterial('#111827', 0.45, 0.25)}
                   />
                   <mesh
                     position={[0, 0.28, 0.02]}
                     scale={[0.68, 0.68, 0.58]}
                     geometry={SHARED_RING_TORUS_GEO}
-                    material={getMatteMaterial('#ef4444')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    material={getMatteMaterial('#ef4444', 0.35, 0.15)}
                   />
                   <mesh
-                    position={[0, 0.02, 0.23]}
+                    position={[0, 0.02, 0.215]}
                     scale={[0.02, 0.44, 0.02]}
                     geometry={SHARED_ROUNDED_BOX_GEO}
-                    material={getMatteMaterial('#ef4444')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    material={getBasicMaterial('#ef4444')}
                   />
                 </group>
               )}
-              {presetId === 'star_plumber' && (
+              {classicPresetId === 'star_plumber' && (
                 <group>
                   <mesh
-                    geometry={SHARED_TORSO_CAPSULE_GEO}
-                    material={getMatteMaterial('#dc2626')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    geometry={SHARED_PRESET_TORSO_CAPSULE_GEO}
+                    material={getMatteMaterial('#dc2626', 0.72, 0.05)}
                   />
                   <mesh
                     position={[0, -0.06, 0.01]}
-                    scale={[0.246, 0.28, 0.246]}
+                    scale={[0.232, 0.28, 0.232]}
                     geometry={SHARED_UNIT_CYLINDER_GEO}
-                    material={getMatteMaterial('#1d4ed8')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    material={getMatteMaterial('#1d4ed8', 0.78, 0.05)}
                   />
                   {[-0.08, 0.08].map((sx, idx) => (
                     <group key={idx}>
                       <mesh
-                        position={[sx, 0.12, 0.2]}
+                        position={[sx, 0.12, 0.19]}
                         rotation={[0, 0, idx === 0 ? 0.1 : -0.1]}
                         scale={[0.045, 0.22, 0.04]}
                         geometry={SHARED_ROUNDED_BOX_GEO}
-                        material={getMatteMaterial('#1d4ed8')}
-                        castShadow={false}
-                        receiveShadow={false}
+                        material={getMatteMaterial('#1d4ed8', 0.78, 0.05)}
                       />
                       <mesh
-                        position={[sx, 0.04, 0.23]}
+                        position={[sx, 0.04, 0.22]}
                         scale={[0.04, 0.04, 0.02]}
                         geometry={SHARED_UNIT_SPHERE_GEO}
-                        material={getBasicMaterial('#facc15')}
-                        castShadow={false}
-                        receiveShadow={false}
+                        material={getMatteMaterial('#facc15', 0.25, 0.6)}
                       />
                     </group>
                   ))}
                 </group>
               )}
-              {presetId === 'tomb_adventurer' && (
+              {classicPresetId === 'tomb_adventurer' && (
                 <group>
                   <mesh
                     scale={[0.88, 1, 0.88]}
-                    geometry={SHARED_TORSO_CAPSULE_GEO}
-                    material={getMatteMaterial('#0d9488')}
-                    castShadow={false}
-                    receiveShadow={false}
+                    geometry={SHARED_PRESET_TORSO_CAPSULE_GEO}
+                    material={getMatteMaterial('#0d9488', 0.75, 0.04)}
                   />
-                  <mesh
-                    position={[0, 0.36, 0]}
-                    geometry={SHARED_NECK_CYLINDER_GEO}
-                    material={getMatteMaterial('#fcd34d')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {[-0.24, 0.24].map((px, idx) => (
+                  <mesh position={[0, 0.35, 0]} geometry={SHARED_PRESET_NECK_GEO} material={getMatteMaterial('#fcd34d', 0.6, 0.02)} />
+                  {[-0.22, 0.22].map((px, idx) => (
                     <mesh
                       key={idx}
                       position={[px, -0.16, 0]}
                       scale={[0.07, 0.12, 0.1]}
                       geometry={SHARED_ROUNDED_BOX_GEO}
-                      material={getMatteMaterial('#78350f')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getMatteMaterial('#78350f', 0.55, 0.12)}
                     />
                   ))}
                 </group>
@@ -1830,645 +2311,694 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
             </group>
           )}
 
-          {/* Custom Avatar Torso */}
-          {!isPreset && (
+          {/* 2. GMOD / SOURCE ENGINE REALISTIC HUMAN TORSO + LAYERED CLOTHING */}
+          {!isClassicPreset && (
             <group>
+              {/* Anatomically Sculpted Chest, Ribcage & Sloped Trapezius */}
               <mesh
-                scale={isFemale ? [0.88, 1, 0.88] : [1, 1, 1]}
-                geometry={SHARED_TORSO_CAPSULE_GEO}
-                material={getMatteMaterial(baseTorsoColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <mesh
-                position={[0, 0.02, 0]}
-                scale={isFemale ? [0.88, 1, 0.88] : [1, 1, 1]}
-                geometry={SHARED_TORSO_TAPER_GEO}
-                material={getMatteMaterial(baseTorsoColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Smooth Neck Cylinder */}
-              <mesh
-                position={[0, 0.36, 0]}
-                geometry={SHARED_NECK_CYLINDER_GEO}
-                material={getMatteMaterial(skinColor)}
-                castShadow={false}
-                receiveShadow={false}
+                geometry={isFemale ? SHARED_HUMAN_TORSO_FEMALE_GEO : SHARED_HUMAN_TORSO_MALE_GEO}
+                material={torsoClothMat}
               />
 
-          {/* ================================================================= */}
-          {/* 5 REFINED OUTFIT ARCHETYPES (Distinct Procedural Mesh Layers)     */}
-          {/* ================================================================= */}
+              {/* Seamless Pelvis / Hip Bridge */}
+              <mesh
+                position={[0, -0.295, 0]}
+                geometry={isFemale ? SHARED_HUMAN_PELVIS_FEMALE_GEO : SHARED_HUMAN_PELVIS_MALE_GEO}
+                material={trousersMat}
+              />
 
-          {/* 1. STREET HOODIE: Puffy rounded hood resting on shoulders + front kangaroo pocket */}
-          {archetype === 'street_hoodie' && (
-            <group>
-              {/* Puffy Rounded Hood resting around back of shoulders/neck */}
+              {/* Pebbled Leather Belt & Brushed Metal Buckle */}
               <mesh
-                position={[0, 0.28, -0.04]}
-                rotation={[Math.PI * 0.42, 0, 0]}
-                geometry={SHARED_RING_TORUS_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
+                position={[0, -0.225, 0]}
+                scale={isFemale ? [0.95, 1, 0.96] : [1, 1, 1]}
+                geometry={SHARED_HUMAN_BELT_GEO}
+                material={leatherBeltMat}
               />
               <mesh
-                position={[0, 0.24, -0.19]}
-                scale={[1.8, 0.9, 1.1]}
-                geometry={SHARED_UNIT_SPHERE_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Front Rounded Kangaroo Pocket */}
-              <mesh
-                position={[0, -0.1, 0.215]}
-                scale={[0.33, 0.16, 0.09]}
+                position={[0, -0.225, 0.109]}
+                scale={[0.052, 0.038, 0.015]}
                 geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
+                material={metalBuckleMat}
               />
-              {/* Drawstring Cords + Tips in Accent Color */}
-              {[-0.055, 0.055].map((xPos, idx) => (
-                <group key={idx} position={[xPos, 0.13, 0.245]}>
-                  <mesh
-                    scale={[0.14, 0.55, 0.14]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(accentColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.09, 0]}
-                    scale={[0.2, 0.2, 0.2]}
-                    geometry={SHARED_UNIT_SPHERE_GEO}
-                    material={getMatteMaterial(accentColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              ))}
-              {/* Ribbed Waistband Hem */}
-              <mesh
-                position={[0, -0.22, 0]}
-                scale={[0.242, 0.055, 0.242]}
-                geometry={SHARED_UNIT_CYLINDER_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
 
-          {/* 2. VARSITY JACKET: Contrasting sleeves + striped collar/waistband + snap buttons */}
-          {archetype === 'varsity_jacket' && (
-            <group>
-              {/* Striped Collar Ring */}
+              {/* Sculpted Human Neck */}
               <mesh
-                position={[0, 0.28, 0]}
+                position={[0, 0.31, 0.004]}
+                geometry={isFemale ? SHARED_HUMAN_NECK_FEMALE_GEO : SHARED_HUMAN_NECK_MALE_GEO}
+                material={skinBodyMat}
+              />
+
+              {/* Base Collar Trim */}
+              <mesh
+                position={[0, 0.258, 0.004]}
                 rotation={[Math.PI / 2, 0, 0]}
-                scale={[0.72, 0.72, 0.65]}
+                scale={[0.31, 0.30, 0.40]}
                 geometry={SHARED_RING_TORUS_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
+                material={
+                  gmodPresetId === 'gmod_agent' ||
+                  gmodPresetId === 'gmod_scientist' ||
+                  (!gmodPresetId && customArchetype === 'cinema_suit')
+                    ? shirtWhiteMat
+                    : outfitDarkMat
+                }
               />
-              {/* Center Placket Strip & Snap Buttons */}
-              <mesh
-                position={[0, 0.02, 0.242]}
-                scale={[0.045, 0.44, 0.03]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {[0.16, 0.05, -0.06, -0.17].map((yPos, idx) => (
-                <mesh
-                  key={idx}
-                  position={[0, yPos, 0.258]}
-                  scale={[0.16, 0.16, 0.1]}
-                  geometry={SHARED_UNIT_SPHERE_GEO}
-                  material={getMatteMaterial('#f4f4f6')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              ))}
-              {/* Varsity Chest Emblem Badge */}
-              <mesh
-                position={[-0.105, 0.1, 0.242]}
-                scale={[0.085, 0.095, 0.03]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Striped Ribbed Waistband */}
-              <mesh
-                position={[0, -0.22, 0]}
-                scale={[0.248, 0.065, 0.248]}
-                geometry={SHARED_UNIT_CYLINDER_GEO}
-                material={getMatteMaterial('#18181b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <mesh
-                position={[0, -0.22, 0]}
-                scale={[0.252, 0.022, 0.252]}
-                geometry={SHARED_UNIT_CYLINDER_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
 
-          {/* 3. CINEMA SUIT: Crisp blazer lapels + inner dress shirt + bow-tie/tie */}
-          {archetype === 'cinema_suit' && (
-            <group>
-              {/* Crisp White Inner Shirt V-Front */}
-              <mesh
-                position={[0, 0.06, 0.225]}
-                scale={[0.19, 0.39, 0.05]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial('#f8fafc')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Left & Right Tailored Rounded Blazer Lapels */}
-              <mesh
-                position={[-0.085, 0.07, 0.242]}
-                rotation={[0, 0, -0.2]}
-                scale={[0.32, 0.9, 0.18]}
-                geometry={SHARED_SOFT_PILL_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <mesh
-                position={[0.085, 0.07, 0.242]}
-                rotation={[0, 0, 0.2]}
-                scale={[0.32, 0.9, 0.18]}
-                geometry={SHARED_SOFT_PILL_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Rounded Bow-Tie at Collar in Accent/Outfit Color */}
-              <group position={[0, 0.215, 0.255]}>
-                <mesh
-                  position={[-0.032, 0, 0]}
-                  rotation={[0, 0, 0.2]}
-                  scale={[0.048, 0.032, 0.024]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial(accentColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0.032, 0, 0]}
-                  rotation={[0, 0, -0.2]}
-                  scale={[0.048, 0.032, 0.024]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial(accentColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  scale={[0.16, 0.16, 0.14]}
-                  geometry={SHARED_UNIT_SPHERE_GEO}
-                  material={getMatteMaterial(outfitColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-              {/* Breast Pocket Square */}
-              <mesh
-                position={[0.125, 0.11, 0.238]}
-                rotation={[0, 0, -0.15]}
-                scale={[0.055, 0.03, 0.025]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
+              {/* =============================================================== */}
+              {/* A. 4 NEW GMOD / SOURCE ENGINE ICONIC HUMAN PRESET OUTFITS       */}
+              {/* =============================================================== */}
 
-          {/* 4. COZY OVERSIZED: Chunky turtleneck collar + soft rounded ribs + cuffed sleeves */}
-          {archetype === 'cozy_oversized' && (
-            <group>
-              {/* Chunky Folded Turtleneck Collar */}
-              <mesh
-                position={[0, 0.285, 0]}
-                rotation={[Math.PI / 2, 0, 0]}
-                scale={[0.78, 0.78, 1.15]}
-                geometry={SHARED_RING_TORUS_GEO}
-                material={getMatteMaterial(outfitColor, 0.88, 0.05)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Plush Horizontal Sweater Ribs */}
-              {[0.12, -0.01, -0.14].map((ribY, idx) => (
-                <mesh
-                  key={idx}
-                  position={[0, ribY, 0]}
-                  rotation={[Math.PI / 2, 0, 0]}
-                  scale={[1.06 - idx * 0.03, 1.04 - idx * 0.03, 0.85]}
-                  geometry={SHARED_RING_TORUS_GEO}
-                  material={getMatteMaterial(outfitColor, 0.88, 0.05)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              ))}
-              {/* Center Accent Knit Stripe */}
-              <mesh
-                position={[0, 0.0, 0.244]}
-                scale={[0.065, 0.42, 0.03]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(accentColor, 0.85, 0.05)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
-
-          {/* 5. TECHWEAR VEST: Tactical chest rig/vest layer + utility pouches + neon accent strip */}
-          {archetype === 'techwear_vest' && (
-            <group>
-              {/* Armored Tactical Rounded Vest Shell */}
-              <mesh
-                position={[0, 0.02, 0.015]}
-                scale={[0.47, 0.38, 0.46]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial('#0f172a', 0.65, 0.2)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Dual Shoulder Harness Straps */}
-              {[-0.12, 0.12].map((xPos, idx) => (
-                <mesh
-                  key={idx}
-                  position={[xPos, 0.18, 0.12]}
-                  rotation={[0.45, 0, 0]}
-                  scale={[0.055, 0.22, 0.06]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial('#1e293b')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              ))}
-              {/* Front Tactical Pouches */}
-              {[-0.095, 0.095].map((xPos, idx) => (
-                <mesh
-                  key={idx}
-                  position={[xPos, -0.05, 0.248]}
-                  scale={[0.11, 0.14, 0.05]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial(outfitColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              ))}
-              {/* Glowing Neon Accent Strip Across Chest */}
-              <mesh
-                position={[0, 0.11, 0.25]}
-                scale={[0.26, 0.028, 0.025]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getBasicMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
-
-          {/* ================================================================= */}
-          {/* 6 BACK BLING OPTIONS (Shared Rounded Geometries)                  */}
-          {/* ================================================================= */}
-
-          {/* 1. Mini Backpack */}
-          {backBling === 'mini_backpack' && (
-            <group position={[0, 0.02, -0.25]}>
-              <mesh
-                scale={[0.29, 0.34, 0.16]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <mesh
-                position={[0, -0.05, -0.065]}
-                scale={[0.22, 0.16, 0.08]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Top Carry Handle Loop */}
-              <mesh
-                position={[0, 0.18, 0]}
-                scale={[0.25, 0.25, 0.25]}
-                geometry={SHARED_RING_TORUS_GEO}
-                material={getMatteMaterial('#18181b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
-
-          {/* 2. Popcorn Bucket Pack */}
-          {backBling === 'popcorn_bucket_pack' && (
-            <group position={[0, 0.04, -0.27]} rotation={[-0.1, 0, 0]}>
-              <mesh
-                geometry={SHARED_POPCORN_BUCKET_GEO}
-                material={getMatteMaterial('#dc2626')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* White Bucket Rim */}
-              <mesh
-                position={[0, 0.13, 0]}
-                rotation={[Math.PI / 2, 0, 0]}
-                scale={[0.64, 0.64, 0.5]}
-                geometry={SHARED_RING_TORUS_GEO}
-                material={getMatteMaterial('#f8fafc')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Overflowing Golden Rounded Popcorn Puffs */}
-              {[
-                [0, 0.16, 0, 0.65],
-                [-0.06, 0.15, 0.04, 0.52],
-                [0.06, 0.15, 0.03, 0.54],
-                [-0.04, 0.15, -0.05, 0.5],
-                [0.05, 0.16, -0.04, 0.52]
-              ].map(([px, py, pz, s], idx) => (
-                <mesh
-                  key={idx}
-                  position={[px, py, pz]}
-                  scale={[s, s, s]}
-                  geometry={SHARED_UNIT_SPHERE_GEO}
-                  material={getMatteMaterial('#fde047')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              ))}
-            </group>
-          )}
-
-          {/* 3. Cape */}
-          {backBling === 'cape' && (
-            <group position={[0, 0.22, -0.22]}>
-              {/* Shoulder Clasps */}
-              {[-0.13, 0.13].map((xPos, idx) => (
-                <mesh
-                  key={idx}
-                  position={[xPos, 0.02, 0.03]}
-                  scale={[0.35, 0.25, 0.35]}
-                  geometry={SHARED_UNIT_SPHERE_GEO}
-                  material={getMatteMaterial(accentColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              ))}
-              {/* Flowing Rounded Cloth Cape */}
-              <mesh
-                position={[0, -0.28, -0.04]}
-                rotation={[0.16, 0, 0]}
-                scale={[0.42, 0.58, 0.045]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(outfitColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
-
-          {/* 4. Guitar Case */}
-          {backBling === 'guitar_case' && (
-            <group position={[0, 0.08, -0.25]} rotation={[0, 0, -0.42]}>
-              {/* Lower Bout */}
-              <mesh
-                position={[0, -0.12, 0]}
-                scale={[0.28, 0.28, 0.11]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial('#1e293b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Upper Bout */}
-              <mesh
-                position={[0, 0.04, 0]}
-                scale={[0.21, 0.2, 0.1]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial('#1e293b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Guitar Neck Case */}
-              <mesh
-                position={[0, 0.28, 0]}
-                scale={[0.08, 0.36, 0.08]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial('#1e293b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              {/* Accent Trim Sticker */}
-              <mesh
-                position={[0, -0.12, -0.058]}
-                scale={[0.14, 0.04, 0.02]}
-                geometry={SHARED_ROUNDED_BOX_GEO}
-                material={getMatteMaterial(accentColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-          )}
-
-          {/* 5. Angel / Cyber Wings */}
-          {backBling === 'angel_cyber_wings' && (
-            <group position={[0, 0.08, -0.23]}>
-              {[-1, 1].map((side) => (
-                <group
-                  key={side}
-                  position={[side * 0.09, 0, 0]}
-                  rotation={[0, -side * 0.22, side * 0.28]}
-                >
+              {/* GMOD PRESET 1: CITIZEN 07 (HL2 Blue Denim Work Shirt & Utility Rig) */}
+              {gmodPresetId === 'gmod_citizen' && (
+                <group>
+                  {/* Dark Gray Undershirt V-Neck */}
                   <mesh
-                    position={[side * 0.22, 0.12, 0]}
-                    rotation={[0, 0, -side * 1.15]}
-                    scale={[0.42, 1.15, 0.32]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(accentColor, 0.4, 0.2)}
-                    castShadow={false}
-                    receiveShadow={false}
+                    position={[0, 0.195, 0.105]}
+                    scale={[0.088, 0.11, 0.022]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={getFabricMaterial('#272b33', 'cotton')}
                   />
-                  <mesh
-                    position={[side * 0.19, 0.0, 0]}
-                    rotation={[0, 0, -side * 1.3]}
-                    scale={[0.36, 0.95, 0.28]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(outfitColor, 0.5, 0.15)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[side * 0.14, -0.11, 0]}
-                    rotation={[0, 0, -side * 1.45]}
-                    scale={[0.3, 0.72, 0.25]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(accentColor, 0.4, 0.2)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              ))}
-            </group>
-          )}
-        </group>
-      )}
-
-          {/* ================================================================= */}
-          {/* HIERARCHICAL HEAD PIVOT GROUP (Neck Joint at local Y = 0.57)      */}
-          {/* Hidden in 1st-person local camera mode (!isFirstPersonLocal)      */}
-          {/* ================================================================= */}
-          <group ref={headRef} position={[0, 0.57, 0]} visible={!isFirstPersonLocal}>
-            {/* 6 Preset Head Models */}
-            {isPreset && (
-              <group>
-                {presetId === 'blocky_builder' && (
-                  <group>
+                  {/* Folded Denim Shirt Collar Flaps */}
+                  {[-0.056, 0.056].map((cx, idx) => (
                     <mesh
-                      geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#c68958')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      key={idx}
+                      position={[cx, 0.242, 0.068]}
+                      rotation={[0.25, idx === 0 ? 0.35 : -0.35, idx === 0 ? 0.35 : -0.35]}
+                      scale={[0.064, 0.044, 0.018]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={outfitClothMat}
                     />
+                  ))}
+                  {/* Button Placket & Subtle Metal Buttons */}
+                  <mesh
+                    position={[0, -0.02, 0.122]}
+                    scale={[0.032, 0.40, 0.014]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={outfitDarkMat}
+                  />
+                  {[0.12, 0.03, -0.06, -0.15].map((by, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[0, by, 0.130]}
+                      scale={[0.065, 0.065, 0.045]}
+                      geometry={SHARED_UNIT_SPHERE_GEO}
+                      material={metalBuckleMat}
+                    />
+                  ))}
+                  {/* Twin Utility Chest Pockets */}
+                  {[-0.084, 0.084].map((px, idx) => (
+                    <group key={idx} position={[px, 0.085, 0.118]}>
+                      <mesh
+                        scale={[0.082, 0.095, 0.022]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={outfitDarkMat}
+                      />
+                      <mesh
+                        position={[0, 0.038, 0.008]}
+                        scale={[0.086, 0.024, 0.016]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={outfitClothMat}
+                      />
+                    </group>
+                  ))}
+                </group>
+              )}
+
+              {/* GMOD PRESET 2: SUIT AGENT (G-Man Navy Pinstripe Double-Breasted Suit) */}
+              {gmodPresetId === 'gmod_agent' && (
+                <group>
+                  {/* Crisp White Dress Shirt & Collars */}
+                  <mesh
+                    position={[0, 0.105, 0.114]}
+                    scale={[0.115, 0.28, 0.020]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={shirtWhiteMat}
+                  />
+                  {/* Deep Violet-Navy Necktie */}
+                  <mesh
+                    position={[0, 0.095, 0.128]}
+                    scale={[0.034, 0.25, 0.014]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  <mesh
+                    position={[0, 0.222, 0.129]}
+                    scale={[0.038, 0.030, 0.018]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  {/* Sharp Tailored Blazer Lapels */}
+                  <mesh
+                    position={[-0.064, 0.09, 0.120]}
+                    rotation={[0, 0, -0.22]}
+                    scale={[0.22, 0.92, 0.10]}
+                    geometry={SHARED_SOFT_PILL_GEO}
+                    material={outfitClothMat}
+                  />
+                  <mesh
+                    position={[0.064, 0.09, 0.120]}
+                    rotation={[0, 0, 0.22]}
+                    scale={[0.22, 0.92, 0.10]}
+                    geometry={SHARED_SOFT_PILL_GEO}
+                    material={outfitClothMat}
+                  />
+                  {/* Suit Jacket Lower Skirt Tails */}
+                  <mesh
+                    position={[0, -0.23, -0.006]}
+                    scale={[0.35, 0.16, 0.22]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={outfitClothMat}
+                  />
+                  {/* Suit Buttons */}
+                  {[-0.03, -0.11].map((by, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[0.018, by, 0.125]}
+                      scale={[0.075, 0.075, 0.045]}
+                      geometry={SHARED_UNIT_SPHERE_GEO}
+                      material={getMatteMaterial('#0f172a', 0.25, 0.45)}
+                    />
+                  ))}
+                </group>
+              )}
+
+              {/* GMOD PRESET 3: REBEL SCOUT (Alyx Distressed Leather Jacket + Layered Rust Tee) */}
+              {gmodPresetId === 'gmod_rebel' && (
+                <group>
+                  {/* Layered Rust/Amber Inner Henley Shirt visible through open jacket */}
+                  <mesh
+                    position={[0, 0.02, 0.105]}
+                    scale={[0.125, 0.40, 0.024]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  {/* Open Leather Jacket Front Flaps with Brass Zippers */}
+                  {[-0.088, 0.088].map((lx, idx) => (
+                    <group key={idx} position={[lx, 0.02, 0.108]}>
+                      <mesh
+                        scale={[0.082, 0.42, 0.026]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={outfitClothMat}
+                      />
+                      <mesh
+                        position={[idx === 0 ? 0.036 : -0.036, 0, 0.012]}
+                        scale={[0.008, 0.38, 0.008]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={metalBuckleMat}
+                      />
+                    </group>
+                  ))}
+                  {/* Turned-Up Leather Jacket Collar */}
+                  <mesh
+                    position={[0, 0.242, -0.018]}
+                    rotation={[Math.PI * 0.45, 0, 0]}
+                    scale={[0.42, 0.42, 0.56]}
+                    geometry={SHARED_RING_TORUS_GEO}
+                    material={outfitDarkMat}
+                  />
+                  {/* Utility Hip Pouch */}
+                  <mesh
+                    position={[0.165, -0.22, 0.03]}
+                    scale={[0.055, 0.095, 0.075]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={leatherBeltMat}
+                  />
+                </group>
+              )}
+
+              {/* GMOD PRESET 4: LAB SCIENTIST (Kleiner White Lab Coat + Red Tie + ID Badge) */}
+              {gmodPresetId === 'gmod_scientist' && (
+                <group>
+                  {/* Pale Blue Dress Shirt Under Open Lab Coat */}
+                  <mesh
+                    position={[0, 0.02, 0.114]}
+                    scale={[0.125, 0.42, 0.022]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={getFabricMaterial('#dbeafe', 'cotton')}
+                  />
+                  {/* Classic Crimson Necktie */}
+                  <mesh
+                    position={[0, 0.06, 0.127]}
+                    scale={[0.032, 0.28, 0.014]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  <mesh
+                    position={[0, 0.215, 0.128]}
+                    scale={[0.036, 0.028, 0.018]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  {/* White Lab Coat Lapels */}
+                  {[-0.078, 0.078].map((lx, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[lx, 0.06, 0.120]}
+                      rotation={[0, 0, idx === 0 ? -0.16 : 0.16]}
+                      scale={[0.24, 0.95, 0.10]}
+                      geometry={SHARED_SOFT_PILL_GEO}
+                      material={outfitClothMat}
+                    />
+                  ))}
+                  {/* Extended Knee-Length Open Lab Coat Skirts */}
+                  <mesh
+                    position={[0, -0.32, -0.025]}
+                    scale={[0.36, 0.34, 0.19]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={outfitClothMat}
+                  />
+                  {[-0.105, 0.105].map((sx, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[sx, -0.32, 0.055]}
+                      scale={[0.125, 0.34, 0.085]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={outfitClothMat}
+                    />
+                  ))}
+                  {/* Research Facility Laminated Chest ID Badge */}
+                  <group position={[-0.102, 0.095, 0.128]}>
+                    <mesh
+                      scale={[0.048, 0.062, 0.008]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={getMatteMaterial('#ffffff', 0.25, 0.1)}
+                    />
+                    <mesh
+                      position={[0, 0.018, 0.005]}
+                      scale={[0.044, 0.014, 0.004]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={getBasicMaterial('#dc2626')}
+                    />
+                    <mesh
+                      position={[0, 0.034, 0.002]}
+                      scale={[0.016, 0.012, 0.010]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={metalBuckleMat}
+                    />
+                  </group>
+                </group>
+              )}
+
+              {/* =============================================================== */}
+              {/* B. 5 LAYERED CUSTOM OUTFIT ARCHETYPES (Textured PBR Fabrics)    */}
+              {/* =============================================================== */}
+
+              {!gmodPresetId && customArchetype === 'street_hoodie' && (
+                <group>
+                  <mesh
+                    position={[0, 0.242, -0.022]}
+                    rotation={[Math.PI * 0.44, 0, 0]}
+                    scale={[0.45, 0.45, 0.56]}
+                    geometry={SHARED_RING_TORUS_GEO}
+                    material={outfitClothMat}
+                  />
+                  <mesh
+                    position={[0, 0.185, -0.125]}
+                    scale={[1.15, 0.70, 0.68]}
+                    geometry={SHARED_UNIT_SPHERE_GEO}
+                    material={outfitDarkMat}
+                  />
+                  <mesh
+                    position={[0, -0.095, 0.106]}
+                    scale={[0.23, 0.12, 0.040]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={outfitDarkMat}
+                  />
+                  {[-0.042, 0.042].map((xPos, idx) => (
+                    <group key={idx} position={[xPos, 0.11, 0.120]}>
+                      <mesh
+                        scale={[0.085, 0.44, 0.085]}
+                        geometry={SHARED_SOFT_PILL_GEO}
+                        material={accentClothMat}
+                      />
+                      <mesh
+                        position={[0, -0.078, 0]}
+                        scale={[0.11, 0.16, 0.11]}
+                        geometry={SHARED_UNIT_SPHERE_GEO}
+                        material={metalBuckleMat}
+                      />
+                    </group>
+                  ))}
+                  <mesh
+                    position={[0, -0.195, 0]}
+                    scale={isFemale ? [0.315, 0.046, 0.205] : [0.345, 0.046, 0.215]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={outfitDarkMat}
+                  />
+                </group>
+              )}
+
+              {!gmodPresetId && customArchetype === 'varsity_jacket' && (
+                <group>
+                  <mesh
+                    position={[0, 0.252, 0.004]}
+                    rotation={[Math.PI / 2, 0, 0]}
+                    scale={[0.37, 0.35, 0.44]}
+                    geometry={SHARED_RING_TORUS_GEO}
+                    material={accentClothMat}
+                  />
+                  <mesh
+                    position={[0, 0.01, 0.118]}
+                    scale={[0.032, 0.38, 0.016]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  {[0.14, 0.05, -0.04, -0.13].map((yPos, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[0, yPos, 0.128]}
+                      scale={[0.09, 0.09, 0.06]}
+                      geometry={SHARED_UNIT_SPHERE_GEO}
+                      material={metalBuckleMat}
+                    />
+                  ))}
+                  <mesh
+                    position={[-0.082, 0.095, 0.118]}
+                    scale={[0.066, 0.076, 0.016]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  <mesh
+                    position={[0, -0.195, 0]}
+                    scale={isFemale ? [0.32, 0.050, 0.205] : [0.35, 0.050, 0.218]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={getFabricMaterial('#18181b', 'cotton')}
+                  />
+                  <mesh
+                    position={[0, -0.195, 0]}
+                    scale={isFemale ? [0.325, 0.016, 0.209] : [0.356, 0.016, 0.222]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                </group>
+              )}
+
+              {!gmodPresetId && customArchetype === 'cinema_suit' && (
+                <group>
+                  <mesh
+                    position={[0, 0.07, 0.114]}
+                    scale={[0.122, 0.32, 0.020]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={shirtWhiteMat}
+                  />
+                  <mesh
+                    position={[-0.064, 0.075, 0.120]}
+                    rotation={[0, 0, -0.18]}
+                    scale={[0.22, 0.86, 0.10]}
+                    geometry={SHARED_SOFT_PILL_GEO}
+                    material={outfitClothMat}
+                  />
+                  <mesh
+                    position={[0.064, 0.075, 0.120]}
+                    rotation={[0, 0, 0.18]}
+                    scale={[0.22, 0.86, 0.10]}
+                    geometry={SHARED_SOFT_PILL_GEO}
+                    material={outfitClothMat}
+                  />
+                  {/* Silk Tie */}
+                  <mesh
+                    position={[0, 0.08, 0.128]}
+                    scale={[0.032, 0.25, 0.014]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  <mesh
+                    position={[0.095, 0.10, 0.118]}
+                    rotation={[0, 0, -0.12]}
+                    scale={[0.044, 0.020, 0.015]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                </group>
+              )}
+
+              {!gmodPresetId && customArchetype === 'cozy_oversized' && (
+                <group>
+                  <mesh
+                    position={[0, 0.256, 0.004]}
+                    rotation={[Math.PI / 2, 0, 0]}
+                    scale={[0.38, 0.38, 0.72]}
+                    geometry={SHARED_RING_TORUS_GEO}
+                    material={outfitClothMat}
+                  />
+                  {[0.11, 0.0, -0.11].map((ribY, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[0, ribY, 0]}
+                      scale={
+                        isFemale
+                          ? [0.335 - idx * 0.012, 0.032, 0.214]
+                          : [0.38 - idx * 0.012, 0.032, 0.228]
+                      }
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={outfitClothMat}
+                    />
+                  ))}
+                  <mesh
+                    position={[0, 0.02, 0.118]}
+                    scale={[0.048, 0.36, 0.014]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                </group>
+              )}
+
+              {!gmodPresetId && customArchetype === 'techwear_vest' && (
+                <group>
+                  <mesh
+                    position={[0, 0.03, 0.006]}
+                    scale={isFemale ? [0.35, 0.35, 0.225] : [0.395, 0.36, 0.238]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={getFabricMaterial('#11161f', 'ripstop')}
+                  />
+                  {[-0.088, 0.088].map((xPos, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[xPos, 0.19, 0.055]}
+                      rotation={[0.32, 0, 0]}
+                      scale={[0.044, 0.15, 0.036]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={leatherBeltMat}
+                    />
+                  ))}
+                  {[-0.080, 0.080].map((xPos, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[xPos, -0.04, 0.128]}
+                      scale={[0.088, 0.105, 0.034]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={outfitClothMat}
+                    />
+                  ))}
+                  <mesh
+                    position={[0, 0.11, 0.130]}
+                    scale={[0.19, 0.018, 0.014]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={getBasicMaterial(accentColor)}
+                  />
+                </group>
+              )}
+
+              {/* =============================================================== */}
+              {/* 6 BACK BLING OPTIONS (Snugly aligned to anatomical back)        */}
+              {/* =============================================================== */}
+              {backBling === 'mini_backpack' && (
+                <group position={[0, 0.04, -0.148]}>
+                  <mesh scale={[0.24, 0.30, 0.12]} geometry={SHARED_ROUNDED_BOX_GEO} material={outfitClothMat} />
+                  <mesh
+                    position={[0, -0.045, -0.052]}
+                    scale={[0.18, 0.14, 0.055]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                  <mesh
+                    position={[0, 0.16, 0]}
+                    scale={[0.20, 0.20, 0.20]}
+                    geometry={SHARED_RING_TORUS_GEO}
+                    material={leatherBeltMat}
+                  />
+                </group>
+              )}
+
+              {backBling === 'popcorn_bucket_pack' && (
+                <group position={[0, 0.05, -0.175]} rotation={[-0.08, 0, 0]}>
+                  <mesh geometry={SHARED_POPCORN_BUCKET_GEO} material={getMatteMaterial('#dc2626', 0.55, 0.05)} />
+                  <mesh
+                    position={[0, 0.108, 0]}
+                    rotation={[Math.PI / 2, 0, 0]}
+                    scale={[0.52, 0.52, 0.42]}
+                    geometry={SHARED_RING_TORUS_GEO}
+                    material={shirtWhiteMat}
+                  />
+                  {[
+                    [0, 0.13, 0, 0.50],
+                    [-0.045, 0.12, 0.032, 0.42],
+                    [0.045, 0.12, 0.028, 0.44],
+                    [-0.032, 0.12, -0.04, 0.40],
+                    [0.04, 0.13, -0.032, 0.42]
+                  ].map(([px, py, pz, s], idx) => (
+                    <mesh
+                      key={idx}
+                      position={[px, py, pz]}
+                      scale={[s, s, s]}
+                      geometry={SHARED_UNIT_SPHERE_GEO}
+                      material={getMatteMaterial('#fde047', 0.72, 0.02)}
+                    />
+                  ))}
+                </group>
+              )}
+
+              {backBling === 'cape' && (
+                <group position={[0, 0.21, -0.115]}>
+                  {[-0.105, 0.105].map((xPos, idx) => (
+                    <mesh
+                      key={idx}
+                      position={[xPos, 0.015, 0.02]}
+                      scale={[0.24, 0.20, 0.24]}
+                      geometry={SHARED_UNIT_SPHERE_GEO}
+                      material={metalBuckleMat}
+                    />
+                  ))}
+                  <mesh
+                    position={[0, -0.34, -0.045]}
+                    rotation={[0.14, 0, 0]}
+                    scale={[0.36, 0.68, 0.028]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={outfitClothMat}
+                  />
+                </group>
+              )}
+
+              {backBling === 'guitar_case' && (
+                <group position={[0, 0.08, -0.148]} rotation={[0, 0, -0.4]}>
+                  <mesh
+                    position={[0, -0.11, 0]}
+                    scale={[0.23, 0.24, 0.09]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={leatherBeltMat}
+                  />
+                  <mesh
+                    position={[0, 0.03, 0]}
+                    scale={[0.17, 0.16, 0.084]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={leatherBeltMat}
+                  />
+                  <mesh
+                    position={[0, 0.24, 0]}
+                    scale={[0.068, 0.34, 0.066]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={leatherBeltMat}
+                  />
+                  <mesh
+                    position={[0, -0.11, -0.048]}
+                    scale={[0.11, 0.032, 0.016]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={accentClothMat}
+                  />
+                </group>
+              )}
+
+              {backBling === 'angel_cyber_wings' && (
+                <group position={[0, 0.08, -0.125]}>
+                  {[-1, 1].map((side) => (
+                    <group
+                      key={side}
+                      position={[side * 0.072, 0, 0]}
+                      rotation={[0, -side * 0.24, side * 0.26]}
+                    >
+                      <mesh
+                        position={[side * 0.21, 0.11, 0]}
+                        rotation={[0, 0, -side * 1.15]}
+                        scale={[0.36, 1.10, 0.24]}
+                        geometry={SHARED_SOFT_PILL_GEO}
+                        material={getMatteMaterial(accentColor, 0.34, 0.28)}
+                      />
+                      <mesh
+                        position={[side * 0.18, 0.0, 0]}
+                        rotation={[0, 0, -side * 1.3]}
+                        scale={[0.30, 0.90, 0.22]}
+                        geometry={SHARED_SOFT_PILL_GEO}
+                        material={getMatteMaterial(outfitColor, 0.45, 0.2)}
+                      />
+                      <mesh
+                        position={[side * 0.13, -0.10, 0]}
+                        rotation={[0, 0, -side * 1.45]}
+                        scale={[0.24, 0.68, 0.18]}
+                        geometry={SHARED_SOFT_PILL_GEO}
+                        material={getMatteMaterial(accentColor, 0.34, 0.28)}
+                      />
+                    </group>
+                  ))}
+                </group>
+              )}
+            </group>
+          )}
+
+          {/* ================================================================= */}
+          {/* HIERARCHICAL HEAD PIVOT GROUP                                     */}
+          {/* ================================================================= */}
+          <group ref={headRef} position={[0, standHeadY, 0]} visible={!isFirstPersonLocal}>
+            {/* 1. PRESERVED 6 CLASSIC PRESET HEADS */}
+            {isClassicPreset && (
+              <group>
+                {classicPresetId === 'blocky_builder' && (
+                  <group>
+                    <mesh geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#c68958', 0.65, 0.02)} />
                     <mesh
                       position={[0, 0.12, 0]}
                       scale={[1.02, 0.46, 1.02]}
                       geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#3e2723')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getMatteMaterial('#3e2723', 0.55, 0.04)}
                     />
                     {[-0.09, 0.09].map((eyeX, idx) => (
                       <group key={idx} position={[eyeX, 0.02, 0.212]}>
-                        <mesh
-                          scale={[0.07, 0.045, 0.01]}
-                          geometry={SHARED_VOXEL_HEAD_GEO}
-                          material={getMatteMaterial('#5b3c8f')}
-                          castShadow={false}
-                          receiveShadow={false}
-                        />
+                        <mesh scale={[0.07, 0.045, 0.01]} geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#5b3c8f', 0.3, 0.05)} />
                         <mesh
                           position={[idx === 0 ? -0.05 : 0.05, 0, 0]}
                           scale={[0.035, 0.045, 0.01]}
                           geometry={SHARED_VOXEL_HEAD_GEO}
                           material={getBasicMaterial('#ffffff')}
-                          castShadow={false}
-                          receiveShadow={false}
                         />
                       </group>
                     ))}
-                    <mesh
-                      position={[0, -0.04, 0.213]}
-                      scale={[0.07, 0.06, 0.01]}
-                      geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#a0673d')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.11, 0.212]}
-                      scale={[0.2, 0.045, 0.01]}
-                      geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#4e342e')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.04, 0.213]} scale={[0.07, 0.06, 0.01]} geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#a0673d', 0.65, 0.02)} />
+                    <mesh position={[0, -0.11, 0.212]} scale={[0.2, 0.045, 0.01]} geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#4e342e', 0.65, 0.02)} />
                   </group>
                 )}
-                {presetId === 'blocky_explorer' && (
+                {classicPresetId === 'blocky_explorer' && (
                   <group>
-                    <mesh
-                      geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#e5a676')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#e5a676', 0.62, 0.02)} />
                     <mesh
                       position={[0, 0.12, 0]}
                       scale={[1.02, 0.46, 1.02]}
                       geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#d97736')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getMatteMaterial('#d97736', 0.5, 0.05)}
                     />
                     <mesh
                       position={[-0.22, -0.16, 0.02]}
                       scale={[0.1, 0.48, 0.14]}
                       geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#d97736')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getMatteMaterial('#d97736', 0.5, 0.05)}
                     />
                     {[-0.09, 0.09].map((eyeX, idx) => (
                       <group key={idx} position={[eyeX, 0.02, 0.212]}>
-                        <mesh
-                          scale={[0.065, 0.045, 0.01]}
-                          geometry={SHARED_VOXEL_HEAD_GEO}
-                          material={getMatteMaterial('#16a34a')}
-                          castShadow={false}
-                          receiveShadow={false}
-                        />
+                        <mesh scale={[0.065, 0.045, 0.01]} geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#16a34a', 0.3, 0.05)} />
                         <mesh
                           position={[idx === 0 ? -0.05 : 0.05, 0, 0]}
                           scale={[0.035, 0.045, 0.01]}
                           geometry={SHARED_VOXEL_HEAD_GEO}
                           material={getBasicMaterial('#ffffff')}
-                          castShadow={false}
-                          receiveShadow={false}
                         />
                       </group>
                     ))}
-                    <mesh
-                      position={[0, -0.09, 0.212]}
-                      scale={[0.09, 0.025, 0.01]}
-                      geometry={SHARED_VOXEL_HEAD_GEO}
-                      material={getMatteMaterial('#d97777')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.09, 0.212]} scale={[0.09, 0.025, 0.01]} geometry={SHARED_VOXEL_HEAD_GEO} material={getMatteMaterial('#d97777', 0.55, 0.02)} />
                   </group>
                 )}
-                {presetId === 'brick_classic' && (
+                {classicPresetId === 'brick_classic' && (
                   <group>
-                    <mesh
-                      geometry={SHARED_BRICK_HEAD_GEO}
-                      material={getMatteMaterial('#ffeb3b')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, 0.21, 0]}
-                      geometry={SHARED_BRICK_STUD_GEO}
-                      material={getMatteMaterial('#ffeb3b')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh geometry={SHARED_BRICK_HEAD_GEO} material={getMatteMaterial('#ffeb3b', 0.3, 0.06)} />
+                    <mesh position={[0, 0.21, 0]} geometry={SHARED_BRICK_STUD_GEO} material={getMatteMaterial('#ffeb3b', 0.3, 0.06)} />
                     {[-0.07, 0.07].map((eyeX, idx) => (
-                      <mesh
-                        key={idx}
-                        position={[eyeX, 0.04, 0.185]}
-                        scale={[0.032, 0.032, 0.02]}
-                        geometry={SHARED_UNIT_SPHERE_GEO}
-                        material={getBasicMaterial('#18181b')}
-                        castShadow={false}
-                        receiveShadow={false}
-                      />
+                      <mesh key={idx} position={[eyeX, 0.04, 0.185]} scale={[0.032, 0.032, 0.02]} geometry={SHARED_UNIT_SPHERE_GEO} material={getBasicMaterial('#18181b')} />
                     ))}
                     <mesh
                       position={[0, -0.06, 0.182]}
@@ -2476,1032 +3006,613 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
                       scale={[0.08, 0.04, 0.02]}
                       geometry={SHARED_HALF_TORUS_GEO}
                       material={getBasicMaterial('#18181b')}
-                      castShadow={false}
-                      receiveShadow={false}
                     />
                   </group>
                 )}
-                {presetId === 'cyber_runner' && (
+                {classicPresetId === 'cyber_runner' && (
                   <group>
+                    <mesh scale={[0.92, 0.95, 0.92]} geometry={SHARED_PRESET_HEAD_SQUIRCLE_GEO} material={getMatteMaterial('#fde6d8', 0.58, 0.02)} />
+                    <mesh position={[0, 0.03, 0.06]} scale={[0.85, 0.45, 0.85]} geometry={SHARED_PRESET_VISOR_ARC_GEO} material={getMatteMaterial('#09090b', 0.12, 0.9)} />
+                    <mesh position={[0, 0.03, 0.22]} scale={[0.26, 0.015, 0.01]} geometry={SHARED_ROUNDED_BOX_GEO} material={getBasicMaterial('#ef4444')} />
+                    <mesh position={[0, 0.04, -0.02]} geometry={SHARED_PRESET_HAIR_DOME_GEO} material={getMatteMaterial('#09090b', 0.4, 0.08)} />
                     <mesh
-                      scale={[0.92, 0.95, 0.92]}
-                      geometry={SHARED_HEAD_SQUIRCLE_GEO}
-                      material={getMatteMaterial('#fde6d8')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, 0.03, 0.06]}
-                      scale={[0.85, 0.45, 0.85]}
-                      geometry={SHARED_VISOR_ARC_GEO}
-                      material={getMatteMaterial('#09090b', 0.1, 0.9)}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, 0.03, 0.23]}
-                      scale={[0.26, 0.015, 0.01]}
-                      geometry={SHARED_ROUNDED_BOX_GEO}
-                      material={getBasicMaterial('#ef4444')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, 0.04, -0.02]}
-                      geometry={SHARED_HAIR_DOME_GEO}
-                      material={getMatteMaterial('#09090b')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, 0.14, -0.21]}
+                      position={[0, 0.14, -0.20]}
                       rotation={[0.42, 0, 0]}
                       scale={[0.62, 0.92, 0.55]}
                       geometry={SHARED_SOFT_PILL_GEO}
-                      material={getMatteMaterial('#09090b')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getMatteMaterial('#09090b', 0.4, 0.08)}
                     />
                   </group>
                 )}
-                {presetId === 'star_plumber' && (
+                {classicPresetId === 'star_plumber' && (
                   <group>
-                    <mesh
-                      geometry={SHARED_HEAD_SQUIRCLE_GEO}
-                      material={getMatteMaterial('#fed7aa')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh geometry={SHARED_PRESET_HEAD_SQUIRCLE_GEO} material={getMatteMaterial('#fed7aa', 0.58, 0.02)} />
                     <group position={[0, 0.09, 0]}>
+                      <mesh scale={[1.06, 0.95, 1.06]} geometry={SHARED_PRESET_CAP_DOME_GEO} material={getMatteMaterial('#dc2626', 0.65, 0.05)} />
                       <mesh
-                        scale={[1.08, 0.95, 1.08]}
-                        geometry={SHARED_CAP_DOME_GEO}
-                        material={getMatteMaterial('#dc2626')}
-                        castShadow={false}
-                        receiveShadow={false}
-                      />
-                      <mesh
-                        position={[0, 0.02, 0.2]}
+                        position={[0, 0.02, 0.19]}
                         rotation={[0.2, 0, 0]}
                         scale={[0.24, 0.025, 0.14]}
                         geometry={SHARED_ROUNDED_BOX_GEO}
-                        material={getMatteMaterial('#dc2626')}
-                        castShadow={false}
-                        receiveShadow={false}
+                        material={getMatteMaterial('#dc2626', 0.65, 0.05)}
                       />
                     </group>
-                    <mesh
-                      position={[0, 0.01, 0.22]}
-                      scale={[0.09, 0.075, 0.08]}
-                      geometry={SHARED_UNIT_SPHERE_GEO}
-                      material={getMatteMaterial('#fed7aa')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.05, 0.22]}
-                      geometry={SHARED_MUSTACHE_GEO}
-                      material={getMatteMaterial('#1e293b')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, 0.01, 0.21]} scale={[0.09, 0.075, 0.08]} geometry={SHARED_UNIT_SPHERE_GEO} material={getMatteMaterial('#fed7aa', 0.58, 0.02)} />
+                    <mesh position={[0, -0.05, 0.21]} geometry={SHARED_MUSTACHE_GEO} material={getMatteMaterial('#1e293b', 0.5, 0.05)} />
                     {[-0.08, 0.08].map((eyeX, idx) => (
-                      <mesh
-                        key={idx}
-                        position={[eyeX, 0.07, 0.215]}
-                        scale={[0.028, 0.045, 0.02]}
-                        geometry={SHARED_UNIT_SPHERE_GEO}
-                        material={getBasicMaterial('#2563eb')}
-                        castShadow={false}
-                        receiveShadow={false}
-                      />
+                      <mesh key={idx} position={[eyeX, 0.07, 0.205]} scale={[0.028, 0.045, 0.02]} geometry={SHARED_UNIT_SPHERE_GEO} material={getBasicMaterial('#2563eb')} />
                     ))}
                   </group>
                 )}
-                {presetId === 'tomb_adventurer' && (
+                {classicPresetId === 'tomb_adventurer' && (
                   <group>
-                    <mesh
-                      scale={[0.92, 0.95, 0.92]}
-                      geometry={SHARED_HEAD_SQUIRCLE_GEO}
-                      material={getMatteMaterial('#fcd34d')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh scale={[0.92, 0.95, 0.92]} geometry={SHARED_PRESET_HEAD_SQUIRCLE_GEO} material={getMatteMaterial('#fcd34d', 0.58, 0.02)} />
                     {[-0.08, 0.08].map((eyeX, idx) => (
-                      <group key={idx} position={[eyeX, 0.025, 0.214]}>
+                      <group key={idx} position={[eyeX, 0.025, 0.202]}>
+                        <mesh geometry={SHARED_PRESET_EYE_PUPIL_GEO} material={getMatteMaterial('#0f172a', 0.15, 0.1)} />
+                        <mesh position={[0.006, 0.010, 0.012]} geometry={SHARED_PRESET_EYE_SHINE_GEO} material={getBasicMaterial('#ffffff')} />
                         <mesh
-                          geometry={SHARED_EYE_PUPIL_GEO}
-                          material={getMatteMaterial('#0f172a')}
-                          castShadow={false}
-                          receiveShadow={false}
-                        />
-                        <mesh
-                          position={[0.008, 0.014, 0.018]}
-                          geometry={SHARED_EYE_SHINE_GEO}
-                          material={getBasicMaterial('#ffffff')}
-                          castShadow={false}
-                          receiveShadow={false}
-                        />
-                        <mesh
-                          position={[idx === 0 ? -0.016 : 0.016, 0.024, 0.016]}
+                          position={[idx === 0 ? -0.014 : 0.014, 0.018, 0.010]}
                           rotation={[0, 0, idx === 0 ? -0.65 : 0.65]}
-                          geometry={SHARED_EYELASH_GEO}
+                          geometry={SHARED_PRESET_EYELASH_GEO}
                           material={getBasicMaterial('#0f172a')}
-                          castShadow={false}
-                          receiveShadow={false}
                         />
                       </group>
                     ))}
+                    <mesh position={[0, 0.04, -0.02]} geometry={SHARED_PRESET_HAIR_DOME_GEO} material={getMatteMaterial('#5c3a21', 0.45, 0.06)} />
                     <mesh
-                      position={[0, 0.04, -0.02]}
-                      geometry={SHARED_HAIR_DOME_GEO}
-                      material={getMatteMaterial('#5c3a21')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.18, -0.22]}
+                      position={[0, -0.18, -0.21]}
                       scale={[0.09, 0.55, 0.09]}
                       geometry={SHARED_SOFT_PILL_GEO}
-                      material={getMatteMaterial('#5c3a21')}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getMatteMaterial('#5c3a21', 0.45, 0.06)}
                     />
                   </group>
                 )}
               </group>
             )}
 
-            {/* Custom Avatar Head (Male & Female Chibi) */}
-            {!isPreset && (
+            {/* 2. GMOD / SOURCE ENGINE SCULPTED HUMAN HEAD + TEXTURED FACE */}
+            {!isClassicPreset && (
               <group>
-                {/* Smooth Rounded-Squircle Chibi Head */}
+                {/* Sculpted Anatomical Human Cranium & Jawline with Procedural 512px Face Texture */}
                 <mesh
-                  geometry={SHARED_HEAD_SQUIRCLE_GEO}
-                  material={getMatteMaterial(skinColor)}
-                  castShadow={false}
-                  receiveShadow={false}
+                  geometry={isFemale ? SHARED_HUMAN_HEAD_FEMALE_GEO : SHARED_HUMAN_HEAD_MALE_GEO}
+                  material={faceMat}
                 />
 
-            {/* Cute Rounded Ears */}
-            {[-0.225, 0.225].map((earX, idx) => (
-              <mesh
-                key={idx}
-                position={[earX, -0.01, 0]}
-                scale={[0.65, 1.0, 0.75]}
-                geometry={SHARED_EAR_SPHERE_GEO}
-                material={getMatteMaterial(skinColor)}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            ))}
+                {/* Simple Clean Ears */}
+                {[-earX, earX].map((ex, idx) => (
+                  <mesh
+                    key={idx}
+                    position={[ex, 0.002, -0.004]}
+                    rotation={[0.06, idx === 0 ? -0.22 : 0.22, 0]}
+                    scale={[0.42, 1.05, 0.65]}
+                    geometry={SHARED_HUMAN_EAR_GEO}
+                    material={skinBodyMat}
+                  />
+                ))}
 
-            {/* Expressive Stylized Eyes (Clean Dark Pupils + Specular Eye-Shine Dots) */}
-            <group position={[0, 0.025, 0.214]}>
-              {[-0.082, 0.082].map((eyeX, idx) => (
-                <group key={idx} position={[eyeX, 0, 0]}>
-                  {/* Dark Glossy Pupil */}
-                  <mesh
-                    geometry={SHARED_EYE_PUPIL_GEO}
-                    material={getMatteMaterial('#0f172a', 0.2, 0.1)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Primary White Specular Eye-Shine Dot */}
-                  <mesh
-                    position={[0.008, 0.014, 0.018]}
-                    geometry={SHARED_EYE_SHINE_GEO}
-                    material={getBasicMaterial('#ffffff')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Secondary Tiny Catchlight Dot */}
-                  <mesh
-                    position={[-0.007, -0.01, 0.017]}
-                    scale={[0.55, 0.55, 0.55]}
-                    geometry={SHARED_EYE_SHINE_GEO}
-                    material={getBasicMaterial('#ffffff')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Subtle Eyelashes for Female Silhouette */}
-                  {isFemale && (
-                    <mesh
-                      position={[idx === 0 ? -0.016 : 0.016, 0.024, 0.016]}
-                      rotation={[0, 0, idx === 0 ? -0.65 : 0.65]}
-                      geometry={SHARED_EYELASH_GEO}
-                      material={getBasicMaterial('#0f172a')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                  )}
-                  {/* Subtle Expressive Eyebrow */}
-                  <mesh
-                    position={[0, 0.058, -0.004]}
-                    rotation={[0, 0, idx === 0 ? 1.48 : -1.48]}
-                    geometry={SHARED_EYEBROW_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              ))}
-
-              {/* Soft Rosy Cheek Blush */}
-              {[-0.125, 0.125].map((blushX, idx) => (
+                {/* Minimal Clean Stylized Nose Bump (No sharp bridge or nostrils) */}
                 <mesh
-                  key={idx}
-                  position={[blushX, -0.042, -0.006]}
-                  scale={[1.15, 0.65, 0.35]}
-                  geometry={SHARED_BLUSH_GEO}
-                  material={getMatteMaterial('#fb7185', 0.85, 0.0)}
-                  castShadow={false}
-                  receiveShadow={false}
+                  position={[0, -0.010, noseZ]}
+                  scale={isFemale ? [0.76, 0.66, 0.70] : [0.88, 0.72, 0.76]}
+                  geometry={SHARED_HUMAN_NOSE_TIP_GEO}
+                  material={skinBodyMat}
                 />
-              ))}
-            </group>
 
-            {/* Voice-Reactive Mouth & Jaw */}
-            <group ref={jawRef} position={[0, -0.08, 0.212]}>
-              <mesh
-                geometry={SHARED_MOUTH_CAPSULE_GEO}
-                material={getMatteMaterial('#881337')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <mesh
-                position={[0, 0.008, 0.006]}
-                geometry={SHARED_TEETH_GEO}
-                material={getBasicMaterial('#ffffff')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-            </group>
-
-            {/* =============================================================== */}
-            {/* 6 PROCEDURAL ROUNDED HAIR STYLES                                */}
-            {/* =============================================================== */}
-
-            {/* 1. Textured Quiff */}
-            {hairStyle === 'textured_quiff' && (
-              <group>
-                {!hatCoversTopHair && (
-                  <>
+                {/* Simple, Friendly Stylized Eyes (Clean dark glossy eyes + soft color tint + catchlight) */}
+                {[-0.030, 0.030].map((ex, idx) => (
+                  <group
+                    key={idx}
+                    ref={idx === 0 ? leftEyeBlinkRef : rightEyeBlinkRef}
+                    position={[ex, 0.015, eyeZ]}
+                  >
+                    {/* Main clean dark expressive eye oval */}
                     <mesh
-                      position={[0, 0.03, -0.01]}
-                      geometry={SHARED_HAIR_DOME_GEO}
-                      material={getMatteMaterial(hairColor)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      scale={[0.92, 1.08, 0.44]}
+                      geometry={SHARED_HUMAN_EYE_IRIS_GEO}
+                      material={getMatteMaterial('#16181f', 0.18, 0.08)}
                     />
-                    {/* Swept Front Quiff Puff */}
+                    {/* Subtle colored iris accent at lower half so Eye Color option still shines gently */}
                     <mesh
-                      position={[0, 0.21, 0.14]}
-                      rotation={[0.25, 0, 1.45]}
-                      scale={[0.85, 0.95, 0.75]}
-                      geometry={SHARED_SOFT_PILL_GEO}
-                      material={getMatteMaterial(hairColor)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      position={[0, -0.0028, 0.0024]}
+                      scale={[0.88, 0.78, 0.42]}
+                      geometry={SHARED_HUMAN_EYE_PUPIL_GEO}
+                      material={getMatteMaterial(irisColor, 0.22, 0.06)}
                     />
+                    {/* Friendly crisp specular catchlight */}
                     <mesh
-                      position={[0.06, 0.23, 0.11]}
-                      rotation={[0.15, 0.2, 1.25]}
-                      scale={[0.65, 0.75, 0.65]}
-                      geometry={SHARED_SOFT_PILL_GEO}
-                      material={getMatteMaterial(hairColor)}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                  </>
-                )}
-                {/* Sideburns */}
-                {[-0.215, 0.215].map((sx, idx) => (
-                  <mesh
-                    key={idx}
-                    position={[sx, 0.04, 0.05]}
-                    scale={[0.32, 0.48, 0.45]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-              </group>
-            )}
-
-            {/* 2. Soft Bob */}
-            {hairStyle === 'soft_bob' && (
-              <group>
-                {!hatCoversTopHair && (
-                  <mesh
-                    position={[0, 0.035, -0.01]}
-                    geometry={SHARED_HAIR_DOME_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                )}
-                {/* Rounded Fringe Across Forehead */}
-                <mesh
-                  position={[0, 0.16, 0.175]}
-                  rotation={[0, 0, Math.PI / 2]}
-                  scale={[0.58, 0.95, 0.55]}
-                  geometry={SHARED_SOFT_PILL_GEO}
-                  material={getMatteMaterial(hairColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {/* Curved Side Locks Framing Cheeks */}
-                {[-0.21, 0.21].map((bx, idx) => (
-                  <mesh
-                    key={idx}
-                    position={[bx, -0.02, 0.02]}
-                    rotation={[0.08, 0, idx === 0 ? 0.12 : -0.12]}
-                    scale={[0.55, 0.92, 0.85]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-                {/* Back Bob Curtain */}
-                <mesh
-                  position={[0, -0.03, -0.185]}
-                  scale={[0.42, 0.28, 0.11]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial(hairColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
-
-            {/* 3. Long Ponytail */}
-            {hairStyle === 'long_ponytail' && (
-              <group>
-                {!hatCoversTopHair && (
-                  <mesh
-                    position={[0, 0.035, -0.01]}
-                    geometry={SHARED_HAIR_DOME_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                )}
-                {/* Side Swept Bangs */}
-                {[-0.14, 0.14].map((bx, idx) => (
-                  <mesh
-                    key={idx}
-                    position={[bx, 0.14, 0.17]}
-                    rotation={[0, 0, idx === 0 ? 0.85 : -0.85]}
-                    scale={[0.42, 0.55, 0.42]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-                {/* Scrunchie Ring + Flowing Ponytail at Back */}
-                <group position={[0, 0.06, -0.23]}>
-                  <mesh
-                    rotation={[0.35, 0, 0]}
-                    scale={[0.28, 0.28, 0.35]}
-                    geometry={SHARED_RING_TORUS_GEO}
-                    material={getMatteMaterial(accentColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.14, -0.06]}
-                    rotation={[0.32, 0, 0]}
-                    scale={[0.72, 0.95, 0.68]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              </group>
-            )}
-
-            {/* 4. Curly Afro Puff */}
-            {hairStyle === 'curly_afro_puff' && (
-              <group>
-                {[
-                  [0, 0.22, 0.0, 1.45],
-                  [-0.15, 0.18, 0.02, 1.15],
-                  [0.15, 0.18, 0.02, 1.15],
-                  [0, 0.18, 0.13, 1.05],
-                  [0, 0.16, -0.14, 1.25],
-                  [-0.18, 0.07, -0.04, 1.05],
-                  [0.18, 0.07, -0.04, 1.05]
-                ].map(([cx, cy, cz, cs], idx) => (
-                  <mesh
-                    key={idx}
-                    position={[cx, cy, cz]}
-                    scale={[cs, cs, cs]}
-                    geometry={SHARED_UNIT_SPHERE_GEO}
-                    material={getMatteMaterial(hairColor, 0.9, 0.02)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-              </group>
-            )}
-
-            {/* 5. Messy Fringe */}
-            {hairStyle === 'messy_fringe' && (
-              <group>
-                {!hatCoversTopHair && (
-                  <mesh
-                    position={[0, 0.035, -0.01]}
-                    geometry={SHARED_HAIR_DOME_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                )}
-                {/* Overlapping Rounded Fringe Locks */}
-                {[
-                  [-0.11, 0.16, 0.175, 0.45],
-                  [-0.02, 0.15, 0.19, 0.25],
-                  [0.09, 0.16, 0.178, -0.35],
-                  [0, 0.23, 0.06, 1.35]
-                ].map(([fx, fy, fz, rotZ], idx) => (
-                  <mesh
-                    key={idx}
-                    position={[fx, fy, fz]}
-                    rotation={[0.2, 0, rotZ]}
-                    scale={[0.45, 0.55, 0.42]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-              </group>
-            )}
-
-            {/* 6. Wavy Curtains */}
-            {hairStyle === 'wavy_curtains' && (
-              <group>
-                {!hatCoversTopHair && (
-                  <mesh
-                    position={[0, 0.035, -0.01]}
-                    geometry={SHARED_HAIR_DOME_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                )}
-                {/* Center Parted Curved Bangs */}
-                {[-0.12, 0.12].map((bx, idx) => (
-                  <mesh
-                    key={idx}
-                    position={[bx, 0.12, 0.17]}
-                    rotation={[0.1, 0, idx === 0 ? 0.35 : -0.35]}
-                    scale={[0.48, 0.65, 0.45]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-                {/* Cascading Side Waves Framing Face */}
-                {[-0.22, 0.22].map((wx, idx) => (
-                  <group key={idx} position={[wx, -0.04, 0.02]}>
-                    <mesh
-                      position={[0, 0.06, 0]}
-                      rotation={[0.08, 0, idx === 0 ? 0.15 : -0.15]}
-                      scale={[0.52, 0.72, 0.68]}
-                      geometry={SHARED_SOFT_PILL_GEO}
-                      material={getMatteMaterial(hairColor)}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.12, -0.02]}
-                      rotation={[-0.05, 0, idx === 0 ? -0.12 : 0.12]}
-                      scale={[0.48, 0.68, 0.62]}
-                      geometry={SHARED_SOFT_PILL_GEO}
-                      material={getMatteMaterial(hairColor)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      position={[0.0036, 0.0044, 0.0056]}
+                      geometry={SHARED_HUMAN_EYE_SHINE_GEO}
+                      material={getBasicMaterial('#ffffff')}
                     />
                   </group>
                 ))}
-                {/* Flowing Back Locks */}
-                <mesh
-                  position={[0, -0.06, -0.19]}
-                  scale={[0.44, 0.38, 0.12]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial(hairColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
 
-            {/* 7. Space Buns */}
-            {hairStyle === 'space_buns' && (
-              <group>
-                {!hatCoversTopHair && (
+                {/* Simple Clean Eyebrows */}
+                {[-0.030, 0.030].map((bx, idx) => (
                   <mesh
-                    position={[0, 0.035, -0.01]}
-                    geometry={SHARED_HAIR_DOME_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
+                    key={idx}
+                    position={[bx, 0.038, eyeZ + 0.002]}
+                    rotation={[0, idx === 0 ? -0.18 : 0.18, Math.PI / 2 + (idx === 0 ? 0.06 : -0.06)]}
+                    scale={isFemale ? [0.74, 0.88, 0.72] : [0.94, 0.96, 0.82]}
+                    geometry={SHARED_HUMAN_BROW_GEO}
+                    material={hairMat}
+                  />
+                ))}
+
+                {/* Simple Friendly Gentle Smile Arc (Always clean & non-scary) */}
+                <mesh
+                  position={[0, -0.033, noseZ - 0.009]}
+                  rotation={[0.14, 0, Math.PI * 1.14]}
+                  geometry={SHARED_SIMPLE_SMILE_GEO}
+                  material={getMatteMaterial('#5a3228', 0.55, 0.02)}
+                />
+
+                {/* Simple Voice-Reactive Talking Mouth (Clean dark oval, no teeth) */}
+                <group ref={jawRef} position={[0, -0.050, noseZ - 0.008]} visible={false}>
+                  <mesh
+                    geometry={SHARED_HUMAN_MOUTH_OPEN_GEO}
+                    material={getMatteMaterial('#3d1c20', 0.50, 0.02)}
+                  />
+                </group>
+
+                {/* Simple Clean Facial Hair Shapes */}
+                {!isFemale && (facialHair === 'mustache' || facialHair === 'goatee' || facialHair === 'full_beard') && (
+                  <mesh
+                    position={[0, -0.037, noseZ - 0.004]}
+                    rotation={[0, 0, Math.PI / 2]}
+                    scale={[0.80, 1.0, 0.70]}
+                    geometry={SHARED_HUMAN_MUSTACHE_GEO}
+                    material={hairMat}
                   />
                 )}
-                {/* Cute Space Buns on Left and Right Top */}
-                {[-0.18, 0.18].map((bunX, idx) => (
-                  <group key={idx} position={[bunX, 0.24, -0.02]}>
+                {!isFemale && facialHair === 'goatee' && (
+                  <mesh
+                    position={[0, -0.082, noseZ - 0.022]}
+                    scale={[0.98, 0.98, 0.82]}
+                    geometry={SHARED_HUMAN_GOATEE_GEO}
+                    material={hairMat}
+                  />
+                )}
+                {!isFemale && facialHair === 'full_beard' && (
+                  <group>
                     <mesh
-                      rotation={[Math.PI / 2, 0, 0]}
-                      scale={[0.3, 0.3, 0.35]}
-                      geometry={SHARED_RING_TORUS_GEO}
-                      material={getMatteMaterial(accentColor)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      position={[0, -0.078, noseZ - 0.020]}
+                      scale={[1.18, 1.08, 0.90]}
+                      geometry={SHARED_HUMAN_GOATEE_GEO}
+                      material={hairMat}
                     />
                     <mesh
-                      position={[0, 0.06, 0]}
-                      scale={[1.1, 1.0, 1.1]}
+                      position={[0, -0.066, 0.016]}
+                      rotation={[Math.PI * 0.46, 0, -Math.PI * 0.06]}
+                      geometry={SHARED_HUMAN_BEARD_JAW_GEO}
+                      material={hairMat}
+                    />
+                  </group>
+                )}
+
+                {/* =============================================================== */}
+                {/* 7 REALISTIC HAIRSTYLES (Refitted to 0.172x0.210 Human Skull)    */}
+                {/* =============================================================== */}
+                {hairStyle !== 'none' && (
+                  <group>
+                    {!hatCoversTopHair && (
+                      <mesh
+                        position={[0, 0.026, -0.008]}
+                        scale={[0.98, 1.02, 1.12]}
+                        geometry={SHARED_HUMAN_HAIR_CAP_GEO}
+                        material={hairMat}
+                      />
+                    )}
+                    {/* Natural Back-of-Skull Hairline Volume (Covers Rear Seam) */}
+                    <mesh
+                      position={[0, 0.008, -0.076]}
+                      scale={[0.84, 0.92, 0.52]}
                       geometry={SHARED_UNIT_SPHERE_GEO}
-                      material={getMatteMaterial(hairColor)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={hairMat}
                     />
+
+                    {hairStyle === 'textured_quiff' && !hatCoversTopHair && (
+                      <group position={[0, 0.105, 0.028]}>
+                        <mesh
+                          position={[0, 0.008, 0.012]}
+                          rotation={[-0.26, 0, 0]}
+                          scale={[0.78, 0.36, 0.65]}
+                          geometry={SHARED_UNIT_SPHERE_GEO}
+                          material={hairMat}
+                        />
+                        <mesh
+                          position={[-0.042, -0.004, 0.006]}
+                          rotation={[-0.22, 0, 0.25]}
+                          scale={[0.46, 0.28, 0.56]}
+                          geometry={SHARED_UNIT_SPHERE_GEO}
+                          material={hairMat}
+                        />
+                        <mesh
+                          position={[0.042, -0.004, 0.006]}
+                          rotation={[-0.22, 0, -0.25]}
+                          scale={[0.46, 0.28, 0.56]}
+                          geometry={SHARED_UNIT_SPHERE_GEO}
+                          material={hairMat}
+                        />
+                      </group>
+                    )}
+
+                    {hairStyle === 'soft_bob' && (
+                      <group>
+                        {[-0.088, 0.088].map((hx, idx) => (
+                          <mesh
+                            key={idx}
+                            position={[hx, -0.028, -0.012]}
+                            rotation={[0, 0, idx === 0 ? 0.08 : -0.08]}
+                            scale={[0.32, 0.72, 0.58]}
+                            geometry={SHARED_SOFT_PILL_GEO}
+                            material={hairMat}
+                          />
+                        ))}
+                        <mesh
+                          position={[0, -0.036, -0.085]}
+                          scale={[0.92, 0.90, 0.52]}
+                          geometry={SHARED_UNIT_SPHERE_GEO}
+                          material={hairMat}
+                        />
+                      </group>
+                    )}
+
+                    {hairStyle === 'long_ponytail' && (
+                      <group>
+                        <mesh
+                          position={[0, 0.042, -0.108]}
+                          rotation={[Math.PI * 0.28, 0, 0]}
+                          scale={[0.14, 0.14, 0.14]}
+                          geometry={SHARED_RING_TORUS_GEO}
+                          material={accentClothMat}
+                        />
+                        <mesh
+                          position={[0, -0.055, -0.132]}
+                          rotation={[0.20, 0, 0]}
+                          scale={[0.42, 0.85, 0.40]}
+                          geometry={SHARED_SOFT_PILL_GEO}
+                          material={hairMat}
+                        />
+                        <mesh
+                          position={[0, -0.155, -0.148]}
+                          rotation={[0.08, 0, 0]}
+                          scale={[0.32, 0.65, 0.30]}
+                          geometry={SHARED_SOFT_PILL_GEO}
+                          material={hairMat}
+                        />
+                      </group>
+                    )}
+
+                    {hairStyle === 'wavy_curtains' && !hatCoversTopHair && (
+                      <group>
+                        {[-0.058, 0.058].map((cx, idx) => (
+                          <mesh
+                            key={idx}
+                            position={[cx, 0.048, 0.068]}
+                            rotation={[0.14, idx === 0 ? 0.35 : -0.35, idx === 0 ? 0.42 : -0.42]}
+                            scale={[0.22, 0.40, 0.24]}
+                            geometry={SHARED_SOFT_PILL_GEO}
+                            material={hairMat}
+                          />
+                        ))}
+                      </group>
+                    )}
+
+                    {hairStyle === 'space_buns' && !hatCoversTopHair && (
+                      <group>
+                        {[-0.088, 0.088].map((bx, idx) => (
+                          <mesh
+                            key={idx}
+                            position={[bx, 0.118, -0.016]}
+                            scale={[0.46, 0.46, 0.46]}
+                            geometry={SHARED_UNIT_SPHERE_GEO}
+                            material={hairMat}
+                          />
+                        ))}
+                      </group>
+                    )}
+
+                    {hairStyle === 'curly_afro_puff' && !hatCoversTopHair && (
+                      <group position={[0, 0.072, -0.012]}>
+                        {[
+                          [0, 0.058, 0, 0.62],
+                          [-0.062, 0.025, 0.014, 0.50],
+                          [0.062, 0.025, 0.014, 0.50],
+                          [0, 0.036, 0.050, 0.48],
+                          [0, 0.028, -0.054, 0.54],
+                          [-0.054, 0.008, -0.044, 0.46],
+                          [0.054, 0.008, -0.044, 0.46]
+                        ].map(([px, py, pz, s], idx) => (
+                          <mesh
+                            key={idx}
+                            position={[px, py, pz]}
+                            scale={[s, s, s]}
+                            geometry={SHARED_UNIT_SPHERE_GEO}
+                            material={hairMat}
+                          />
+                        ))}
+                      </group>
+                    )}
+
+                    {hairStyle === 'messy_fringe' && !hatCoversTopHair && (
+                      <group position={[0, 0.088, 0.048]}>
+                        {[-0.045, -0.015, 0.015, 0.045].map((fx, idx) => (
+                          <mesh
+                            key={idx}
+                            position={[fx, -Math.abs(fx) * 0.2, 0.012 - Math.abs(fx) * 0.2]}
+                            rotation={[0.45, 0, -fx * 3.5]}
+                            scale={[0.18, 0.28, 0.16]}
+                            geometry={SHARED_SOFT_PILL_GEO}
+                            material={hairMat}
+                          />
+                        ))}
+                      </group>
+                    )}
                   </group>
-                ))}
-                {/* Soft Front Wisps */}
-                {[-0.15, 0.15].map((wx, idx) => (
+                )}
+
+                {/* GMOD REBEL SCOUT SIGNATURE HEADBAND */}
+                {gmodPresetId === 'gmod_rebel' && (
                   <mesh
-                    key={idx}
-                    position={[wx, 0.02, 0.14]}
-                    rotation={[0.1, 0, idx === 0 ? 0.2 : -0.2]}
-                    scale={[0.22, 0.52, 0.22]}
-                    geometry={SHARED_SOFT_PILL_GEO}
-                    material={getMatteMaterial(hairColor)}
-                    castShadow={false}
-                    receiveShadow={false}
+                    position={[0, 0.065, -0.004]}
+                    rotation={[Math.PI / 2 - 0.18, 0, 0]}
+                    scale={[0.96, 1.12, 1.0]}
+                    geometry={SHARED_HUMAN_HEADBAND_GEO}
+                    material={accentClothMat}
                   />
-                ))}
-              </group>
-            )}
+                )}
 
-            {/* =============================================================== */}
-            {/* 5 EYEWEAR OPTIONS (Worn directly over the eyes)                 */}
-            {/* =============================================================== */}
-
-            {/* 1. Retro Red/Cyan 3D Glasses */}
-            {eyewear === 'retro_3d_glasses' && (
-              <group position={[0, 0.03, 0.222]}>
-                <mesh
-                  scale={[0.37, 0.105, 0.032]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial('#f8fafc')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[-0.088, 0, 0.014]}
-                  scale={[0.115, 0.068, 0.015]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getBasicMaterial('#ef4444')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0.088, 0, 0.014]}
-                  scale={[0.115, 0.068, 0.015]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getBasicMaterial('#06b6d4')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
-
-            {/* 2. Classic Wayfarer Sunglasses */}
-            {eyewear === 'wayfarer_sunglasses' && (
-              <group position={[0, 0.03, 0.222]}>
-                {[-0.088, 0.088].map((wx, idx) => (
-                  <group key={idx} position={[wx, 0, 0]}>
-                    <mesh
-                      scale={[0.145, 0.098, 0.032]}
-                      geometry={SHARED_ROUNDED_BOX_GEO}
-                      material={getMatteMaterial('#09090b', 0.35, 0.2)}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, 0, 0.012]}
-                      scale={[0.112, 0.068, 0.015]}
-                      geometry={SHARED_ROUNDED_BOX_GEO}
-                      material={getMatteMaterial('#1e293b', 0.15, 0.6)}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                {/* =============================================================== */}
+                {/* 5 EYEWEAR OPTIONS (Refitted to Realistic Human Bridge)          */}
+                {/* =============================================================== */}
+                {eyewear === 'retro_3d_glasses' && (
+                  <group position={[0, 0.014, noseZ + 0.004]}>
+                    <mesh scale={[0.152, 0.042, 0.012]} geometry={SHARED_ROUNDED_BOX_GEO} material={shirtWhiteMat} />
+                    <mesh position={[-0.036, 0, 0.006]} scale={[0.050, 0.028, 0.008]} geometry={SHARED_ROUNDED_BOX_GEO} material={getBasicMaterial('#ef4444')} />
+                    <mesh position={[0.036, 0, 0.006]} scale={[0.050, 0.028, 0.008]} geometry={SHARED_ROUNDED_BOX_GEO} material={getBasicMaterial('#06b6d4')} />
                   </group>
-                ))}
-                {/* Nose Bridge */}
-                <mesh
-                  position={[0, 0.025, 0]}
-                  scale={[0.06, 0.022, 0.028]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial('#09090b', 0.35, 0.2)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
+                )}
 
-            {/* 3. Round Wire Glasses */}
-            {eyewear === 'round_wire_glasses' && (
-              <group position={[0, 0.028, 0.224]}>
-                {[-0.085, 0.085].map((rx, idx) => (
-                  <mesh
-                    key={idx}
-                    position={[rx, 0, 0]}
-                    geometry={SHARED_WIRE_RIM_GEO}
-                    material={getMatteMaterial('#fbbf24', 0.3, 0.8)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-                <mesh
-                  position={[0, 0.01, 0]}
-                  scale={[0.05, 0.012, 0.012]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial('#fbbf24', 0.3, 0.8)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
+                {eyewear === 'wayfarer_sunglasses' && (
+                  <group position={[0, 0.014, noseZ + 0.004]}>
+                    <mesh position={[0, 0.007, 0]} scale={[0.154, 0.012, 0.014]} geometry={SHARED_ROUNDED_BOX_GEO} material={getMatteMaterial('#0f172a', 0.25, 0.2)} />
+                    {[-0.037, 0.037].map((gx, idx) => (
+                      <mesh
+                        key={idx}
+                        position={[gx, -0.002, 0.002]}
+                        scale={[0.056, 0.034, 0.012]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={getMatteMaterial('#09090b', 0.08, 0.85)}
+                      />
+                    ))}
+                  </group>
+                )}
 
-            {/* 4. Cyber Visor */}
-            {eyewear === 'cyber_visor' && (
-              <group position={[0, 0.032, 0]}>
-                <mesh
-                  geometry={SHARED_VISOR_ARC_GEO}
-                  material={getBasicMaterial(accentColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {[-0.22, 0.22].map((vx, idx) => (
-                  <mesh
-                    key={idx}
-                    position={[vx, 0, 0.08]}
-                    scale={[0.04, 0.075, 0.075]}
-                    geometry={SHARED_ROUNDED_BOX_GEO}
-                    material={getMatteMaterial('#0f172a')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                ))}
-              </group>
-            )}
+                {eyewear === 'round_wire_glasses' && (
+                  <group position={[0, 0.014, noseZ + 0.003]}>
+                    {[-0.033, 0.033].map((gx, idx) => (
+                      <mesh key={idx} position={[gx, 0, 0]} geometry={SHARED_HUMAN_WIRE_RIM_GEO} material={metalBuckleMat} />
+                    ))}
+                    <mesh position={[0, 0.002, 0]} scale={[0.026, 0.005, 0.005]} geometry={SHARED_ROUNDED_BOX_GEO} material={metalBuckleMat} />
+                    {/* Side temple arms back to ears */}
+                    {[-0.058, 0.058].map((tx, idx) => (
+                      <mesh
+                        key={idx}
+                        position={[tx * 1.38, 0.002, -0.052]}
+                        rotation={[0, idx === 0 ? -0.22 : 0.22, 0]}
+                        scale={[0.004, 0.004, 0.11]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={metalBuckleMat}
+                      />
+                    ))}
+                  </group>
+                )}
 
-            {/* =============================================================== */}
-            {/* 6 HEADWEAR OPTIONS (Shared Rounded Geometries)                  */}
-            {/* =============================================================== */}
+                {eyewear === 'cyber_visor' && (
+                  <group position={[0, 0.016, -0.004]}>
+                    <mesh geometry={SHARED_HUMAN_VISOR_ARC_GEO} material={getMatteMaterial('#09090b', 0.08, 0.92)} />
+                    {[-0.034, 0, 0.034].map((vx, idx) => (
+                      <mesh
+                        key={idx}
+                        position={[vx, 0, 0.106]}
+                        scale={[0.022, 0.008, 0.006]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={getBasicMaterial(accentColor)}
+                      />
+                    ))}
+                  </group>
+                )}
 
-            {/* 1. Baseball Cap */}
-            {headwear === 'baseball_cap' && (
-              <group position={[0, 0.05, 0]}>
-                <mesh
-                  geometry={SHARED_CAP_DOME_GEO}
-                  material={getMatteMaterial(outfitColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {/* Curved Front Visor Bill */}
-                <mesh
-                  position={[0, 0.04, 0.23]}
-                  rotation={[0.14, 0, 0]}
-                  scale={[0.32, 0.032, 0.2]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial(accentColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {/* Top Cap Button */}
-                <mesh
-                  position={[0, 0.238, 0]}
-                  scale={[0.24, 0.14, 0.24]}
-                  geometry={SHARED_UNIT_SPHERE_GEO}
-                  material={getMatteMaterial(accentColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
-
-            {/* 2. Cozy Beanie */}
-            {headwear === 'cozy_beanie' && (
-              <group position={[0, 0.07, 0]}>
-                <mesh
-                  geometry={SHARED_CAP_DOME_GEO}
-                  material={getMatteMaterial(outfitColor, 0.9, 0.05)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {/* Folded Ribbed Beanie Cuff */}
-                <mesh
-                  position={[0, 0.04, 0]}
-                  rotation={[Math.PI / 2, 0, 0]}
-                  scale={[1.05, 1.05, 1.15]}
-                  geometry={SHARED_RING_TORUS_GEO}
-                  material={getMatteMaterial(accentColor, 0.9, 0.05)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {/* Fluffy Pom-Pom on Top */}
-                <mesh
-                  position={[0, 0.26, -0.02]}
-                  scale={[0.68, 0.68, 0.68]}
-                  geometry={SHARED_UNIT_SPHERE_GEO}
-                  material={getMatteMaterial(accentColor, 0.95, 0.0)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
-
-            {/* 3. Cinema 3D Glasses (Resting on Forehead) */}
-            {headwear === 'forehead_3d_glasses' && (
-              <group position={[0, 0.165, 0.195]} rotation={[-0.38, 0, 0]}>
-                <mesh
-                  scale={[0.36, 0.095, 0.032]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getMatteMaterial('#f8fafc')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[-0.085, 0, 0.014]}
-                  scale={[0.11, 0.062, 0.015]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getBasicMaterial('#ef4444')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0.085, 0, 0.014]}
-                  scale={[0.11, 0.062, 0.015]}
-                  geometry={SHARED_ROUNDED_BOX_GEO}
-                  material={getBasicMaterial('#06b6d4')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              </group>
-            )}
-
-            {/* 4. Headphones (Over Ears) */}
-            {headwear === 'headphones' && (
-              <group position={[0, 0.01, 0]}>
-                <mesh
-                  geometry={SHARED_HEADPHONE_BAND_GEO}
-                  material={getMatteMaterial('#18181b', 0.5, 0.3)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {[-0.242, 0.242].map((hx, idx) => (
-                  <group key={idx} position={[hx, -0.01, 0]}>
+                {/* =============================================================== */}
+                {/* 6 HEADWEAR OPTIONS (Refitted to Realistic Human Skull)          */}
+                {/* =============================================================== */}
+                {headwear === 'baseball_cap' && (
+                  <group position={[0, 0.032, -0.006]}>
+                    <mesh scale={[0.98, 1.0, 1.12]} geometry={SHARED_HUMAN_CAP_DOME_GEO} material={outfitClothMat} />
                     <mesh
-                      rotation={[0, 0, Math.PI / 2]}
-                      scale={[0.085, 0.055, 0.095]}
-                      geometry={SHARED_UNIT_CYLINDER_GEO}
-                      material={getMatteMaterial('#18181b', 0.5, 0.2)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      position={[0, 0.020, 0.112]}
+                      rotation={[0.14, 0, 0]}
+                      scale={[0.155, 0.016, 0.105]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={accentClothMat}
                     />
+                    <mesh position={[0, 0.108, 0]} scale={[0.11, 0.07, 0.11]} geometry={SHARED_UNIT_SPHERE_GEO} material={accentClothMat} />
+                  </group>
+                )}
+
+                {headwear === 'cozy_beanie' && (
+                  <group position={[0, 0.040, -0.006]}>
+                    <mesh scale={[1.0, 1.06, 1.14]} geometry={SHARED_HUMAN_CAP_DOME_GEO} material={getFabricMaterial(outfitColor, 'knit')} />
                     <mesh
-                      position={[idx === 0 ? -0.028 : 0.028, 0, 0]}
-                      rotation={[0, Math.PI / 2, 0]}
-                      scale={[0.32, 0.32, 0.32]}
+                      position={[0, 0.018, 0]}
+                      rotation={[Math.PI / 2, 0, 0]}
+                      scale={[0.47, 0.52, 0.56]}
                       geometry={SHARED_RING_TORUS_GEO}
-                      material={getMatteMaterial(accentColor)}
-                      castShadow={false}
-                      receiveShadow={false}
+                      material={getFabricMaterial(accentColor, 'knit')}
                     />
+                    <mesh position={[0, 0.122, -0.012]} scale={[0.32, 0.32, 0.32]} geometry={SHARED_UNIT_SPHERE_GEO} material={getFabricMaterial(accentColor, 'knit')} />
                   </group>
-                ))}
-              </group>
-            )}
+                )}
 
-            {/* 5. Crown */}
-            {headwear === 'crown' && (
-              <group position={[0, 0.245, 0]}>
-                <mesh
-                  scale={[0.155, 0.075, 0.155]}
-                  geometry={SHARED_UNIT_CYLINDER_GEO}
-                  material={getMatteMaterial('#fbbf24', 0.35, 0.65)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {[0, 1, 2, 3, 4, 5].map((ptIdx) => {
-                  const angle = (ptIdx / 6) * Math.PI * 2;
-                  return (
-                    <mesh
-                      key={ptIdx}
-                      position={[
-                        Math.cos(angle) * 0.135,
-                        0.065,
-                        Math.sin(angle) * 0.135
-                      ]}
-                      geometry={SHARED_CONE_POINT_GEO}
-                      material={getMatteMaterial('#fbbf24', 0.35, 0.65)}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                  );
-                })}
-              </group>
-            )}
+                {headwear === 'forehead_3d_glasses' && (
+                  <group position={[0, 0.088, 0.088]} rotation={[-0.38, 0, 0]}>
+                    <mesh scale={[0.156, 0.044, 0.014]} geometry={SHARED_ROUNDED_BOX_GEO} material={shirtWhiteMat} />
+                    <mesh position={[-0.038, 0, 0.007]} scale={[0.048, 0.028, 0.008]} geometry={SHARED_ROUNDED_BOX_GEO} material={getBasicMaterial('#ef4444')} />
+                    <mesh position={[0.038, 0, 0.007]} scale={[0.048, 0.028, 0.008]} geometry={SHARED_ROUNDED_BOX_GEO} material={getBasicMaterial('#06b6d4')} />
+                  </group>
+                )}
+
+                {headwear === 'headphones' && (
+                  <group position={[0, 0.014, -0.006]}>
+                    <mesh geometry={SHARED_HUMAN_HEADPHONE_BAND_GEO} material={getMatteMaterial('#18181b', 0.35, 0.45)} />
+                    {[-0.104, 0.104].map((hx, idx) => (
+                      <group key={idx} position={[hx, -0.010, 0]}>
+                        <mesh
+                          rotation={[0, 0, Math.PI / 2]}
+                          scale={[0.042, 0.028, 0.048]}
+                          geometry={SHARED_UNIT_CYLINDER_GEO}
+                          material={getMatteMaterial('#18181b', 0.38, 0.35)}
+                        />
+                        <mesh
+                          position={[idx === 0 ? -0.015 : 0.015, 0, 0]}
+                          rotation={[0, Math.PI / 2, 0]}
+                          scale={[0.15, 0.15, 0.15]}
+                          geometry={SHARED_RING_TORUS_GEO}
+                          material={accentClothMat}
+                        />
+                      </group>
+                    ))}
+                  </group>
+                )}
+
+                {headwear === 'crown' && (
+                  <group position={[0, 0.132, -0.006]}>
+                    <mesh scale={[0.072, 0.036, 0.072]} geometry={SHARED_UNIT_CYLINDER_GEO} material={getMatteMaterial('#fbbf24', 0.22, 0.85)} />
+                    {[0, 1, 2, 3, 4, 5].map((ptIdx) => {
+                      const angle = (ptIdx / 6) * Math.PI * 2;
+                      return (
+                        <mesh
+                          key={ptIdx}
+                          position={[Math.cos(angle) * 0.064, 0.034, Math.sin(angle) * 0.064]}
+                          geometry={SHARED_CONE_POINT_GEO}
+                          material={getMatteMaterial('#fbbf24', 0.22, 0.85)}
+                        />
+                      );
+                    })}
+                  </group>
+                )}
               </group>
             )}
           </group>
 
           {/* ================================================================= */}
-          {/* HIERARCHICAL LEFT ARM SHOULDER PIVOT (at [-armX, 0.20, 0])        */}
+          {/* HIERARCHICAL LEFT ARM SHOULDER & ELBOW PIVOT                      */}
           {/* ================================================================= */}
-          <group ref={leftArmRef} position={[-armX, 0.2, 0]}>
-            {/* Preset Arms */}
-            {isPreset && (
+          <group ref={leftArmRef} position={[-armX, isClassicPreset ? 0.20 : 0.195, 0]}>
+            {isClassicPreset && (
               <group>
-                {presetId === 'blocky_builder' && (
+                {classicPresetId === 'blocky_builder' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      geometry={SHARED_VOXEL_ARM_MALE_GEO}
-                      material={getMatteMaterial('#c68958')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.08, 0]}
-                      scale={[1.02, 0.45, 1.02]}
-                      geometry={SHARED_VOXEL_ARM_MALE_GEO}
-                      material={getMatteMaterial('#00a8a8')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_ARM_MALE_GEO} material={getMatteMaterial('#c68958', 0.65, 0.02)} />
+                    <mesh position={[0, -0.08, 0]} scale={[1.02, 0.45, 1.02]} geometry={SHARED_VOXEL_ARM_MALE_GEO} material={getMatteMaterial('#00a8a8', 0.78, 0.04)} />
                   </group>
                 )}
-                {presetId === 'blocky_explorer' && (
+                {classicPresetId === 'blocky_explorer' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      geometry={SHARED_VOXEL_ARM_SLIM_GEO}
-                      material={getMatteMaterial('#e5a676')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.08, 0]}
-                      scale={[1.02, 0.45, 1.02]}
-                      geometry={SHARED_VOXEL_ARM_SLIM_GEO}
-                      material={getMatteMaterial('#5c7339')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_ARM_SLIM_GEO} material={getMatteMaterial('#e5a676', 0.62, 0.02)} />
+                    <mesh position={[0, -0.08, 0]} scale={[1.02, 0.45, 1.02]} geometry={SHARED_VOXEL_ARM_SLIM_GEO} material={getMatteMaterial('#5c7339', 0.78, 0.04)} />
                   </group>
                 )}
-                {presetId === 'brick_classic' && (
-                  <mesh
-                    position={[0, -0.19, 0]}
-                    geometry={SHARED_VOXEL_ARM_MALE_GEO}
-                    material={getMatteMaterial('#ffeb3b')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
+                {classicPresetId === 'brick_classic' && (
+                  <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_ARM_MALE_GEO} material={getMatteMaterial('#ffeb3b', 0.3, 0.06)} />
                 )}
-                {presetId === 'cyber_runner' && (
+                {classicPresetId === 'cyber_runner' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      scale={[0.88, 1, 0.88]}
-                      geometry={SHARED_ARM_CAPSULE_GEO}
-                      material={getMatteMaterial('#111827')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.38, 0]}
-                      scale={[0.9, 0.9, 0.9]}
-                      geometry={SHARED_HAND_SPHERE_GEO}
-                      material={getMatteMaterial('#18181b')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} scale={[0.88, 1, 0.88]} geometry={SHARED_PRESET_ARM_CAPSULE_GEO} material={getMatteMaterial('#111827', 0.45, 0.25)} />
+                    <mesh position={[0, -0.38, 0]} scale={[0.9, 0.9, 0.9]} geometry={SHARED_PRESET_HAND_SPHERE_GEO} material={getMatteMaterial('#18181b', 0.4, 0.2)} />
                   </group>
                 )}
-                {presetId === 'star_plumber' && (
+                {classicPresetId === 'star_plumber' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      geometry={SHARED_ARM_CAPSULE_GEO}
-                      material={getMatteMaterial('#dc2626')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.38, 0]}
-                      scale={[1.08, 1.08, 1.08]}
-                      geometry={SHARED_HAND_SPHERE_GEO}
-                      material={getMatteMaterial('#ffffff')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_PRESET_ARM_CAPSULE_GEO} material={getMatteMaterial('#dc2626', 0.72, 0.05)} />
+                    <mesh position={[0, -0.38, 0]} scale={[1.08, 1.08, 1.08]} geometry={SHARED_PRESET_HAND_SPHERE_GEO} material={shirtWhiteMat} />
                   </group>
                 )}
-                {presetId === 'tomb_adventurer' && (
+                {classicPresetId === 'tomb_adventurer' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      scale={[0.88, 1, 0.88]}
-                      geometry={SHARED_ARM_CAPSULE_GEO}
-                      material={getMatteMaterial('#fcd34d')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.38, 0]}
-                      scale={[0.92, 0.92, 0.92]}
-                      geometry={SHARED_HAND_SPHERE_GEO}
-                      material={getMatteMaterial('#78350f')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} scale={[0.88, 1, 0.88]} geometry={SHARED_PRESET_ARM_CAPSULE_GEO} material={getMatteMaterial('#fcd34d', 0.58, 0.02)} />
+                    <mesh position={[0, -0.38, 0]} scale={[0.92, 0.92, 0.92]} geometry={SHARED_PRESET_HAND_SPHERE_GEO} material={getMatteMaterial('#78350f', 0.55, 0.12)} />
                   </group>
                 )}
               </group>
             )}
 
-            {/* Custom Left Arm */}
-            {!isPreset && (
-              <group scale={isFemale ? [0.9, 1, 0.9] : [1, 1, 1]}>
-                <mesh
-                  position={[0, -0.19, 0.01]}
-                  geometry={SHARED_ARM_CAPSULE_GEO}
-                  material={getMatteMaterial(sleeveColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {(archetype === 'cozy_oversized' || archetype === 'varsity_jacket') && (
+            {/* GMod Realistic Articulated Left Arm + 5-Fingered Hand */}
+            {!isClassicPreset && (
+              <group scale={isFemale ? [0.86, 1, 0.86] : [1, 1, 1]}>
+                <mesh geometry={SHARED_SHOULDER_DELTOID_GEO} material={sleeveClothMat} />
+                <mesh geometry={SHARED_UPPER_ARM_SCULPT_GEO} material={sleeveClothMat} />
+                <group ref={leftElbowRef} position={[0, -0.285, 0]}>
+                  <mesh geometry={SHARED_ELBOW_JOINT_GEO} material={sleeveClothMat} />
+                  <mesh geometry={SHARED_FOREARM_SCULPT_GEO} material={sleeveClothMat} />
                   <mesh
-                    position={[0, -0.32, 0.01]}
+                    position={[0, -0.242, 0]}
                     rotation={[Math.PI / 2, 0, 0]}
-                    geometry={SHARED_CUFF_TORUS_GEO}
-                    material={getMatteMaterial(
-                      archetype === 'varsity_jacket' ? outfitColor : accentColor
-                    )}
-                    castShadow={false}
-                    receiveShadow={false}
+                    geometry={SHARED_WRIST_CUFF_GEO}
+                    material={
+                      gmodPresetId === 'gmod_agent' || (!gmodPresetId && customArchetype === 'cinema_suit')
+                        ? shirtWhiteMat
+                        : outfitDarkMat
+                    }
                   />
-                )}
-                {/* Cute Spherical Hand + Thumb */}
-                <group position={[0, -0.39, 0.02]}>
-                  <mesh
-                    geometry={SHARED_HAND_SPHERE_GEO}
-                    material={getMatteMaterial(skinColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0.045, 0.01, 0.03]}
-                    geometry={SHARED_THUMB_SPHERE_GEO}
-                    material={getMatteMaterial(skinColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
+                  <AnatomicalHand side="left" skinMat={skinBodyMat} gloveMat={rebelGloveMat} />
+
+                  {/* G-MAN / SUIT AGENT ICONIC BLACK BRIEFCASE (Carried naturally in left hand) */}
+                  {gmodPresetId === 'gmod_agent' && !showPopcornBucketInHand && (
+                    <group position={[-0.025, -0.46, 0.015]} rotation={[0, Math.PI / 2, 0]}>
+                      {/* Briefcase Body */}
+                      <mesh
+                        scale={[0.34, 0.24, 0.075]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={leatherBeltMat}
+                      />
+                      {/* Brushed Metal Handle */}
+                      <mesh
+                        position={[0, 0.135, 0]}
+                        scale={[0.10, 0.022, 0.022]}
+                        geometry={SHARED_ROUNDED_BOX_GEO}
+                        material={metalBuckleMat}
+                      />
+                      {/* Twin Silver Latches */}
+                      {[-0.095, 0.095].map((lx, lIdx) => (
+                        <mesh
+                          key={lIdx}
+                          position={[lx, 0.122, 0]}
+                          scale={[0.026, 0.018, 0.082]}
+                          geometry={SHARED_ROUNDED_BOX_GEO}
+                          material={metalBuckleMat}
+                        />
+                      ))}
+                    </group>
+                  )}
                 </group>
               </group>
             )}
 
             {showPopcornBucketInHand && (
-              <group position={[-0.02, -0.35, 0.2]}>
-                <mesh
-                  geometry={SHARED_POPCORN_BUCKET_GEO}
-                  material={getMatteMaterial('#dc2626')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
+              <group position={[-0.02, isClassicPreset ? -0.35 : -0.52, 0.22]}>
+                <mesh geometry={SHARED_POPCORN_BUCKET_GEO} material={getMatteMaterial('#dc2626', 0.55, 0.05)} />
                 <group ref={popcornParticlesRef}>
                   {[0, 1, 2].map((pIdx) => (
                     <mesh
                       key={pIdx}
-                      position={[0, 0.22, 0]}
-                      scale={[0.38, 0.38, 0.38]}
+                      position={[0, 0.18, 0]}
+                      scale={[0.34, 0.34, 0.34]}
                       geometry={SHARED_UNIT_SPHERE_GEO}
                       material={getBasicMaterial('#fde047')}
-                      castShadow={false}
-                      receiveShadow={false}
                     />
                   ))}
                 </group>
@@ -3510,158 +3621,66 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
           </group>
 
           {/* ================================================================= */}
-          {/* HIERARCHICAL RIGHT ARM SHOULDER PIVOT (at [armX, 0.20, 0])        */}
+          {/* HIERARCHICAL RIGHT ARM SHOULDER & ELBOW PIVOT                     */}
           {/* ================================================================= */}
-          <group ref={rightArmRef} position={[armX, 0.2, 0]}>
-            {/* Preset Right Arm */}
-            {isPreset && (
+          <group ref={rightArmRef} position={[armX, isClassicPreset ? 0.20 : 0.195, 0]}>
+            {isClassicPreset && (
               <group>
-                {presetId === 'blocky_builder' && (
+                {classicPresetId === 'blocky_builder' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      geometry={SHARED_VOXEL_ARM_MALE_GEO}
-                      material={getMatteMaterial('#c68958')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.08, 0]}
-                      scale={[1.02, 0.45, 1.02]}
-                      geometry={SHARED_VOXEL_ARM_MALE_GEO}
-                      material={getMatteMaterial('#00a8a8')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_ARM_MALE_GEO} material={getMatteMaterial('#c68958', 0.65, 0.02)} />
+                    <mesh position={[0, -0.08, 0]} scale={[1.02, 0.45, 1.02]} geometry={SHARED_VOXEL_ARM_MALE_GEO} material={getMatteMaterial('#00a8a8', 0.78, 0.04)} />
                   </group>
                 )}
-                {presetId === 'blocky_explorer' && (
+                {classicPresetId === 'blocky_explorer' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      geometry={SHARED_VOXEL_ARM_SLIM_GEO}
-                      material={getMatteMaterial('#e5a676')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.08, 0]}
-                      scale={[1.02, 0.45, 1.02]}
-                      geometry={SHARED_VOXEL_ARM_SLIM_GEO}
-                      material={getMatteMaterial('#5c7339')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_ARM_SLIM_GEO} material={getMatteMaterial('#e5a676', 0.62, 0.02)} />
+                    <mesh position={[0, -0.08, 0]} scale={[1.02, 0.45, 1.02]} geometry={SHARED_VOXEL_ARM_SLIM_GEO} material={getMatteMaterial('#5c7339', 0.78, 0.04)} />
                   </group>
                 )}
-                {presetId === 'brick_classic' && (
-                  <mesh
-                    position={[0, -0.19, 0]}
-                    geometry={SHARED_VOXEL_ARM_MALE_GEO}
-                    material={getMatteMaterial('#ffeb3b')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
+                {classicPresetId === 'brick_classic' && (
+                  <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_ARM_MALE_GEO} material={getMatteMaterial('#ffeb3b', 0.3, 0.06)} />
                 )}
-                {presetId === 'cyber_runner' && (
+                {classicPresetId === 'cyber_runner' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      scale={[0.88, 1, 0.88]}
-                      geometry={SHARED_ARM_CAPSULE_GEO}
-                      material={getMatteMaterial('#111827')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.38, 0]}
-                      scale={[0.9, 0.9, 0.9]}
-                      geometry={SHARED_HAND_SPHERE_GEO}
-                      material={getMatteMaterial('#18181b')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} scale={[0.88, 1, 0.88]} geometry={SHARED_PRESET_ARM_CAPSULE_GEO} material={getMatteMaterial('#111827', 0.45, 0.25)} />
+                    <mesh position={[0, -0.38, 0]} scale={[0.9, 0.9, 0.9]} geometry={SHARED_PRESET_HAND_SPHERE_GEO} material={getMatteMaterial('#18181b', 0.4, 0.2)} />
                   </group>
                 )}
-                {presetId === 'star_plumber' && (
+                {classicPresetId === 'star_plumber' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      geometry={SHARED_ARM_CAPSULE_GEO}
-                      material={getMatteMaterial('#dc2626')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.38, 0]}
-                      scale={[1.08, 1.08, 1.08]}
-                      geometry={SHARED_HAND_SPHERE_GEO}
-                      material={getMatteMaterial('#ffffff')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_PRESET_ARM_CAPSULE_GEO} material={getMatteMaterial('#dc2626', 0.72, 0.05)} />
+                    <mesh position={[0, -0.38, 0]} scale={[1.08, 1.08, 1.08]} geometry={SHARED_PRESET_HAND_SPHERE_GEO} material={shirtWhiteMat} />
                   </group>
                 )}
-                {presetId === 'tomb_adventurer' && (
+                {classicPresetId === 'tomb_adventurer' && (
                   <group>
-                    <mesh
-                      position={[0, -0.19, 0]}
-                      scale={[0.88, 1, 0.88]}
-                      geometry={SHARED_ARM_CAPSULE_GEO}
-                      material={getMatteMaterial('#fcd34d')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
-                    <mesh
-                      position={[0, -0.38, 0]}
-                      scale={[0.92, 0.92, 0.92]}
-                      geometry={SHARED_HAND_SPHERE_GEO}
-                      material={getMatteMaterial('#78350f')}
-                      castShadow={false}
-                      receiveShadow={false}
-                    />
+                    <mesh position={[0, -0.19, 0]} scale={[0.88, 1, 0.88]} geometry={SHARED_PRESET_ARM_CAPSULE_GEO} material={getMatteMaterial('#fcd34d', 0.58, 0.02)} />
+                    <mesh position={[0, -0.38, 0]} scale={[0.92, 0.92, 0.92]} geometry={SHARED_PRESET_HAND_SPHERE_GEO} material={getMatteMaterial('#78350f', 0.55, 0.12)} />
                   </group>
                 )}
               </group>
             )}
 
-            {/* Custom Right Arm */}
-            {!isPreset && (
-              <group scale={isFemale ? [0.9, 1, 0.9] : [1, 1, 1]}>
-                <mesh
-                  position={[0, -0.19, 0]}
-                  geometry={SHARED_ARM_CAPSULE_GEO}
-                  material={getMatteMaterial(sleeveColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                {(archetype === 'cozy_oversized' || archetype === 'varsity_jacket') && (
+            {/* GMod Realistic Articulated Right Arm + 5-Fingered Hand */}
+            {!isClassicPreset && (
+              <group scale={isFemale ? [0.86, 1, 0.86] : [1, 1, 1]}>
+                <mesh geometry={SHARED_SHOULDER_DELTOID_GEO} material={sleeveClothMat} />
+                <mesh geometry={SHARED_UPPER_ARM_SCULPT_GEO} material={sleeveClothMat} />
+                <group ref={rightElbowRef} position={[0, -0.285, 0]}>
+                  <mesh geometry={SHARED_ELBOW_JOINT_GEO} material={sleeveClothMat} />
+                  <mesh geometry={SHARED_FOREARM_SCULPT_GEO} material={sleeveClothMat} />
                   <mesh
-                    position={[0, -0.32, 0]}
+                    position={[0, -0.242, 0]}
                     rotation={[Math.PI / 2, 0, 0]}
-                    geometry={SHARED_CUFF_TORUS_GEO}
-                    material={getMatteMaterial(
-                      archetype === 'varsity_jacket' ? outfitColor : accentColor
-                    )}
-                    castShadow={false}
-                    receiveShadow={false}
+                    geometry={SHARED_WRIST_CUFF_GEO}
+                    material={
+                      gmodPresetId === 'gmod_agent' || (!gmodPresetId && customArchetype === 'cinema_suit')
+                        ? shirtWhiteMat
+                        : outfitDarkMat
+                    }
                   />
-                )}
-                {/* Cute Spherical Hand + Thumb */}
-                <group position={[0, -0.39, 0]}>
-                  <mesh
-                    geometry={SHARED_HAND_SPHERE_GEO}
-                    material={getMatteMaterial(skinColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[-0.045, 0.01, 0.03]}
-                    geometry={SHARED_THUMB_SPHERE_GEO}
-                    material={getMatteMaterial(skinColor)}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
+                  <AnatomicalHand side="right" skinMat={skinBodyMat} gloveMat={rebelGloveMat} />
                 </group>
               </group>
             )}
@@ -3669,323 +3688,136 @@ export const PlayerAvatar: React.FC<PlayerAvatarProps> = ({
         </group>
 
         {/* =================================================================== */}
-        {/* HIERARCHICAL LEFT & RIGHT HIP / LEG PIVOTS (at Y = 0.45)            */}
+        {/* HIERARCHICAL LEFT & RIGHT HIP / KNEE / BOOT PIVOTS (Flush at Y = 0) */}
         {/* =================================================================== */}
-        <group ref={leftLegRef} position={[-legX, 0.45, 0]}>
-          {/* Preset Left Leg */}
-          {isPreset && (
-            <group>
-              {presetId === 'blocky_builder' && (
-                <group>
-                  <mesh
-                    position={[0, -0.19, 0]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#353b6e')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.42, 0]}
-                    scale={[1.01, 0.16, 1.01]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#475569')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'blocky_explorer' && (
-                <group>
-                  <mesh
-                    position={[0, -0.19, 0]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#4a3728')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.42, 0]}
-                    scale={[1.01, 0.16, 1.01]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#374151')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'brick_classic' && (
-                <mesh
-                  position={[0, -0.19, 0]}
-                  geometry={SHARED_VOXEL_LEG_GEO}
-                  material={getMatteMaterial('#4caf50')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              )}
-              {presetId === 'cyber_runner' && (
-                <group scale={[0.88, 1, 0.88]}>
-                  <mesh
-                    position={[0, -0.17, 0]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#111827')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.37, 0.035]}
-                    scale={[0.9, 0.9, 0.9]}
-                    geometry={SHARED_SNEAKER_UPPER_GEO}
-                    material={getMatteMaterial('#09090b')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'star_plumber' && (
-                <group>
-                  <mesh
-                    position={[0, -0.17, 0]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#1d4ed8')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.37, 0.035]}
-                    geometry={SHARED_SNEAKER_UPPER_GEO}
-                    material={getMatteMaterial('#78350f')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'tomb_adventurer' && (
-                <group scale={[0.88, 1, 0.88]}>
-                  {/* Cargo Shorts */}
-                  <mesh
-                    position={[0, -0.08, 0]}
-                    scale={[0.95, 0.45, 0.95]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#b45309')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Bare Tanned Leg */}
-                  <mesh
-                    position={[0, -0.22, 0]}
-                    scale={[0.9, 0.4, 0.9]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#fcd34d')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Boots */}
-                  <mesh
-                    position={[0, -0.37, 0.035]}
-                    geometry={SHARED_SNEAKER_UPPER_GEO}
-                    material={getMatteMaterial('#27272a')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-            </group>
-          )}
-
-          {/* Custom Left Leg */}
-          {!isPreset && (
-            <group scale={isFemale ? [0.9, 1, 0.9] : [1, 1, 1]}>
-              <mesh
-                position={[0, -0.17, 0]}
-                geometry={SHARED_LEG_CAPSULE_GEO}
-                material={getMatteMaterial('#18181b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <group position={[0, -0.37, 0.035]}>
-                <mesh
-                  geometry={SHARED_SNEAKER_UPPER_GEO}
-                  material={getMatteMaterial(outfitColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0, -0.01, 0.065]}
-                  scale={[0.98, 0.55, 0.85]}
-                  geometry={SHARED_SNEAKER_TOE_GEO}
-                  material={getMatteMaterial('#f8fafc')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0, -0.045, 0]}
-                  geometry={SHARED_SNEAKER_SOLE_GEO}
-                  material={getMatteMaterial('#f8fafc')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
+        {[
+          { side: 'left' as const, x: -legX, legRef: leftLegRef, kneeRef: leftKneeRef },
+          { side: 'right' as const, x: legX, legRef: rightLegRef, kneeRef: rightKneeRef }
+        ].map(({ side, x, legRef, kneeRef }) => (
+          <group key={side} ref={legRef} position={[x, standLegY, 0]}>
+            {isClassicPreset && (
+              <group>
+                {classicPresetId === 'blocky_builder' && (
+                  <group>
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_LEG_GEO} material={getMatteMaterial('#353b6e', 0.82, 0.04)} />
+                    <mesh position={[0, -0.42, 0]} scale={[1.01, 0.16, 1.01]} geometry={SHARED_VOXEL_LEG_GEO} material={getMatteMaterial('#475569', 0.6, 0.08)} />
+                  </group>
+                )}
+                {classicPresetId === 'blocky_explorer' && (
+                  <group>
+                    <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_LEG_GEO} material={getMatteMaterial('#4a3728', 0.8, 0.04)} />
+                    <mesh position={[0, -0.42, 0]} scale={[1.01, 0.16, 1.01]} geometry={SHARED_VOXEL_LEG_GEO} material={getMatteMaterial('#374151', 0.6, 0.08)} />
+                  </group>
+                )}
+                {classicPresetId === 'brick_classic' && (
+                  <mesh position={[0, -0.19, 0]} geometry={SHARED_VOXEL_LEG_GEO} material={getMatteMaterial('#4caf50', 0.35, 0.06)} />
+                )}
+                {classicPresetId === 'cyber_runner' && (
+                  <group scale={[0.88, 1, 0.88]}>
+                    <mesh position={[0, -0.17, 0]} geometry={SHARED_PRESET_LEG_CAPSULE_GEO} material={getMatteMaterial('#111827', 0.45, 0.25)} />
+                    <mesh position={[0, -0.37, 0.035]} scale={[1.05, 1.05, 1.0]} geometry={SHARED_PRESET_SNEAKER_GEO} material={getMatteMaterial('#09090b', 0.3, 0.2)} />
+                  </group>
+                )}
+                {classicPresetId === 'star_plumber' && (
+                  <group>
+                    <mesh position={[0, -0.17, 0]} geometry={SHARED_PRESET_LEG_CAPSULE_GEO} material={getMatteMaterial('#1d4ed8', 0.78, 0.05)} />
+                    <mesh position={[0, -0.37, 0.035]} scale={[1.1, 1.1, 1.05]} geometry={SHARED_PRESET_SNEAKER_GEO} material={getMatteMaterial('#78350f', 0.45, 0.12)} />
+                  </group>
+                )}
+                {classicPresetId === 'tomb_adventurer' && (
+                  <group scale={[0.88, 1, 0.88]}>
+                    <mesh position={[0, -0.08, 0]} scale={[0.95, 0.45, 0.95]} geometry={SHARED_PRESET_LEG_CAPSULE_GEO} material={getMatteMaterial('#b45309', 0.78, 0.04)} />
+                    <mesh position={[0, -0.22, 0]} scale={[0.9, 0.4, 0.9]} geometry={SHARED_PRESET_LEG_CAPSULE_GEO} material={getMatteMaterial('#fcd34d', 0.58, 0.02)} />
+                    <mesh position={[0, -0.37, 0.035]} scale={[1.05, 1.05, 1.0]} geometry={SHARED_PRESET_SNEAKER_GEO} material={getMatteMaterial('#27272a', 0.4, 0.15)} />
+                  </group>
+                )}
               </group>
-            </group>
-          )}
-        </group>
+            )}
 
-        <group ref={rightLegRef} position={[legX, 0.45, 0]}>
-          {/* Preset Right Leg */}
-          {isPreset && (
-            <group>
-              {presetId === 'blocky_builder' && (
-                <group>
-                  <mesh
-                    position={[0, -0.19, 0]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#353b6e')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.42, 0]}
-                    scale={[1.01, 0.16, 1.01]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#475569')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'blocky_explorer' && (
-                <group>
-                  <mesh
-                    position={[0, -0.19, 0]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#4a3728')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.42, 0]}
-                    scale={[1.01, 0.16, 1.01]}
-                    geometry={SHARED_VOXEL_LEG_GEO}
-                    material={getMatteMaterial('#374151')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'brick_classic' && (
-                <mesh
-                  position={[0, -0.19, 0]}
-                  geometry={SHARED_VOXEL_LEG_GEO}
-                  material={getMatteMaterial('#4caf50')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-              )}
-              {presetId === 'cyber_runner' && (
-                <group scale={[0.88, 1, 0.88]}>
-                  <mesh
-                    position={[0, -0.17, 0]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#111827')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.37, 0.035]}
-                    scale={[0.9, 0.9, 0.9]}
-                    geometry={SHARED_SNEAKER_UPPER_GEO}
-                    material={getMatteMaterial('#09090b')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'star_plumber' && (
-                <group>
-                  <mesh
-                    position={[0, -0.17, 0]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#1d4ed8')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  <mesh
-                    position={[0, -0.37, 0.035]}
-                    geometry={SHARED_SNEAKER_UPPER_GEO}
-                    material={getMatteMaterial('#78350f')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-              {presetId === 'tomb_adventurer' && (
-                <group scale={[0.88, 1, 0.88]}>
-                  {/* Cargo Shorts */}
-                  <mesh
-                    position={[0, -0.08, 0]}
-                    scale={[0.95, 0.45, 0.95]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#b45309')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Bare Tanned Leg */}
-                  <mesh
-                    position={[0, -0.22, 0]}
-                    scale={[0.9, 0.4, 0.9]}
-                    geometry={SHARED_LEG_CAPSULE_GEO}
-                    material={getMatteMaterial('#fcd34d')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                  {/* Boots */}
-                  <mesh
-                    position={[0, -0.37, 0.035]}
-                    geometry={SHARED_SNEAKER_UPPER_GEO}
-                    material={getMatteMaterial('#27272a')}
-                    castShadow={false}
-                    receiveShadow={false}
-                  />
-                </group>
-              )}
-            </group>
-          )}
+            {/* GMod Realistic Articulated Human Leg + Boots / Dress Shoes / Sneakers */}
+            {!isClassicPreset && (
+              <group scale={isFemale ? [0.88, 1, 0.88] : [1, 1, 1]}>
+                <mesh geometry={SHARED_HIP_SOCKET_GEO} material={trousersMat} />
+                <mesh geometry={SHARED_THIGH_SCULPT_GEO} material={trousersMat} />
 
-          {/* Custom Right Leg */}
-          {!isPreset && (
-            <group scale={isFemale ? [0.9, 1, 0.9] : [1, 1, 1]}>
-              <mesh
-                position={[0, -0.17, 0]}
-                geometry={SHARED_LEG_CAPSULE_GEO}
-                material={getMatteMaterial('#18181b')}
-                castShadow={false}
-                receiveShadow={false}
-              />
-              <group position={[0, -0.37, 0.035]}>
-                <mesh
-                  geometry={SHARED_SNEAKER_UPPER_GEO}
-                  material={getMatteMaterial(outfitColor)}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0, -0.01, 0.065]}
-                  scale={[0.98, 0.55, 0.85]}
-                  geometry={SHARED_SNEAKER_TOE_GEO}
-                  material={getMatteMaterial('#f8fafc')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
-                <mesh
-                  position={[0, -0.045, 0]}
-                  geometry={SHARED_SNEAKER_SOLE_GEO}
-                  material={getMatteMaterial('#f8fafc')}
-                  castShadow={false}
-                  receiveShadow={false}
-                />
+                {/* Cargo Pocket Detail for Citizen / Rebel / Techwear */}
+                {(gmodPresetId === 'gmod_citizen' ||
+                  gmodPresetId === 'gmod_rebel' ||
+                  (!gmodPresetId && customArchetype === 'techwear_vest')) && (
+                  <mesh
+                    position={[side === 'left' ? -0.072 : 0.072, -0.21, 0.01]}
+                    scale={[0.024, 0.11, 0.088]}
+                    geometry={SHARED_ROUNDED_BOX_GEO}
+                    material={trousersMat}
+                  />
+                )}
+
+                <group ref={kneeRef} position={[0, -0.41, 0]}>
+                  <mesh geometry={SHARED_KNEE_CAP_GEO} material={trousersMat} />
+
+                  {/* Tactical Knee Pads for Rebel Scout */}
+                  {gmodPresetId === 'gmod_rebel' && (
+                    <mesh
+                      position={[0, 0.005, 0.056]}
+                      scale={[0.078, 0.084, 0.026]}
+                      geometry={SHARED_ROUNDED_BOX_GEO}
+                      material={leatherBeltMat}
+                    />
+                  )}
+
+                  <mesh geometry={SHARED_CALF_SCULPT_GEO} material={trousersMat} />
+                  <mesh
+                    position={[0, -0.375, 0]}
+                    rotation={[Math.PI / 2, 0, 0]}
+                    geometry={SHARED_ANKLE_HEM_GEO}
+                    material={trousersMat}
+                  />
+
+                  {/* Grounded Footwear (Sole bottom at world Y = 0.000) */}
+                  <group position={[0, -0.442, 0.028]}>
+                    {isCombatBoot && (
+                      <mesh
+                        position={[0, 0.056, -0.028]}
+                        geometry={SHARED_BOOT_SHAFT_GEO}
+                        material={footwearUpperMat}
+                      />
+                    )}
+                    <mesh geometry={SHARED_BOOT_UPPER_GEO} material={footwearUpperMat} />
+                    {!isCombatBoot && !isDressFootwear && (
+                      <mesh
+                        position={[0, 0.032, -0.026]}
+                        rotation={[Math.PI / 2, 0, 0]}
+                        geometry={SHARED_SNEAKER_COLLAR_GEO}
+                        material={accentClothMat}
+                      />
+                    )}
+                    <mesh
+                      position={[0, -0.008, 0.068]}
+                      scale={[1.0, 0.56, 0.92]}
+                      geometry={SHARED_BOOT_TOE_GEO}
+                      material={isCombatBoot || isDressFootwear ? footwearUpperMat : soleRubberMat}
+                    />
+                    {!isDressFootwear &&
+                      [0.026, 0.052, 0.076].map((lz, lIdx) => (
+                        <mesh
+                          key={lIdx}
+                          position={[0, 0.041 - lIdx * 0.004, lz]}
+                          scale={[0.052, 0.008, 0.010]}
+                          geometry={SHARED_ROUNDED_BOX_GEO}
+                          material={isCombatBoot ? leatherBeltMat : shirtWhiteMat}
+                        />
+                      ))}
+                    <mesh
+                      position={[0, -0.034, 0]}
+                      geometry={SHARED_BOOT_SOLE_GEO}
+                      material={soleRubberMat}
+                    />
+                  </group>
+                </group>
               </group>
-            </group>
-          )}
-        </group>
+            )}
+          </group>
+        ))}
       </group>
     </group>
   );
